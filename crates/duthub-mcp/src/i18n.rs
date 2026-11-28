@@ -154,12 +154,12 @@ fn blocked_notice_catalog(locale: McpLocale) -> &'static Catalog {
 pub fn format_message(template: &str, arguments: &[(&str, &str)]) -> String {
     use std::sync::OnceLock;
 
-    static PLACEHOLDER: OnceLock<regex::Regex> = OnceLock::new();
+    static PLACEHOLDER: OnceLock<fancy_regex::Regex> = OnceLock::new();
     let pattern = PLACEHOLDER.get_or_init(|| {
-        regex::Regex::new(r"\{([A-Za-z][A-Za-z0-9_]*)\}").expect("valid placeholder pattern")
+        fancy_regex::Regex::new(r"\{([A-Za-z][A-Za-z0-9_]*)\}").expect("valid placeholder pattern")
     });
     pattern
-        .replace_all(template, |matched: &regex::Captures<'_>| {
+        .replace_all(template, |matched: &fancy_regex::Captures<'_, str>| {
             arguments
                 .iter()
                 .find(|(name, _)| *name == &matched[1])

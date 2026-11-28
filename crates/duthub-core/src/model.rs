@@ -714,6 +714,9 @@ pub struct DutsFile {
     /// and an all-off map is omitted so legacy duts.json round-trips unchanged.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub garbled_by_dut: std::collections::BTreeMap<String, GarbledDetection>,
+    /// Saved DUTs whose dedicated MCP listener is disabled.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub disabled_mcp_duts: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub duts: Vec<DutConfig>,
 }

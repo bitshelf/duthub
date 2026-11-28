@@ -1880,7 +1880,7 @@ impl McpServerCore {
                     break;
                 }
                 if let Some(re) = wait_regex.as_ref()
-                    && (re.is_match(&raw_buf) || re.is_match(&cleaned))
+                    && matches_serial_regex(re, &raw_buf, &cleaned, "waitRegex")?
                 {
                     matched_by = "waitRegex";
                     break;
@@ -4040,7 +4040,7 @@ impl McpServerCore {
                     break;
                 }
                 if let Some(re) = expect_regex.as_ref()
-                    && (re.is_match(&captured) || re.is_match(&cleaned))
+                    && matches_serial_regex(re, &captured, &cleaned, "expectRegex")?
                 {
                     expect_matched = true;
                     matched_by = "expectRegex";
@@ -4102,7 +4102,32 @@ impl McpServerCore {
 
 static FEEDBACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn compile_bounded_regex(pattern: &str, field: &str) -> Result<regex::Regex, rmcp::ErrorData> {
+fn matches_serial_regex(
+    re: &fancy_regex::Regex,
+    raw: &str,
+    clean: &str,
+    field: &str,
+) -> Result<bool, rmcp::ErrorData> {
+    re.is_match(raw)
+        .and_then(|matched| {
+            if matched {
+                Ok(true)
+            } else {
+                re.is_match(clean)
+            }
+        })
+        .map_err(|err| {
+            rmcp::ErrorData::invalid_params(
+                format!("{field} match failed: {err}"),
+                Some(serde_json::json!({ "code": "INVALID_REGEX" })),
+            )
+        })
+}
+
+fn compile_bounded_regex(
+    pattern: &str,
+    field: &str,
+) -> Result<fancy_regex::Regex, rmcp::ErrorData> {
     const MAX_REGEX_CHARS: usize = 256;
     if pattern.chars().count() > MAX_REGEX_CHARS {
         return Err(rmcp::ErrorData::invalid_params(
@@ -4110,9 +4135,10 @@ fn compile_bounded_regex(pattern: &str, field: &str) -> Result<regex::Regex, rmc
             Some(serde_json::json!({ "code": "INVALID_REGEX" })),
         ));
     }
-    regex::RegexBuilder::new(pattern)
-        .size_limit(256 * 1024)
-        .dfa_size_limit(256 * 1024)
+    fancy_regex::RegexBuilder::new(pattern)
+        .backtrack_limit(100_000)
+        .delegate_size_limit(256 * 1024)
+        .delegate_dfa_size_limit(256 * 1024)
         .build()
         .map_err(|err| {
             rmcp::ErrorData::invalid_params(
@@ -5131,5 +5157,29 @@ mod scope_tests {
         assert!(summary.contains("lines=2"), "{summary}");
         assert!(summary.contains("content_bytes=11"), "{summary}");
         assert!(!summary.contains("secret"), "{summary}");
+    }
+}
+
+#[cfg(test)]
+mod serial_regex_tests {
+    use super::{compile_bounded_regex, matches_serial_regex};
+
+    #[test]
+    fn matches_raw_and_clean_serial_data_with_backreferences() {
+        let pattern = compile_bounded_regex(r"(?<=id:)(\d+)-\1\b", "waitRegex").unwrap();
+        for (raw, clean) in [("id:12-12", ""), ("id:\x1b[31m12-12", "id:12-12")] {
+            assert!(matches_serial_regex(&pattern, raw, clean, "waitRegex").unwrap());
+        }
+        assert!(!matches_serial_regex(&pattern, "id:12-13", "", "expectRegex").unwrap());
+        assert!(compile_bounded_regex(&"a".repeat(257), "waitRegex").is_err());
+    }
+
+    #[test]
+    fn backtrack_limit_is_an_error() {
+        let re = fancy_regex::RegexBuilder::new(r"(x+x+)+(?>y)")
+            .backtrack_limit(1)
+            .build()
+            .unwrap();
+        assert!(matches_serial_regex(&re, "xxxxxxxxxxy", "", "expectRegex").is_err());
     }
 }

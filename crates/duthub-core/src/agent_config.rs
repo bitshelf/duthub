@@ -8,8 +8,8 @@
 //! Store DUT choices separately in `agent-bindings.json`.
 //! This preserves the existing DUT configuration schema.
 //!
-//! This module handles data and persistence. The desktop probes executable metadata.
-//! `agent_host::registry`。
+//! This module handles data and persistence. The desktop probes executable metadata
+//! in `agent_host::registry`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};

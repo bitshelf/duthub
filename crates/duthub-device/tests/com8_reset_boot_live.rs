@@ -13,7 +13,7 @@
 //! Invariants verified:
 //! - the `real.rs` event loop (pending queue + TX batching + snapshot throttling) works on live serial hardware;
 //! - idle first echo publishes immediately and floods coalesce on a 16 ms tick so `SerialScreen` events arrive continuously;
-//! - per-record log writer flush and close-time drain ensure `.bin` raw bytes >= received text chars and `.log` contains the kernel boot line;
+//! - closing the session drains the text log, including the kernel boot line;
 //! - live TX writes succeed without write-failure notices.
 #![cfg(feature = "real-hardware")]
 
@@ -182,41 +182,11 @@ fn com8_reset_boot_live() {
         boot_text.chars().count()
     );
 
-    // 5) Lossless shutdown: closing the session drains the writer thread on `SessionCtx` drop.
-    //    Wait for file size to stabilize, then verify `.bin` raw bytes >= received text chars
-    //    (each UTF-8 char is at least 1 byte) and `.log` contains the kernel boot line.
     service.close_session(DUT).expect("failed to close session");
-    let bin_path = dir.join(format!("sess-{DUT}.bin"));
-    let log_path = dir.join(format!("sess-{DUT}.log"));
-    let mut last_size = 0u64;
-    let stable_since = Instant::now();
-    loop {
-        let size = std::fs::metadata(&bin_path).map_or(0, |m| m.len());
-        if size == last_size && stable_since.elapsed() > Duration::from_millis(800) {
-            break;
-        }
-        if size != last_size {
-            last_size = size;
-        }
-        assert!(
-            stable_since.elapsed() < Duration::from_secs(8),
-            ".bin is still growing or missing 8s after close (writer thread not drained?): {size} bytes"
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    let bin = std::fs::read(&bin_path).expect(".bin file missing");
-    let log = std::fs::read_to_string(&log_path).expect(".log file missing");
-    println!(
-        "Log check: .bin has {} bytes and the session received {} characters",
-        bin.len(),
-        boot_text.chars().count()
-    );
-    assert!(
-        bin.len() >= boot_text.chars().count(),
-        ".bin ({} bytes) is smaller than received text ({} chars) - log loss detected",
-        bin.len(),
-        boot_text.chars().count()
-    );
+    let log = std::fs::read_to_string(dir.join(format!("sess-{DUT}.log"))).unwrap();
+    assert!(!dir.join(format!("sess-{DUT}.bin")).exists());
+    assert!(!dir.join(format!("sess-{DUT}.rec")).exists());
+    assert!(log.len() >= boot_text.chars().count());
     assert!(
         log.contains("Linux version"),
         ".log text stream is missing the kernel boot line"

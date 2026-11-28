@@ -343,9 +343,7 @@ impl DeviceService {
             }
         } else {
             let mut writer = duthub_core::util::lock_unpoisoned(&logs);
-            let result = writer.append_text(&line);
-            let _ = writer.append_rec(crate::rec::RecKind::Note, line.as_bytes());
-            result
+            writer.append_text(&line)
         }
     }
 
@@ -1135,8 +1133,7 @@ mod tests {
         let text = std::fs::read_to_string(&text_file).expect("text log should exist");
         assert!(text.contains("Started Serial Getty"));
         assert!(text.contains("uptime"));
-        let raw = std::fs::read(&raw_file).expect("raw log should exist");
-        assert!(std::str::from_utf8(&raw).unwrap().contains("Serial Getty"));
+        assert!(!raw_file.exists());
     }
 
     /// Writes emit TX echoes and a new line ending policy applies to the next write.
@@ -1180,13 +1177,13 @@ mod tests {
             texts.iter().any(|t| t == "[TX] probe-2"),
             "write after SetEnding must still produce a TX echo"
         );
-        // The raw log confirms the second write used CRLF.
+        // The simulated wire confirms the second write used CRLF.
         service.flush_session_logs("dut-a");
-        let raw = std::fs::read(service.logs_dir().join("sess-dut-a.bin")).unwrap();
+        let raw = service.bus.demo_wire.lock().unwrap().clone();
         let raw = String::from_utf8_lossy(&raw).to_string();
         assert!(
             raw.contains("probe-2\r\n"),
-            "CRLF policy must be written to raw log"
+            "CRLF policy must reach the wire"
         );
         // The first write used the default LF.
         assert!(raw.contains("probe-1\n"));
@@ -1224,8 +1221,8 @@ mod tests {
         }
         assert!(done, "write must reach the demo shell");
         service.close_session("dut-a").ok();
-        // The raw log contains CR separators and the default LF ending.
-        let raw = std::fs::read(service.logs_dir().join("sess-dut-a.bin")).unwrap();
+        // The simulated wire contains CR separators and the default LF ending.
+        let raw = service.bus.demo_wire.lock().unwrap().clone();
         let raw = String::from_utf8_lossy(&raw).to_string();
         assert!(raw.contains("echo C1\recho C2\n"), "payload: {raw:?}");
         assert!(
@@ -1288,10 +1285,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(std::fs::read_to_string(&path).unwrap().contains(mark));
-        assert!(
-            std::fs::read(service.logs_dir().join("sess-dut-a.bin"))
-                .is_ok_and(|raw| String::from_utf8_lossy(&raw).contains(mark))
-        );
         assert!(
             !service
                 .read_log("sess-dut-a", 0, usize::MAX)
@@ -1387,7 +1380,7 @@ mod tests {
             "each mark must rotate: failure should occur on attempt 21 (MAX_ROTATIONS=20)"
         );
         assert!(
-            err.to_string().contains("分段"),
+            err.to_string().contains("segment limit"),
             "expected rotation cap error: {err}"
         );
         assert!(
@@ -1420,9 +1413,7 @@ mod tests {
         write_until_on_disk(&service, "dut-a", "probe-on-a", "Executed (demo)");
         write_until_on_disk(&service, "dut-b", "probe-on-b", "Executed (demo)");
         let first_log_before = std::fs::read(service.logs_dir().join("sess-dut-a.log")).unwrap();
-        let first_bin_before = std::fs::read(service.logs_dir().join("sess-dut-a.bin")).unwrap();
         let second_log_before = std::fs::read(service.logs_dir().join("sess-dut-b.log")).unwrap();
-        let second_bin_before = std::fs::read(service.logs_dir().join("sess-dut-b.bin")).unwrap();
 
         // Disable both active writers without suppressing bus events.
         service.set_session_logging(false);
@@ -1458,19 +1449,9 @@ mod tests {
             "dut-a .log must stay unchanged while logging is disabled"
         );
         assert_eq!(
-            std::fs::read(service.logs_dir().join("sess-dut-a.bin")).unwrap(),
-            first_bin_before,
-            "dut-a .bin must stay unchanged while logging is disabled"
-        );
-        assert_eq!(
             std::fs::read(service.logs_dir().join("sess-dut-b.log")).unwrap(),
             second_log_before,
             "dut-b .log must stay unchanged while logging is disabled"
-        );
-        assert_eq!(
-            std::fs::read(service.logs_dir().join("sess-dut-b.bin")).unwrap(),
-            second_bin_before,
-            "dut-b .bin must stay unchanged while logging is disabled"
         );
 
         // Resume writing to the existing files without rotating or recreating them.
@@ -1516,15 +1497,11 @@ mod tests {
         );
         service.flush_session_logs("dut-a");
         let log = std::fs::read(service.logs_dir().join("sess-dut-a.log")).unwrap();
-        let bin = std::fs::read(service.logs_dir().join("sess-dut-a.bin")).unwrap();
         assert!(
             log.is_empty(),
             "session opened with logging disabled must write nothing to .log: {log:?}"
         );
-        assert!(
-            bin.is_empty(),
-            "session opened with logging disabled must write nothing to .bin: {bin:?}"
-        );
+        assert!(!service.logs_dir().join("sess-dut-a.bin").exists());
         // Re-enabling logging applies to the existing DUT and to newly opened sessions.
         service.set_session_logging(true);
         service

@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use duthub_core::ipc::{ChunkStyle, EventEnvelope, UiEvent};
-use regex::Regex;
+use fancy_regex::Regex;
 use tokio::sync::broadcast;
 
 const MAX_REFERENCE_BYTES: u64 = 256 * 1024;
@@ -240,6 +240,7 @@ fn early_boot_anchor(line: &str) -> Option<&str> {
         .or_else(|| {
             ROCKCHIP_DDR
                 .captures(line)
+                .expect("static DDR pattern uses only delegated matching")
                 .and_then(|captures| captures.get(1))
                 .map(|anchor| anchor.as_str())
         })
@@ -285,11 +286,11 @@ fn normalize(sample: &str) -> String {
     });
     let prefix = &sample[..sample.floor_char_boundary(sample.len().min(COMPARE_BYTES))];
     let prefix = ANSI.replace_all(prefix, "").replace('\0', "");
-    let prefix = if prefix
-        .lines()
-        .next()
-        .is_some_and(|line| ROCKCHIP_DDR.is_match(line))
-    {
+    let prefix = if prefix.lines().next().is_some_and(|line| {
+        ROCKCHIP_DDR
+            .is_match(line)
+            .expect("static DDR pattern uses only delegated matching")
+    }) {
         // The training measurements and their line wraps can vary on every boot.
         DDR_TRAINING.replace_all(&prefix, "${1} #\n")
     } else {

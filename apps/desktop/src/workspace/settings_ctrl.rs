@@ -423,12 +423,16 @@ impl Workbench {
             return;
         }
         self.settings.agent_access.enabled = !self.settings.agent_access.enabled;
-        if self.sync_agent_access() && self.access_runtime.enabled() {
+        if !self.sync_agent_access() {
+            return;
+        }
+        if self.access_runtime.enabled() {
             if let Some(lease) = self.device.lease_manager() {
                 lease.revoke_credential("local-admin");
             }
             self.ensure_dut_mcp_endpoints();
         }
+        self.sync_dedicated_mcp();
     }
 
     /// LAN Access Switch: When enabled, authentication will be performed automatically (otherwise,
@@ -448,6 +452,8 @@ impl Workbench {
             {
                 lease.revoke_credential("local-admin");
             }
+            self.ensure_dut_mcp_endpoints();
+            self.sync_dedicated_mcp();
             self.notify_toast(if enabling {
                 i18n::label("lanAccessEnabledToast")
             } else {
@@ -681,8 +687,44 @@ impl Workbench {
             .find(|&port| !self.port_configured(port, ignore_listener) && self.port_is_free(port))
     }
 
-    /// MCP endpoint dedicated for DUT purposes (port + optional token; the UI can be regenerate if
-    /// credentials are missing).
+    pub(crate) fn mcp_enabled_for_form(&self, id: &str) -> bool {
+        self.mcp_switch_draft
+            .as_ref()
+            .filter(|(target, _)| target == id)
+            .map_or_else(
+                || !self.duts.file.disabled_mcp_duts.contains(id),
+                |(_, enabled)| *enabled,
+            )
+    }
+
+    pub(super) fn sync_dedicated_mcp(&mut self) {
+        if self.agent_self_test {
+            return;
+        }
+        let desired = self
+            .settings
+            .agent_access
+            .listeners
+            .iter()
+            .filter(|listener| {
+                self.agent_access
+                    .as_ref()
+                    .is_some_and(|ctx| ctx.auth.enabled())
+                    && listener.dut_id.as_ref().is_some_and(|id| {
+                        !self.duts.file.disabled_mcp_duts.contains(id)
+                            && self.duts.file.duts.iter().any(|dut| &dut.id == id)
+                    })
+            });
+        self.mcp_runtime.sync_dedicated(
+            desired,
+            &self.mcp_state,
+            Some(&self.mcp_notifier),
+            self.agent_access.as_ref(),
+            self.settings.agent_access.lan_access,
+        );
+    }
+
+    /// Configured port and optional token for the dedicated DUT endpoint.
     pub(crate) fn dut_mcp_endpoint(&self, dut_id: &str) -> Option<(u16, Option<String>)> {
         let listener = self.settings.agent_access.listener_for_dut(dut_id)?;
         let token = self
@@ -710,6 +752,9 @@ impl Workbench {
         }
         let mut added = false;
         for dut in &self.duts.file.duts {
+            if self.duts.file.disabled_mcp_duts.contains(&dut.id) {
+                continue;
+            }
             if self
                 .settings
                 .agent_access
@@ -1265,7 +1310,18 @@ impl Workbench {
     }
 
     pub fn save_duts(&mut self) -> bool {
+        self.save_duts_with_mcp(None)
+    }
+
+    pub(super) fn save_duts_with_mcp(&mut self, draft: Option<(String, bool)>) -> bool {
         let mut file = self.duts.file.clone();
+        if let Some((id, enabled)) = draft {
+            if enabled {
+                file.disabled_mcp_duts.remove(&id);
+            } else {
+                file.disabled_mcp_duts.insert(id);
+            }
+        }
         let mut drafts = self.heartbeat_drafts.clone();
         if let Some(connection) = &self.duts.new_connection {
             drafts.remove(&connection.dut.id);
@@ -1284,6 +1340,8 @@ impl Workbench {
                 self.duts.dirty = false;
                 self.sync_control_duts();
                 self.refresh_dut_endpoint_names();
+                self.ensure_dut_mcp_endpoints();
+                self.sync_dedicated_mcp();
                 // Bound DUTs may have been added/removed by this save; the
                 // detection gate is derived from the saved state.
                 self.sync_garbled_runtime();

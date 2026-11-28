@@ -262,7 +262,6 @@ impl Workbench {
         let settings = &mut self.settings;
         match id {
             In::Find => {
-                self.find_pattern = crate::highlight::terminal_search(&value);
                 self.find_query = value;
             }
             In::CfgSearch => self.cfg_search = value,
@@ -668,6 +667,9 @@ impl Workbench {
                     } else {
                         this.open_dd = None;
                     }
+                }
+                InputEvent::PressEnter { shift, .. } if id == In::Find => {
+                    this.navigate_find(*shift);
                 }
                 InputEvent::PressEnter { .. } if id == In::SessionBaud => this.apply_session_baud(),
                 _ => return,
@@ -1297,6 +1299,7 @@ impl Workbench {
         self.open_dd = None;
         if self.connection_open {
             self.connection_open = false;
+            self.mcp_switch_draft = None;
             self.connection_dut_scope = None;
         } else if self.view == ViewMode::Serial {
             let Some(dut_id) = self.active_serial_dut().map(str::to_owned) else {
@@ -1317,6 +1320,7 @@ impl Workbench {
     }
 
     pub(super) fn clear_dut_endpoint_drafts(&mut self) {
+        self.mcp_switch_draft = None;
         self.drafts.remove(&In::DutMcpPort);
         self.drafts.remove(&In::DutA2aPort);
         self.drafts.remove(&In::DutA2aName);
@@ -1423,8 +1427,10 @@ impl Workbench {
     pub(crate) fn cancel_new_connection(&mut self) {
         if self.duts.editing_new_connection {
             self.connection_open = false;
+            self.mcp_switch_draft = None;
         }
         if let Some(draft) = self.duts.new_connection.take() {
+            self.collapsed_connection_panels.remove(&draft.dut.id);
             self.heartbeat_drafts.remove(&draft.dut.id);
             self.boot_reference_edits.remove(&draft.dut.id);
             self.boot_similarity_drafts.remove(&draft.dut.id);
@@ -1443,6 +1449,7 @@ impl Workbench {
         if dut.serial.split_logs {
             self.boot_similarity(&dut.id)?;
         }
+        let mcp_enabled = self.mcp_enabled_for_form(&dut.id);
         let connect = draft.connect_after_save;
         let alert_settings = draft.alerts.clone();
         let garbled = draft.garbled.clone();
@@ -1451,6 +1458,9 @@ impl Workbench {
             let mut file = store::load_duts(&self.data_dir)
                 .map_err(|err| err.to_string())?
                 .unwrap_or_else(|| DutsState::empty().file);
+            if !mcp_enabled {
+                file.disabled_mcp_duts.insert(dut.id.clone());
+            }
             file.duts.push(dut.clone());
             if let Some(alerts) = &alert_settings {
                 file.alerts_by_dut.insert(dut.id.clone(), alerts.clone());
@@ -1488,6 +1498,9 @@ impl Workbench {
         let mut resolved = dut.clone();
         resolved.relay = self.duts.file.resolve_relay(&dut.relay);
         self.control.register_dut(resolved);
+        if !mcp_enabled {
+            self.duts.file.disabled_mcp_duts.insert(dut.id.clone());
+        }
         self.duts.add_saved_connection(dut);
         self.cancel_new_connection();
         // The DUT is now in `duts.file`, so the runtime gate can be derived.
@@ -1495,6 +1508,7 @@ impl Workbench {
         let index = self.duts.file.duts.len() - 1;
         self.select_connection(index);
         self.ensure_dut_mcp_endpoints();
+        self.sync_dedicated_mcp();
         Ok((index, connect))
     }
 
@@ -1509,6 +1523,7 @@ impl Workbench {
             match self.persist_new_connection() {
                 Ok((index, true)) => {
                     self.connection_open = false;
+                    self.mcp_switch_draft = None;
                     self.connect_dut(index, cx);
                 }
                 Ok((_, false)) => self.notify_toast(crate::i18n::label("saveBinding")),
@@ -1516,8 +1531,9 @@ impl Workbench {
                     self.notify_toast(format!("{} {err}", crate::i18n::label("saveFailed")));
                 }
             }
-        } else if self.save_duts() {
+        } else if self.save_duts_with_mcp(self.mcp_switch_draft.clone()) {
             self.connection_open = false;
+            self.mcp_switch_draft = None;
             let index = self.duts.selected;
             if let Some(dut) = self.duts.file.duts.get(index) {
                 if let Some(session_index) = self.device_session_index(&dut.id) {

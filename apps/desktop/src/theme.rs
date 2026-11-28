@@ -46,6 +46,9 @@ pub struct Palette {
     pub term_fg: Rgba,
     pub prompt: Rgba,
     pub match_: Rgba,
+    pub match_fg: Rgba,
+    pub current_match: Rgba,
+    pub current_match_fg: Rgba,
     pub backdrop: Rgba,
     // The color of the box-shadow effect in the prototype .dot file is #48cbb91a.
     pub accent_ring: Rgba,
@@ -95,7 +98,10 @@ pub const DARK: Palette = Palette {
     term: rgba_const(0x09_0f_18),
     term_fg: rgba_const(0xcf_db_e8),
     prompt: rgba_const(0x71_dd_bf),
-    match_: rgba_const(0xed_be_7a),
+    match_: rgba_const(0x4e_44_2f),
+    match_fg: rgba_const(0xff_ee_c9),
+    current_match: rgba_const(0xff_cb_73),
+    current_match_fg: rgba_const(0x25_1c_0d),
     backdrop: rgba_alpha(0x03_09_11, 0.68),
     accent_ring: rgba_alpha(0x48_cb_b9, 0.10),
     sidebar: rgba_const(0x0e_15_20),
@@ -122,7 +128,10 @@ pub const LIGHT: Palette = Palette {
     term: rgba_const(0xfb_fd_ff),
     term_fg: rgba_const(0x24_40_58),
     prompt: rgba_const(0x13_82_6b),
-    match_: rgba_const(0xa1_6b_11),
+    match_: rgba_const(0xf3_e8_c9),
+    match_fg: rgba_const(0x43_35_17),
+    current_match: rgba_const(0x84_4c_08),
+    current_match_fg: rgba_const(0xff_f7_e8),
     backdrop: rgba_alpha(0x03_09_11, 0.68),
     accent_ring: rgba_alpha(0x48_cb_b9, 0.10),
     sidebar: rgba_const(0xdf_e5_ec),
@@ -310,4 +319,33 @@ pub fn apply_brand(cx: &mut gpui_kit::App, mode: ThemeMode) {
     t2.button_secondary = gpui_kit::Hsla::from(p.raised).into();
     t2.button_secondary_hover = gpui_kit::Hsla::from(p.hover).into();
     t2.button_secondary_active = gpui_kit::Hsla::from(p.hover).into();
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::{DARK, LIGHT, Rgba};
+
+    fn luminance(color: Rgba) -> f32 {
+        let linear = |c: f32| {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+    }
+
+    #[test]
+    fn search_text_is_legible_in_both_themes() {
+        for p in [DARK, LIGHT] {
+            for (fg, bg) in [
+                (p.match_fg, p.match_),
+                (p.current_match_fg, p.current_match),
+            ] {
+                let (a, b) = (luminance(fg), luminance(bg));
+                assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5);
+            }
+        }
+    }
 }

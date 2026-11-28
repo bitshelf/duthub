@@ -27,9 +27,9 @@ for my $file (@ARGV) {
             }
             $i++;
         }
-        my $close = $i - 1;   # 指向匹配的 ')'
+        my $close = $i - 1;   # Index of the matching ')'
         my $before = substr($src, $close - 1, 1);
-        if ($before ne 'x') {   # 尾部不是 ", cx"
+        if ($before ne 'x') {   # Trailing text is not ", cx"
             # Find the last non-whitespace character.
             my $j = $close - 1;
             $j-- while $j > 0 && substr($src, $j, 1) =~ /\s/;

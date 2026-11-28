@@ -438,7 +438,7 @@ mod tests {
         drop(cmd_tx);
         let _ = join.unwrap().await;
 
-        let raw = std::fs::read(dir.join("sess-lio.bin")).unwrap();
+        let raw = bus.demo_wire.lock().unwrap().clone();
         let raw = String::from_utf8_lossy(&raw).to_string();
         // Verify the default LF suffix.
         assert!(
@@ -520,10 +520,10 @@ mod tests {
             processed,
             "all writes must reach the demo session (final [TX] echo visible)"
         );
-        // Flush the writer before inspecting the binary log.
+        // Flush the writer before inspecting the simulated wire.
         service.flush_session_logs("dut-norm");
         service.close_session("dut-norm").ok();
-        let raw = std::fs::read(dir.join("sess-dut-norm.bin")).unwrap();
+        let raw = service.bus.demo_wire.lock().unwrap().clone();
         let raw = String::from_utf8_lossy(&raw).to_string();
         // Expect CR between lines and the default LF suffix.
         assert!(

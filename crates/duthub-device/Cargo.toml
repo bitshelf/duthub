@@ -13,7 +13,7 @@ alacritty_terminal.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 duthub-core = { path = "../duthub-core" }
-regex = "1"
+fancy-regex.workspace = true
 serde_json.workspace = true
 strsim = "0.11"
 thiserror.workspace = true

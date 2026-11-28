@@ -13,5 +13,5 @@
 ## Light
 
 ```css
-:root[data-theme=light]{--bg:#f4f7fb;--rail:#eaf0f6;--surface:#ffffff;--panel:#f8fbff;--raised:#edf3fa;--hover:#e2ebf4;--border:#d3dee9;--line:#e2eaf2;--text:#182c40;--muted:#63798c;--faint:#8495a6;--accent:#167e75;--accent-weak:#d8f2ed;--blue:#1766ac;--warn:#a66e1d;--red:#a93e55;--shadow:0 14px 48px #465b721c;--term:#fbfdff;--term-fg:#244058;--prompt:#13826b;--match:#a16b11}
+:root[data-theme=light]{--bg:#f4f7fb;--rail:#eaf0f6;--surface:#ffffff;--panel:#f8fbff;--raised:#edf3fa;--hover:#e2ebf4;--border:#d3dee9;--line:#e2eaf2;--text:#182c40;--muted:#63798c;--faint:#8495a6;--accent:#167e75;--accent-weak:#d8f2ed;--accent-contrast:#071b1b;--blue:#1766ac;--warn:#a66e1d;--red:#a93e55;--term:#fbfdff;--term-fg:#244058;--prompt:#13826b;--match:#a16b11;--backdrop:#030911ad;--accent-ring:#48cbb91a;--sidebar:#dfe5ec;--shadow:0 14px 48px #465b721c}
 ```

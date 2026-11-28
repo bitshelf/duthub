@@ -1,6 +1,7 @@
 # 采集生命周期、Agent 按需取数与 HDMI 浮窗（设计）
 
-- 状态：设计 v5（2026-11-24 **范围收窄：纯 FFmpeg**；未实施，无代码改动）
+- 状态：设计 v5（2026-11-24 **范围收窄：纯 FFmpeg**）。**已实施（2026-11-28 工作树实测）**：本设计主体已落地——`apps/desktop/src/capture_backend.rs`、`capture_ui.rs`、`monitor_window.rs` 与 `crates/duthub-core/src/media_op.rs` 均已存在，`media_streams` 的 `op`（snapshot / recordStart / recordStop）、`DutAction::Capture` 授权（`GRANT_ACTIONS` 含 `Capture`，`pages/settings.rs:1065`）与 `CaptureSettings.idle_secs`（`model.rs:569`）均已接线；实现与本文的已核实偏差见 §5.2/§5.3/§5.8/§7.1 的「实现注记（2026-11-28）」。
+- 锚点说明：本文行号均为 2026-11-24 设计时的实测值；此后 `apps/desktop/src/workspace.rs` 已拆分为 `workspace/` 目录、`pages.rs` 已拆分为 `pages/` 目录，涉及这些文件的行号不再逐一对应（文件级引用按目录定位）。
 - 范围：`apps/desktop` 的采集生命周期（`media_page.rs` / `side_panel.rs` / `workspace.rs` / `mcp_runtime.rs`）、
   `crates/duthub-core` 的 `tools.capture` 扩展与 op DTO、`crates/duthub-mcp` 的媒体工具面、HDMI 预览浮窗
 - 相关：`docs/ARCHITECTURE.md`、`docs/API_CONTRACT.md`、`docs/SECURITY.md`、`docs/DATA_MODEL.md`、
@@ -618,6 +619,8 @@ pub enum MediaOpArgs {
 | `op=snapshot` | `{artifact:{path,bytes,width,height,note?,source}}` |
 | `op=recordStart` | `{recording:{recordingId,source,firstPath,note?,startedAtMs}}`（`firstPath` = `record()` 立刻返回的首段，`startedAtMs` = UNIX 毫秒） |
 | `op=recordStop` | `{artifact:{path,firstPath,bytes,rotated,durationSecs,note?,source}}` |
+
+> **实现注记（2026-11-28）**：落地的 artifact 对象在上表字段之外**新增了 `fileId` 与 `resourceUri`**——`media_artifact_json`（`crates/duthub-mcp/src/server.rs:575-621`）取 `path` 的文件名为 `fileId`，并附 `resourceUri = duthub://dut/{dutId}/files/{fileId}` 供 `resources/read` 直接读取（工具描述文案同此，`server.rs:1500`）；`recording` 对象字段与上表一致（`server.rs:624-632`）。上表其余形状逐字段仍成立。
 
 - **`segments[]` 全列出不可行**：`record()` 只返回首段、`poll_recording()` 只返回末段，轮转时中间段路径被 `path = new_path` 覆盖丢弃（`media.rs:401-409`），无法枚举。因此录屏只报 `firstPath`（首段）与 `path`（末段）＋ `rotated: bool`；`bytes` 是**末段**文件大小（§8.11）。
 - **`recordStart` / `recordStop` 必须配对**：`recordStart` 立即返回（`Capture::record` 同步拿到首段路径，`media.rs:378`），GUI 登记 `recordingId`；`recordStop` 用同一个 id 换产物。**没有被 `recordStop` 消耗的 id 不会自动回收**——录屏会一直持续到 `recordStop`、`stop_capture`（面板停止/绑定变更/DUT 删除）或进程退出。这是本设计明确接受的代价（§5.6 最后一行）。

@@ -1176,6 +1176,8 @@ pub struct Workbench {
     pub(crate) mcp_runtime: crate::mcp_runtime::McpRuntimeHandles,
     /// States shared with the MCP runtime (constructed from `HostManager`; T16 is used to prevent
     /// only online thread closures).
+    pub(crate) mcp_switch_draft: Option<(String, bool)>,
+    mcp_notifier: Arc<dyn duthub_mcp::notify::UserNotifier>,
     pub(crate) mcp_state: Arc<dyn duthub_mcp::state::McpState>,
     /// Live flash tool presets & ADB path mirrored into `RuntimeMcpState`.
     mcp_tools_config: Arc<Mutex<crate::mcp_runtime::RuntimeToolsConfig>>,
@@ -1397,7 +1399,7 @@ pub struct Workbench {
     agent_model_name: String,
     pub find_open: bool,
     pub find_query: String,
-    pub find_pattern: Option<regex::Regex>,
+    find: find::TerminalFind,
     pub rec_on: bool,
     pub rec_buffer: Vec<String>,
     /// System notifications to be displayed (Kit notifications, displayed through the Root layer
@@ -1444,7 +1446,7 @@ pub struct Workbench {
     /// clicking on the rule list row)
     pub(crate) serial_rule_selected: usize,
     /// Cached compiled prompt highlight rules (`Arc` avoids cloning Regex + Strings every frame).
-    highlight_cache: std::cell::RefCell<HashMap<String, Option<regex::Regex>>>,
+    highlight_cache: std::cell::RefCell<HashMap<String, Option<fancy_regex::Regex>>>,
     highlight_rules_cache: std::cell::RefCell<HighlightRulesCache>,
     /// Cached host MXC OS sandbox status (10s TTL) so render frames never run OS probes at 60 FPS.
     sandbox_status_cache:
@@ -2120,6 +2122,8 @@ impl Workbench {
             agent_host: None,
             agent_host_toasts: Arc::new(Mutex::new(Vec::new())),
             mcp_runtime: crate::mcp_runtime::McpRuntimeHandles::default(),
+            mcp_switch_draft: None,
+            mcp_notifier: runtime_state.clone(),
             mcp_state: mcp_state.clone(),
             mcp_tools_config,
             agent_access: access_ctx.clone(),
@@ -2183,7 +2187,7 @@ impl Workbench {
             agent,
             find_open: false,
             find_query: String::new(),
-            find_pattern: None,
+            find: find::TerminalFind::default(),
             rec_on: false,
             rec_buffer: Vec::new(),
             pending_toasts: toast.into_iter().collect(),
@@ -2449,11 +2453,18 @@ impl Workbench {
                 access_ctx.as_ref(),
                 mcp_port,
                 mcp_lan_access,
-                wb.settings.agent_access.listeners.clone(),
+                wb.settings
+                    .agent_access
+                    .listeners
+                    .iter()
+                    .filter(|l| l.dut_id.is_none())
+                    .cloned()
+                    .collect(),
                 snapshot_ref.clone(),
                 &wb_work_dir,
                 &mcp_bound_endpoint,
             );
+            wb.sync_dedicated_mcp();
         }
         wb
     }
@@ -2488,6 +2499,7 @@ impl Workbench {
 }
 
 mod agent_ctrl;
+mod find;
 mod inputs;
 mod render;
 mod sessions;

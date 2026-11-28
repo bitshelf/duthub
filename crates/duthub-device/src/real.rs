@@ -4,7 +4,7 @@
 //! Feed received bytes directly into the terminal emulator.
 //!   The device controls echo, prompts, the cursor, and ANSI modes.
 //!   The UI renders terminal snapshots without synthesizing local TX output.
-//! Record received bytes in the binary log and their UTF-8 text in the text log.
+//! Write the UTF-8 representation of received bytes to the text log.
 //!   The event bus also publishes the received chunks for MCP serial reads.
 //!   Transmitted bytes go to the audit log alone.
 //! Publish a disconnection event and then retry with exponential backoff.
@@ -106,7 +106,7 @@ pub async fn run_real_session(
                             Ok(n) => {
                                 let _span =
                                     tracing::info_span!("serial.receive", bytes = n).entered();
-                                // Publish the raw RX block to the binary log, text log, and serial event bus.
+                                // Pass RX bytes to the session log and serial event bus.
                                 ctx.emit_raw(&buf[..n]);
                                 // Feed the bytes into the emulator for echo, cursor updates, and ANSI behavior.
                                 parser.advance(&mut term, &buf[..n]);

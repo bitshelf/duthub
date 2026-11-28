@@ -515,6 +515,7 @@ pub fn default_duts() -> DutsFile {
         relay_boards: Vec::new(),
         alerts_by_dut: std::collections::BTreeMap::new(),
         garbled_by_dut: std::collections::BTreeMap::new(),
+        disabled_mcp_duts: std::collections::BTreeSet::new(),
         duts: Vec::new(),
     }
 }
@@ -750,6 +751,7 @@ mod tests {
             relay_boards: vec![],
             alerts_by_dut: std::collections::BTreeMap::new(),
             garbled_by_dut: std::collections::BTreeMap::new(),
+            disabled_mcp_duts: std::collections::BTreeSet::new(),
             duts: vec![media_dut.clone(), plain_dut],
         };
         save_duts_atomic(&dir, &duts).unwrap();

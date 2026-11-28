@@ -10,21 +10,80 @@
 //! The style of the cursor unit always takes precedence over others (inverted blocks cannot be
 //! overwritten by other styles).
 
-/// Compiled highlighting rules (Workbench caches the compilation results based on pattern strings).
+use std::ops::Range;
+
+/// A configured foreground rule compiled once for the terminal renderer.
+#[derive(Debug)]
 pub struct CompiledRule {
-    pub regex: regex::Regex,
+    pub regex: fancy_regex::Regex,
     pub color: String,
 }
 
-/// Compile a literal find query with offsets into the original text.
-pub fn terminal_search(query: &str) -> Option<regex::Regex> {
-    if query.is_empty() {
-        return None;
-    }
-    regex::RegexBuilder::new(&regex::escape(query))
+/// Byte ranges within one displayed terminal row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SearchHit {
+    pub row: usize,
+    pub bytes: Range<usize>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct RowMatches<'a> {
+    pub hits: &'a [SearchHit],
+    pub current: Option<usize>,
+}
+
+pub fn terminal_search(query: &str, regex_mode: bool) -> fancy_regex::Result<fancy_regex::Regex> {
+    let pattern = if regex_mode {
+        std::borrow::Cow::Borrowed(query)
+    } else {
+        fancy_regex::escape(query)
+    };
+    fancy_regex::RegexBuilder::new(&pattern)
         .case_insensitive(true)
+        .backtrack_limit(100_000)
         .build()
-        .ok()
+}
+
+pub fn search_row(
+    pattern: &fancy_regex::Regex,
+    text: &str,
+    row: usize,
+    hits: &mut Vec<SearchHit>,
+) -> fancy_regex::Result<()> {
+    for found in pattern.find_iter(text) {
+        let bytes = found?.range();
+        if !bytes.is_empty() {
+            hits.push(SearchHit { row, bytes });
+        }
+    }
+    Ok(())
+}
+
+/// Both the preview and terminal honor the optional named highlight group.
+pub fn rule_matches<'a>(
+    pattern: &'a fancy_regex::Regex,
+    text: &'a str,
+) -> impl Iterator<Item = fancy_regex::Result<fancy_regex::Match<'a>>> {
+    let named = pattern
+        .capture_names()
+        .any(|name| name == Some("highlight"));
+    pattern
+        .captures_iter(text)
+        .filter_map(move |result| match result {
+            Ok(captures) => if named {
+                captures.name("highlight")
+            } else {
+                captures.get(0)
+            }
+            .map(Ok),
+            Err(error) => Some(Err(error)),
+        })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SearchStyle {
+    Ordinary,
+    Current,
 }
 
 /// A single styled rendering segment: text + optional foreground override +
@@ -38,7 +97,7 @@ pub struct Segment {
     pub is_cursor: bool,
     /// This segment falls inside the active mouse text selection.
     pub selected: bool,
-    pub search_match: bool,
+    pub search_match: Option<SearchStyle>,
 }
 
 /// Splits a row into styled segments according to highlight rules and cursor.
@@ -46,7 +105,7 @@ pub struct Segment {
 /// beyond `text.chars().count()` appends a virtual trailing space cursor).
 #[cfg(test)]
 pub fn row_segments(text: &str, rules: &[CompiledRule], cursor_char: Option<u32>) -> Vec<Segment> {
-    row_segments_with_selection(text, rules, cursor_char, None, None)
+    row_segments_with_selection(text, rules, cursor_char, None, RowMatches::default())
 }
 
 /// Splits a row into styled segments with an optional character-offset selection
@@ -56,12 +115,9 @@ pub fn row_segments_with_selection(
     rules: &[CompiledRule],
     cursor_char: Option<u32>,
     selection: Option<(usize, usize)>,
-    search: Option<&regex::Regex>,
+    search: RowMatches,
 ) -> Vec<Segment> {
-    let mut hits = search
-        .into_iter()
-        .flat_map(|query| query.find_iter(text))
-        .peekable();
+    let mut hits = search.hits.iter().enumerate().peekable();
     // Fast path: plain text with no highlight rules, cursor, or selection.
     if rules.is_empty() && cursor_char.is_none() && selection.is_none() && hits.peek().is_none() {
         if text.is_empty() {
@@ -72,7 +128,7 @@ pub fn row_segments_with_selection(
             color: None,
             is_cursor: false,
             selected: false,
-            search_match: false,
+            search_match: None,
         }];
     }
 
@@ -96,7 +152,8 @@ pub fn row_segments_with_selection(
     // 1) Collect non-overlapping highlight spans in rule priority order.
     let mut ranges: Vec<(usize, usize, &str)> = Vec::new();
     for rule in rules {
-        let add_match = |m: regex::Match<'_>| {
+        let before = ranges.len();
+        let mut add_match = |m: fancy_regex::Match<'_>| {
             let start = byte_to_char(m.start());
             let end = byte_to_char(m.end());
             if start >= end || end > len {
@@ -107,17 +164,12 @@ pub fn row_segments_with_selection(
             }
             ranges.push((start, end, rule.color.as_str()));
         };
-        if rule
-            .regex
-            .capture_names()
-            .any(|name| name == Some("highlight"))
-        {
-            rule.regex
-                .captures_iter(text)
-                .filter_map(|captures| captures.name("highlight"))
-                .for_each(add_match);
-        } else {
-            rule.regex.find_iter(text).for_each(add_match);
+        for found in rule_matches(&rule.regex, text) {
+            let Ok(hit) = found else {
+                ranges.truncate(before);
+                break;
+            };
+            add_match(hit);
         }
     }
     if ranges.is_empty() && cursor_char.is_none() && selection.is_none() && hits.peek().is_none() {
@@ -129,7 +181,7 @@ pub fn row_segments_with_selection(
             color: None,
             is_cursor: false,
             selected: false,
-            search_match: false,
+            search_match: None,
         }];
     }
     ranges.sort_by_key(|(start, _, _)| *start);
@@ -148,13 +200,21 @@ pub fn row_segments_with_selection(
     let mut segments: Vec<Segment> = Vec::new();
     for (idx, ch) in chars.into_iter().enumerate() {
         let byte = char_byte_offsets[idx];
-        while hits.peek().is_some_and(|hit| hit.end() <= byte) {
+        while hits.peek().is_some_and(|(_, hit)| hit.bytes.end <= byte) {
             hits.next();
         }
         let is_cursor = Some(idx) == cursor_idx;
         let selected = selection.is_some_and(|(start, end)| idx >= start && idx < end);
-        let search_match =
-            !is_cursor && !selected && hits.peek().is_some_and(|hit| hit.start() <= byte);
+        let search_match = hits
+            .peek()
+            .filter(|(_, hit)| !is_cursor && !selected && hit.bytes.start <= byte)
+            .map(|(index, _)| {
+                if Some(*index) == search.current {
+                    SearchStyle::Current
+                } else {
+                    SearchStyle::Ordinary
+                }
+            });
         let color = if is_cursor { None } else { colors[idx] };
         if let Some(last) = segments.last_mut()
             && !is_cursor
@@ -180,7 +240,7 @@ pub fn row_segments_with_selection(
             color: None,
             is_cursor: true,
             selected: false,
-            search_match: false,
+            search_match: None,
         });
     }
     segments
@@ -194,7 +254,7 @@ mod tests {
         patterns
             .iter()
             .map(|(pattern, color)| CompiledRule {
-                regex: regex::Regex::new(pattern).unwrap(),
+                regex: fancy_regex::Regex::new(pattern).unwrap(),
                 color: (*color).to_string(),
             })
             .collect()
@@ -531,7 +591,7 @@ mod tests {
         let compiled: Vec<CompiledRule> = duthub_core::model::default_highlight_rules()
             .into_iter()
             .map(|rule| CompiledRule {
-                regex: regex::Regex::new(&rule.regex)
+                regex: fancy_regex::Regex::new(&rule.regex)
                     .expect("Built-in default rules must be compileable."),
                 color: rule.color,
             })
@@ -575,7 +635,7 @@ mod tests {
         let rules: Vec<_> = duthub_core::model::default_highlight_rules()
             .into_iter()
             .map(|rule| CompiledRule {
-                regex: regex::Regex::new(&rule.regex).unwrap(),
+                regex: fancy_regex::Regex::new(&rule.regex).unwrap(),
                 color: rule.color,
             })
             .collect();
@@ -599,40 +659,92 @@ mod tests {
 
     #[test]
     fn find_highlights_literal_matches_in_original_text() {
-        let search = terminal_search("d.g");
-        let segments =
-            row_segments_with_selection("中D.Gits d.g dig", &[], None, None, search.as_ref());
+        let pattern = terminal_search("d.g", false).unwrap();
+        let mut hits = Vec::new();
+        search_row(&pattern, "中D.Gits d.g dig", 0, &mut hits).unwrap();
+        let segments = row_segments_with_selection(
+            "中D.Gits d.g dig",
+            &[],
+            None,
+            None,
+            RowMatches {
+                hits: &hits,
+                current: Some(0),
+            },
+        );
         assert_eq!(texts(&segments), ["中", "D.G", "its ", "d.g", " dig"]);
         assert_eq!(
             segments.iter().map(|s| s.search_match).collect::<Vec<_>>(),
-            [false, true, false, true, false]
+            [
+                None,
+                Some(SearchStyle::Current),
+                None,
+                Some(SearchStyle::Ordinary),
+                None
+            ]
         );
-        assert!(terminal_search("").is_none());
+    }
+
+    #[test]
+    fn regex_search_supports_backtracking_and_skips_empty_matches() {
+        let text = "中ERR: 23 foo foo";
+        for (query, expected) in [(r"(?<=ERR: )\d+", "23"), (r"\b(\w+)\s+\1\b", "foo foo")] {
+            let mut hits = Vec::new();
+            search_row(&terminal_search(query, true).unwrap(), text, 2, &mut hits).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(&text[hits[0].bytes.clone()], expected);
+            assert_eq!(hits[0].row, 2);
+        }
+        let mut hits = Vec::new();
+        search_row(
+            &terminal_search(r"(?=foo)", true).unwrap(),
+            text,
+            0,
+            &mut hits,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 0);
+        assert!(terminal_search("[", true).is_err());
     }
 
     #[test]
     fn find_respects_foreground_selection_and_cursor() {
-        let search = terminal_search("DIG");
+        let mut hits = Vec::new();
+        search_row(
+            &terminal_search("DIG", false).unwrap(),
+            "digits",
+            0,
+            &mut hits,
+        )
+        .unwrap();
         let compiled = rules(&[("dig", "#abc")]);
         let segments = row_segments_with_selection(
             "digits",
             &compiled,
             Some(2),
             Some((1, 2)),
-            search.as_ref(),
+            RowMatches {
+                hits: &hits,
+                current: Some(0),
+            },
         );
         assert_eq!(texts(&segments), ["d", "i", "g", "its"]);
-        assert!(segments[0].search_match);
+        assert_eq!(segments[0].search_match, Some(SearchStyle::Current));
         assert_eq!(segments[0].color.as_deref(), Some("#abc"));
-        assert!(segments[1].selected && !segments[1].search_match);
-        assert!(segments[2].is_cursor && !segments[2].search_match);
+        assert!(segments[1].selected && segments[1].search_match.is_none());
+        assert!(segments[2].is_cursor && segments[2].search_match.is_none());
     }
 
     #[test]
     fn selection_splits_plain_and_highlighted_runs_while_preserving_text() {
         let compiled = rules(&[(r"root@KC", "#7ec699")]);
-        let segments =
-            row_segments_with_selection("root@KC:~# ls", &compiled, None, Some((4, 10)), None);
+        let segments = row_segments_with_selection(
+            "root@KC:~# ls",
+            &compiled,
+            None,
+            Some((4, 10)),
+            RowMatches::default(),
+        );
         let summary: Vec<(&str, Option<&str>, bool)> = segments
             .iter()
             .map(|s| (s.text.as_str(), s.color.as_deref(), s.selected))

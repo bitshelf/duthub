@@ -78,6 +78,7 @@ impl Workbench {
         {
             self.connection_dut_scope = None;
             self.connection_open = false;
+            self.mcp_switch_draft = None;
             self.open_dd = None;
         }
         let usb_debug_view = if self.connection_open {
@@ -804,10 +805,13 @@ impl Workbench {
             .min_w(px(260.))
             .min_h_0()
             .bg(p.term);
+        let terminal = self
+            .render_terminal(active, p, window, cx)
+            .into_any_element();
         if self.find_open {
             page = page.child(self.render_find_bar(window, p, cx));
         }
-        page = page.child(self.render_terminal(active, p, window, cx));
+        page = page.child(terminal);
         page
     }
 
@@ -849,6 +853,7 @@ impl Workbench {
         }
         if self.view != ViewMode::Serial {
             self.connection_open = false;
+            self.mcp_switch_draft = None;
             self.connection_dut_scope = None;
         }
         self.view = ViewMode::Serial;
@@ -1192,57 +1197,80 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let query = self.find_query.clone();
-        let total = self.find_pattern.as_ref().map_or(0, |pattern| {
-            self.sessions.get(self.active_session).map_or(0, |v| {
-                v.lines
-                    .iter()
-                    .map(|line| line.text.as_ref())
-                    .chain(v.displayed_rows().map(|row| row.text.as_str()))
-                    .filter(|line| pattern.is_match(line))
-                    .count()
-            })
-        });
+        let count = self.find.count();
         let mut bar = div()
             .flex()
             .items_center()
-            .gap(px(9.))
-            .h(px(47.))
-            .px(px(20.))
+            .gap(px(4.))
+            .h(px(42.))
+            .px(px(8.))
             .bg(p.surface)
             .border_b_1()
             .border_color(p.border)
             .child(icon("search").size(px(15.)).text_color(p.muted));
-        let input = div()
-            .min_w_0()
-            .max_w(px(360.))
-            .flex_1()
-            .child(self.text_field(
-                In::Find,
-                &query,
-                crate::i18n::label("findTerminal"),
-                false,
-                p,
-                window,
-                cx,
-            ));
+        let input = div().min_w_0().flex_1().child(self.text_field(
+            In::Find,
+            &query,
+            crate::i18n::label("findTerminal"),
+            false,
+            p,
+            window,
+            cx,
+        ));
         bar = bar
             .child(input)
             .child(
+                gpui_kit::component::button::Button::new("find-regex")
+                    .compact()
+                    .w(px(30.))
+                    .label(".*")
+                    .tooltip(i18n::label("findRegex"))
+                    .when(self.find.regex, |button| {
+                        button.bg(p.accent_weak).text_color(p.accent)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.find.regex = !this.find.regex;
+                        cx.notify();
+                    })),
+            )
+            .child(
                 div()
-                    .min_w(px(56.))
-                    .text_center()
-                    .text_size(px(11.))
-                    .font_family(crate::theme::MONO_FONT)
-                    .text_color(p.muted)
-                    .child(SharedString::from(format!("0 / {total}"))),
+                    .text_size(px(12.))
+                    .min_w_0()
+                    .truncate()
+                    .when(self.find.error.is_some(), |status| status.text_color(p.red))
+                    .child(SharedString::from(
+                        self.find
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| self.find.status()),
+                    )),
+            )
+            .children(
+                [
+                    (true, "find-prev", "↑", "findPrevious"),
+                    (false, "find-next", "↓", "findNext"),
+                ]
+                .into_iter()
+                .map(|(previous, id, label, tip)| {
+                    gpui_kit::component::button::Button::new(id)
+                        .compact()
+                        .w(px(28.))
+                        .label(label)
+                        .tooltip(i18n::label(tip))
+                        .disabled(count == 0)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.navigate_find(previous);
+                            cx.notify();
+                        }))
+                }),
             )
             .child(
                 div()
                     .id("find-close")
-                    .ml_auto()
                     .flex_shrink_0()
                     .on_click(cx.listener(|this, _ev, _win, cx| {
-                        this.find_open = false;
+                        this.close_find();
                         cx.notify();
                     }))
                     .size(px(29.))
@@ -1278,6 +1306,9 @@ impl Workbench {
             .is_some_and(|session| session.follow_terminal_tail(near_bottom, scroll_on_output))
         {
             self.terminal_scroll.scroll_to_bottom();
+        }
+        if self.find_open {
+            self.refresh_find(cx);
         }
         // Real session (PuTTY mode): When the viewport size changes, execute term.resize(cols,
         // rows).
@@ -1559,7 +1590,7 @@ impl Workbench {
                             items.push(
                                 Self::terminal_line_item(
                                     line,
-                                    this.find_pattern.as_ref(),
+                                    this.find.row(idx),
                                     sel_range,
                                     selection_bg,
                                     row_height,
@@ -1580,7 +1611,7 @@ impl Workbench {
                                 Self::terminal_row_item(
                                     session,
                                     row_idx,
-                                    this.find_pattern.as_ref(),
+                                    this.find.row(idx),
                                     &highlight_rules,
                                     sel_range,
                                     selection_bg,
@@ -1630,10 +1661,20 @@ impl Workbench {
         viewport.into_any_element()
     }
 
+    fn find_highlight(cell: Div, style: crate::highlight::SearchStyle, p: &Palette) -> Div {
+        if style == crate::highlight::SearchStyle::Current {
+            cell.bg(p.current_match)
+                .text_color(p.current_match_fg)
+                .underline()
+        } else {
+            cell.bg(p.match_).text_color(p.match_fg)
+        }
+    }
+
     /// Render an annotation at the same fixed height as a terminal row.
     pub(super) fn terminal_line_item(
         line: &LogLine,
-        query: Option<&regex::Regex>,
+        query: crate::highlight::RowMatches,
         selection: Option<(usize, usize)>,
         selection_bg: gpui_kit::Rgba,
         row_height: Pixels,
@@ -1652,7 +1693,7 @@ impl Workbench {
             .flex()
             .flex_none()
             .when(is_mark, |label| label.text_size(font_size * 0.84));
-        if query.is_some_and(|pattern| pattern.is_match(&line.text)) || selection.is_some() {
+        if !query.hits.is_empty() || selection.is_some() {
             let segments = crate::highlight::row_segments_with_selection(
                 &line.text,
                 &[],
@@ -1664,7 +1705,9 @@ impl Workbench {
                 div()
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .when(segment.search_match, |cell| cell.bg(p.match_))
+                    .when_some(segment.search_match, |cell, style| {
+                        Self::find_highlight(cell, style, p)
+                    })
                     .when(segment.selected, |cell| cell.bg(selection_bg))
                     .child(SharedString::from(segment.text))
             }));
@@ -1709,7 +1752,7 @@ impl Workbench {
                 let compiled = if let Some(compiled) = cache.get(&rule.regex) {
                     compiled.clone()
                 } else {
-                    let compiled = regex::Regex::new(&rule.regex).ok();
+                    let compiled = fancy_regex::Regex::new(&rule.regex).ok();
                     cache.insert(rule.regex.clone(), compiled.clone());
                     compiled
                 };
@@ -1736,7 +1779,7 @@ impl Workbench {
     pub(super) fn terminal_row_item(
         session: &SessionView,
         idx: usize,
-        query: Option<&regex::Regex>,
+        query: crate::highlight::RowMatches,
         highlight_rules: &[crate::highlight::CompiledRule],
         selection: Option<(usize, usize)>,
         selection_bg: gpui_kit::Rgba,
@@ -1767,7 +1810,7 @@ impl Workbench {
         );
         if segments.len() == 1
             && !segments[0].is_cursor
-            && !segments[0].search_match
+            && segments[0].search_match.is_none()
             && !segments[0].selected
             && segments[0].color.is_none()
         {
@@ -1788,8 +1831,8 @@ impl Workbench {
                     }
                     if segment.selected {
                         cell = cell.bg(selection_bg);
-                    } else if segment.search_match {
-                        cell = cell.bg(p.match_);
+                    } else if let Some(style) = segment.search_match {
+                        cell = Self::find_highlight(cell, style, p);
                     }
                     cell.child(SharedString::from(segment.text))
                 }
@@ -2077,6 +2120,7 @@ impl Workbench {
         crate::data::remove_connection(&mut self.duts.file, dut_id);
         self.a2a_tokens.remove(dut_id);
         self.duts.forget_saved_bindings(dut_id);
+        self.sync_dedicated_mcp();
         self.media.reconcile_bindings(&self.duts);
         self.alerts
             .lock()
@@ -2292,10 +2336,17 @@ impl Workbench {
         menu = menu.child(
             item("tctx-find", crate::i18n::label("findShort")).on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _ev: &MouseDownEvent, _win, cx| {
+                cx.listener(move |this, _ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     this.terminal_ctx = None;
-                    this.find_open = !this.find_open;
+                    if this.find_open {
+                        this.close_find();
+                    } else {
+                        this.find_open = true;
+                        let query = this.find_query.clone();
+                        this.line_editor(In::Find, &query, i18n::label("findTerminal"), window, cx)
+                            .update(cx, |state, cx| state.focus(window, cx));
+                    }
                     cx.notify();
                 }),
             ),
@@ -2471,6 +2522,7 @@ impl Workbench {
                         icon_btn("close-connection-dock", "x", p).on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.connection_open = false;
+                                this.mcp_switch_draft = None;
                                 this.connection_dut_scope = None;
                                 this.open_dd = None;
                                 cx.notify();

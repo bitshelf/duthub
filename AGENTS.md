@@ -5,7 +5,7 @@ Rust 工作区，桌面应用使用 gpui-kit。修改前先读本文件，按任
 ## 构建与验收
 
 - 源码与新增测试使用 Rust。Node 和 Perl 仅用于既有资产生成器。
-- Cargo 编译产物统一写入本仓库的 target/，禁止使用 C 盘或仓库外的 CARGO_TARGET_DIR。存在并行构建时，先确认目标目录和进程归属。
+- Cargo 编译产物统一写入本仓库的 target/，禁止使用仓库外的 CARGO_TARGET_DIR。存在并行构建时，先确认目标目录和进程归属。
 - 在仓库根目录用 Git Bash 运行 scripts/regression。门禁依次检查 cargo fmt --all --check、cargo clippy --workspace --all-targets --all-features -- -D warnings（含 pedantic）与 cargo test --workspace。全功能验收另跑 cargo test --workspace --all-features。
 - 只有涉及窗口渲染时才加 --desktop-self-test。真实测试区分软件、原生 Windows 与硬件结果。涉及 unsafe 时运行目标相关的 cargo +nightly miri test，记录平台限制，Win32 路径补原生测试。
 - Windows release 链接前确认对应 Duthub.exe / duthub-mcp.exe 已退出。遇到锁定或 PDB 竞争先核对正在运行的实例、构建路径和产物，不终止其他任务的进程。Windows FXC 路径由 .cargo/config.toml 和 CI 探测提供。
@@ -34,7 +34,7 @@ Rust 工作区，桌面应用使用 gpui-kit。修改前先读本文件，按任
 
 ## Agent 与接入
 
-- MCP HTTP 默认回环，局域网必须显式开启并强制 Bearer。授权使用实际监听器和已绑定 DUT。Token、租约句柄和审批是不同凭据，设备派发前复核。Plan 白名单同时用于发现和分发。
+- MCP HTTP 局域网必须显式开启并强制 Bearer。授权使用实际监听器和已绑定 DUT。Token、租约句柄和审批是不同凭据，设备派发前复核。Plan 白名单同时用于发现和分发。
 - 新 MCP 工具同步检查注册、Skill 生成和 API 契约。MCP Skill 工具返回正文，GUI 导出才写文件。串口写回执表示入队，实际执行由设备回显确认。
 - Agent 会话按稳定 DUT ID 绑定，恢复草稿、结果和告警时保持原目标。启动期、运行期与停止期都要有明确的资源所有者。后台结果回填前核对代数，停止时清理访问凭据、监听器和子进程。
 - 沙箱由 mxc-sdk 提供 OS 强制边界。先校验策略再创建单元。Windows 无默认环境继承时仍需 SYSTEMROOT，并把 LOCALAPPDATA 指向单元内部。不要恢复手写提权路径或为验证而自动降级隔离。

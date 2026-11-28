@@ -530,6 +530,7 @@ impl ConnectionPanel {
             let dut_id = dut.id.clone();
             let title = gpui_kit::component::button::Button::new(key)
                 .ghost()
+                .toggled(!collapsed)
                 .label(self.title)
                 .icon(
                     crate::icons::kit_icon(self.icon)
@@ -902,6 +903,23 @@ pub(super) fn mcp_panel(
         return div();
     };
     let saved = !w.duts.editing_new_connection;
+    let enabled = w.mcp_enabled_for_form(&dut.id);
+    let target = dut.id.clone();
+    let header = ConnectionPanel::new(
+        "mcpServiceTitle",
+        "link",
+        crate::i18n::label("mcpServiceTitle"),
+    )
+    .control(toggle("dut-mcp-toggle", enabled, p).on_click(cx.listener(
+        move |w, checked, _, cx| {
+            w.mcp_switch_draft = Some((target.clone(), *checked));
+            w.duts.mark_connection_dirty();
+            cx.notify();
+        },
+    )));
+    if !enabled {
+        return header.render(w, None, p, cx);
+    }
     let lan_ip = detected_lan_ip(w);
     let endpoint = w.dut_mcp_endpoint(&dut.id);
     let port_value = w.input_value(In::DutMcpPort);
@@ -1097,12 +1115,7 @@ pub(super) fn mcp_panel(
         };
         body = body.child(subtle(status, p));
     }
-    ConnectionPanel::new(
-        "mcpServiceTitle",
-        "link",
-        crate::i18n::label("mcpServiceTitle"),
-    )
-    .render(w, Some(body), p, cx)
+    header.render(w, Some(body), p, cx)
 }
 
 pub(crate) fn render_about(p: &'static Palette) -> Div {

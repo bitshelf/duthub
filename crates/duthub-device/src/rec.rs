@@ -1,16 +1,5 @@
-//! Structured record log (`.rec`): the third session-log stream.
-//!
-//! Fixed-layout, little-endian, self-validating record framing. Headers are
-//! written via zerocopy derives (no manual byte packing) and parsed back
-//! zero-copy (`FromBytes::ref_from_prefix` over borrowed buffers — no
-//! per-record allocation until the caller materializes display text). Format
-//! spec: `docs/reference/REC_LOG_FORMAT.md`.
-//!
-//! Losslessness is inherited from the session-log pipeline: records are
-//! written by the same writer thread as `.log`/`.bin` with per-entry flush
-//! (AGENTS.md pit #47). `.bin` remains the verbatim-byte authority; `.rec`
-//! is the typed, timestamped, indexable companion that also feeds the
-//! desktop terminal log view.
+//! Legacy structured serial log format. New sessions persist only text.
+//! See `docs/reference/REC_LOG_FORMAT.md` for the file layout.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};

@@ -11,11 +11,11 @@ const outDir = process.argv[2] ?? join(scriptDir, "..", "apps", "desktop", "asse
 mkdirSync(outDir, { recursive: true });
 
 // Geometry on the 256-pixel design grid
-const R = 8, RS = 240, RR = 56; // 背景圆角方
-const INK = [7, 16, 24];        // 机器人主体色（深色）
-const GLOW = [235, 255, 250];   // 眼睛发光色（近白）
-const TEAL_A = [90, 220, 198];  // 渐变亮端
-const TEAL_B = [36, 146, 128];  // 渐变暗端
+const R = 8, RS = 240, RR = 56; // Rounded-square background
+const INK = [7, 16, 24];        // Robot body color (dark)
+const GLOW = [235, 255, 250];   // Eye glow color (near-white)
+const TEAL_A = [90, 220, 198];  // Gradient bright end
+const TEAL_B = [36, 146, 128];  // Gradient dark end
 
 // Rounded robot head
 const HEAD = { x: 64, y: 92, w: 128, h: 96, r: 24 };
@@ -96,13 +96,13 @@ function coverage(sample) {
 
 function render(size) {
   const px = new Uint8Array(size * size * 4);
-  const k = 256 / size; // 每个目标像素覆盖的设计坐标块
+  const k = 256 / size; // Design-coordinate span covered by each target pixel
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const c = coverage({ x: x * k, y: y * k, k });
       const dbg = x === 128 && y === 52;
       if (dbg) console.error('cov(128,52):', JSON.stringify(c));
-      if (c.inside <= 0) continue; // 透明（窗口圆角外）
+      if (c.inside <= 0) continue; // Transparent (outside the rounded window)
       // Interpolate the teal gradient diagonally.
       const t = (x * k + y * k) / 512;
       let r = TEAL_A[0] + (TEAL_B[0] - TEAL_A[0]) * t;

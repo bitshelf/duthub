@@ -1114,6 +1114,7 @@ pub struct McpRuntimeHandles {
     snapshot_writer: Option<SnapshotWriter>,
     pub main: Option<ListenerHandle>,
     pub extras: Vec<ListenerHandle>,
+    dedicated: HashMap<String, (String, ListenerHandle)>,
     /// Capture binding or startup failures as port and reason pairs.
     /// The Agent access and connection management pages show active endpoints and
     /// why a configured port did not start.
@@ -1130,8 +1131,77 @@ impl McpRuntimeHandles {
         if let Some(handle) = self.main.take() {
             let _ = handle.shutdown_and_join_with_timeout(timeout);
         }
+        for (_, (_, handle)) in self.dedicated.drain() {
+            let _ = handle.shutdown_and_join_with_timeout(timeout);
+        }
         for handle in self.extras.drain(..) {
             let _ = handle.shutdown_and_join_with_timeout(timeout);
+        }
+    }
+
+    pub(super) fn sync_dedicated<'a>(
+        &mut self,
+        desired: impl Iterator<Item = &'a duthub_core::agent_access::AgentListener>,
+        state: &Arc<dyn McpState>,
+        notifier: Option<&Arc<dyn UserNotifier>>,
+        access: Option<&Arc<AccessContext>>,
+        lan: bool,
+    ) {
+        let desired: HashMap<_, _> = desired
+            .filter_map(|listener| {
+                Some((
+                    listener.id.as_str(),
+                    (listener.dut_id.as_deref()?, listener.port),
+                ))
+            })
+            .collect();
+        let stopped: Vec<_> = self
+            .dedicated
+            .keys()
+            .filter(|id| {
+                desired
+                    .get(id.as_str())
+                    .is_none_or(|(dut, _)| self.dedicated[*id].0 != *dut)
+            })
+            .cloned()
+            .collect();
+        for id in stopped {
+            if let Some((_, handle)) = self.dedicated.remove(&id) {
+                let _ = handle.shutdown_and_join_with_timeout(Duration::from_millis(500));
+            }
+        }
+        let Some(access) = access.filter(|ctx| ctx.auth.enabled()) else {
+            return;
+        };
+        let ip = if lan {
+            Ipv4Addr::UNSPECIFIED
+        } else {
+            Ipv4Addr::LOCALHOST
+        };
+        for (id, (dut, port)) in desired {
+            if self.dedicated.contains_key(id) {
+                continue;
+            }
+            self.failures.retain(|(failed, _)| *failed != port);
+            let result = std::net::TcpListener::bind((ip, port))
+                .map_err(|e| e.to_string())
+                .and_then(|listener| {
+                    duthub_mcp::transport::spawn_http_listener_on(
+                        listener,
+                        state.clone(),
+                        Some(access.clone()),
+                        Some(Arc::from(id)),
+                        Some(Arc::from(dut)),
+                        notifier.cloned(),
+                    )
+                });
+            match result {
+                Ok(handle) => {
+                    self.dedicated
+                        .insert(id.to_owned(), (dut.to_owned(), handle));
+                }
+                Err(error) => self.failures.push((port, error)),
+            }
         }
     }
 
@@ -1308,6 +1378,41 @@ pub fn spawn_mcp_runtime(
 #[cfg(test)]
 mod tests {
     use super::NotifyRateLimiter;
+
+    #[test]
+    fn dedicated_endpoints_stop_and_resume_independently() {
+        use duthub_core::agent_access::{AgentAccessSettings, AgentListener};
+        use duthub_mcp::{auth_http::AccessContext, snapshot::SnapshotState, state::McpState};
+        use std::net::TcpStream;
+        use std::sync::Arc;
+        let access = Arc::new(AccessContext::new(
+            duthub_core::AgentAccessRuntime::from_settings(AgentAccessSettings {
+                enabled: true,
+                ..Default::default()
+            }),
+            Arc::new(duthub_core::lease::ControlLeaseManager::new(None)),
+            duthub_core::audit::AuditSink::memory(),
+        ));
+        let state: Arc<dyn McpState> = Arc::new(SnapshotState::empty());
+        let mut handles = super::McpRuntimeHandles::default();
+        let mut listeners = ["a", "b"].map(|id| AgentListener {
+            id: id.into(),
+            dut_id: Some(id.into()),
+            port: 0,
+        });
+        handles.sync_dedicated(listeners.iter(), &state, None, Some(&access), false);
+        let a = handles.dedicated["a"].1.endpoint;
+        let b = handles.dedicated["b"].1.endpoint;
+        listeners[0].port = a.port();
+        drop(TcpStream::connect(a).unwrap());
+        handles.sync_dedicated(listeners[1..].iter(), &state, None, Some(&access), false);
+        assert!(std::net::TcpListener::bind(a).is_ok());
+        drop(TcpStream::connect(b).unwrap());
+        handles.sync_dedicated(listeners.iter(), &state, None, Some(&access), false);
+        drop(TcpStream::connect(a).unwrap());
+        assert_eq!(handles.dedicated["b"].1.endpoint, b);
+        handles.shutdown();
+    }
 
     #[test]
     fn credential_bucket_allows_burst_then_refills() {

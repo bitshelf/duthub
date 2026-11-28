@@ -14,6 +14,7 @@ fn empty_duts() -> DutsFile {
         relay_boards: Vec::new(),
         alerts_by_dut: std::collections::BTreeMap::new(),
         garbled_by_dut: std::collections::BTreeMap::new(),
+        disabled_mcp_duts: std::collections::BTreeSet::new(),
         duts: Vec::new(),
     }
 }
@@ -25,6 +26,22 @@ fn empty_garbled_map_is_not_serialized() {
     let raw = serde_json::to_value(empty_duts()).unwrap();
     assert!(raw.get("garbledByDut").is_none(), "{raw}");
     assert!(raw.get("alertsByDut").is_none(), "{raw}");
+}
+
+#[test]
+fn dedicated_mcp_defaults_on_and_disabled_ids_survive_reload() {
+    let legacy = serde_json::json!({"version": 1});
+    let mut file: DutsFile = serde_json::from_value(legacy).unwrap();
+    assert!(
+        serde_json::to_value(&file)
+            .unwrap()
+            .get("disabledMcpDuts")
+            .is_none()
+    );
+    file.disabled_mcp_duts.insert("dut-a".into());
+    let raw = serde_json::to_value(&file).unwrap();
+    assert_eq!(raw["disabledMcpDuts"], serde_json::json!(["dut-a"]));
+    assert_eq!(serde_json::from_value::<DutsFile>(raw).unwrap(), file);
 }
 
 #[test]

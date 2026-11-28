@@ -70,6 +70,7 @@ pub fn remove_connection(file: &mut DutsFile, dut_id: &str) -> bool {
     let before = file.duts.len();
     file.duts.retain(|dut| dut.id != dut_id);
     file.alerts_by_dut.remove(dut_id);
+    file.disabled_mcp_duts.remove(dut_id);
     file.garbled_by_dut.remove(dut_id);
     file.duts.len() != before
 }

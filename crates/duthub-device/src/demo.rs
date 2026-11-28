@@ -21,7 +21,6 @@ use duthub_core::{DeviceError, DeviceResult};
 
 use crate::bus::EventBus;
 use crate::logs::SessionLogWriter;
-use crate::rec::RecKind;
 use crate::session::LineEnding;
 
 /// Maximum number of bytes merged into one keyboard write.
@@ -143,13 +142,13 @@ pub(crate) enum LogMsg {
         bytes: Vec<u8>,
         text: String,
     },
-    /// Record transmitted bytes and their TX annotation.
+    /// Record the TX annotation and whether the command carried wire bytes.
     Tx {
-        wire: Vec<u8>,
+        wire_activity: bool,
         text: String,
     },
-    /// Record keyboard bytes in the binary log only.
-    Keystrokes(Vec<u8>),
+    /// Track keyboard activity for boot segmentation.
+    Keystrokes(bool),
     /// Append a text annotation.
     Note(String),
     /// Append a segment marker and emit an error annotation if it fails.
@@ -200,27 +199,22 @@ fn apply_log_msg(
             LogMsg::Raw { bytes, text } => writer
                 .append_rx(bytes, &text)
                 .map_or_else(LogOutcome::Failed, |()| LogOutcome::Ok),
-            LogMsg::Tx { wire, text } => {
-                let _ = writer.append(&wire, &text);
-                let _ = writer.append_rec(RecKind::Tx, &wire);
+            LogMsg::Tx {
+                wire_activity,
+                text,
+            } => {
+                let _ = writer.append_line(wire_activity, &text);
                 LogOutcome::Ok
             }
-            LogMsg::Keystrokes(bytes) => {
-                let _ = writer.append_raw(&bytes);
-                let _ = writer.append_rec(RecKind::Keystrokes, &bytes);
+            LogMsg::Keystrokes(active) => {
+                let _ = writer.observe_keystrokes(active);
                 LogOutcome::Ok
             }
             LogMsg::Note(line) => {
                 let _ = writer.note(&line);
-                let _ = writer.append_rec(RecKind::Note, line.as_bytes());
                 LogOutcome::Ok
             }
             LogMsg::Mark(line) => {
-                // Rec first: `mark()` splits afterwards (normal mode), so the
-                // mark record lands in the OLD segment — same placement as the
-                // `.log` mark line. A rec error never turns a landed mark into
-                // LogOutcome::Failed.
-                let _ = writer.append_rec(RecKind::Mark, line.as_bytes());
                 let result = writer.mark(&line);
                 match result {
                     Ok(()) => LogOutcome::Ok,
@@ -534,11 +528,16 @@ impl SessionCtx {
     }
 
     /// The demo echoes transmitted text into the terminal stream.
-    /// The binary log stores the wire bytes and the text log stores the TX annotation.
     pub fn emit_tx(&self, wire_payload: &str, display_text: &str) {
+        #[cfg(test)]
+        self.bus
+            .demo_wire
+            .lock()
+            .unwrap()
+            .extend_from_slice(wire_payload.as_bytes());
         let display = single_line_tx(display_text);
         self.enqueue_log(LogMsg::Tx {
-            wire: wire_payload.as_bytes().to_vec(),
+            wire_activity: !wire_payload.is_empty(),
             text: format!("[TX] {display}"),
         });
         self.bus.publish(
@@ -548,13 +547,13 @@ impl SessionCtx {
         );
     }
 
-    /// Real line writes store wire bytes and a TX annotation in the logs.
+    /// Real line writes store a TX annotation in the text log.
     /// They do not emit local terminal echo or a transmit event.
     /// The emulator renders the target shell's own output.
     pub fn log_tx(&self, wire_payload: &[u8], display_text: &str) {
         let display = single_line_tx(display_text);
         self.enqueue_log(LogMsg::Tx {
-            wire: wire_payload.to_vec(),
+            wire_activity: !wire_payload.is_empty(),
             text: format!("[TX] {display}"),
         });
     }
@@ -583,10 +582,10 @@ impl SessionCtx {
         });
     }
 
-    /// For real keyboard writes, record only the original bytes.
+    /// Track keyboard activity without echoing the keys locally.
     /// The device echo supplies subsequent text.
     pub fn log_keystrokes(&self, bytes: &[u8]) {
-        self.enqueue_log(LogMsg::Keystrokes(bytes.to_vec()));
+        self.enqueue_log(LogMsg::Keystrokes(!bytes.is_empty()));
     }
 
     /// Publish a new hardware terminal snapshot for complete viewport replacement.
@@ -643,7 +642,6 @@ impl Drop for SessionCtx {
 /// Escape CR and LF as text in TX annotations.
 /// This keeps each annotation on one log line.
 /// Readers cannot mistake continuations for device output.
-/// The binary log still preserves the transmitted bytes exactly.
 fn single_line_tx(text: &str) -> String {
     text.replace('\r', "\\r").replace('\n', "\\n")
 }
@@ -995,7 +993,7 @@ mod tests {
 
     /// Single-line `[TX]` annotations: both `emit_tx` (terminal bus) and `log_tx`
     /// (`.log` audit stream) escape newlines in `display_text` as literal `\n`/`\r`
-    /// with no unprefixed continuation lines, while `.bin` retains exact wire bytes.
+    /// with no unprefixed continuation lines.
     #[test]
     fn tx_annotation_is_single_line_for_multiline_text() {
         let dir = std::env::current_dir()
@@ -1035,16 +1033,10 @@ mod tests {
             !text.lines().any(|line| line == "echo C2"),
             ".log must not contain unprefixed [TX] continuation lines: {text:?}"
         );
-        // `.bin` preserves exact wire bytes without escaping.
-        let raw = std::fs::read(dir.join("sess-txml.bin")).unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&raw),
-            "echo C1\necho C2\necho C1\recho C2\r\n"
-        );
+        assert!(!dir.join("sess-txml.bin").exists());
     }
 
-    /// Log writer persists records in enqueue order (lossless guarantee): after
-    /// async queueing of RX/TX/keystrokes/notes/marks, `.log` and `.bin` preserve call order.
+    /// The writer persists text entries in enqueue order.
     #[test]
     fn log_writer_preserves_enqueue_order_and_drains() {
         let dir = std::env::current_dir()
@@ -1095,9 +1087,6 @@ mod tests {
             }),
             "RX after mark must land in the new segment: {seg_files:?}"
         );
-        let raw = std::fs::read(dir.join("sess-logorder.bin")).unwrap();
-        let raw = String::from_utf8_lossy(&raw).to_string();
-        assert!(raw.contains("rx-1tx-1key-1"), "byte order: {raw:?}");
     }
 
     /// Drop drain: dropping `SessionCtx` without calling `flush_logs` must still
@@ -1410,7 +1399,7 @@ mod tests {
 
     /// PERF-2: `emit_raw` synchronously publishes `SerialChunk` to the bus (preserving
     /// MCP `serial_read` / audit visibility) with zero disk I/O on the caller thread.
-    /// Holding the log mutex blocks the writer thread deterministically so `.log`/`.bin`
+    /// Holding the log mutex blocks the writer thread deterministically so the log can
     /// stay empty until released, then drain in order on `flush_logs`.
     #[test]
     fn emit_raw_publishes_to_bus_synchronously_and_defers_disk_to_writer() {
@@ -1449,12 +1438,6 @@ mod tests {
             "",
             "zero caller-thread disk I/O: .log must stay empty while writer is blocked"
         );
-        assert!(
-            std::fs::read(dir.join("sess-busio.bin"))
-                .unwrap()
-                .is_empty(),
-            "zero caller-thread disk I/O: .bin must stay empty while writer is blocked"
-        );
         drop(guard);
         // 4) Flush barrier ensures all queued messages are written and flushed in order.
         ctx.flush_logs();
@@ -1463,20 +1446,13 @@ mod tests {
             text, "rx-bus-1\nrx-bus-2\n[TX] tx-bus\n",
             "writer thread must flush queued records in order after unlock"
         );
-        assert_eq!(
-            String::from_utf8_lossy(&std::fs::read(dir.join("sess-busio.bin")).unwrap()),
-            "rx-bus-1rx-bus-2tx-bus",
-            ".bin byte order must match enqueue order"
-        );
     }
 
     // ---- Session shutdown drain (LOG-6: Drop drain + byte-exact preservation) ----
 
-    /// LOG-6: dropping `SessionCtx` without flushing drains every queued record on the
-    /// writer thread via condvar wait; `.bin` matches the exact byte concatenation of
-    /// RX/TX/keystrokes/notes (including multibyte UTF-8, `\r\n`, and `0x7f`).
+    /// Dropping the context drains mixed event types in enqueue order.
     #[test]
-    fn ctx_drop_drains_mixed_stream_byte_exact_in_order() {
+    fn ctx_drop_drains_mixed_events_in_order() {
         let dir = std::env::current_dir()
             .unwrap()
             .join("target/test-tmp/demo/log6-drop-order")
@@ -1496,20 +1472,6 @@ mod tests {
         ctx.log_keystrokes(&[b'K', b'2', 0x7f]);
         ctx.emit_text("[note] N2", ChunkStyle::Dim);
         drop(ctx); // Drop directly without flushing; Drop closes the channel and waits for drain.
-        let mut expected = Vec::new();
-        expected.extend_from_slice(b"R1");
-        expected.extend_from_slice(b"T1");
-        expected.extend_from_slice(b"K1");
-        expected.extend_from_slice(b"[note] N1");
-        expected.extend_from_slice("R2-中文".as_bytes());
-        expected.extend_from_slice(b"T2\r\n");
-        expected.extend_from_slice(&[b'K', b'2', 0x7f]);
-        expected.extend_from_slice(b"[note] N2");
-        let raw = std::fs::read(dir.join("sess-drop6.bin")).unwrap();
-        assert_eq!(
-            raw, expected,
-            ".bin must equal exact byte concatenation in enqueue order"
-        );
         let text = std::fs::read_to_string(dir.join("sess-drop6.log")).unwrap();
         assert_eq!(
             text, "R1\n[TX] T1\n[note] N1\nR2-中文\n[TX] T2\n[note] N2\n",
@@ -1517,89 +1479,10 @@ mod tests {
         );
     }
 
-    /// LOG-7: structured `.rec` stream drains losslessly alongside `.log`/`.bin` on drop,
-    /// preserving record kinds, exact payloads (multibyte UTF-8, `\r\n`, `0x7f`), and
-    /// non-decreasing timestamps for zero-copy parsing.
-    #[test]
-    fn ctx_drop_drains_rec_records_in_order() {
-        let dir = std::env::current_dir()
-            .unwrap()
-            .join("target/test-tmp/demo/log7-rec-order")
-            .join(std::process::id().to_string());
-        let _ = std::fs::remove_dir_all(&dir);
-        let bus = Arc::new(EventBus::new(64));
-        let logs = Arc::new(std::sync::Mutex::new(
-            SessionLogWriter::new(&dir, "sess-drop7").unwrap(),
-        ));
-        let ctx = SessionCtx::new("dut-drop7", "sess-drop7", bus).with_logs(logs);
-        ctx.emit_raw(b"R1");
-        ctx.log_tx(b"T1", "T1");
-        ctx.log_keystrokes(b"K1");
-        ctx.emit_text("[note] N1", ChunkStyle::Dim);
-        ctx.emit_raw("R2-中文".as_bytes());
-        ctx.log_tx(b"T2\r\n", "T2");
-        ctx.log_keystrokes(&[b'K', b'2', 0x7f]);
-        ctx.emit_text("[note] N2", ChunkStyle::Dim);
-        ctx.emit_mark("供电边界");
-        drop(ctx);
-        let raw = std::fs::read(dir.join("sess-drop7.rec")).unwrap();
-        let batch = crate::rec::parse_records(&raw);
-        let kinds: Vec<crate::rec::RecKind> =
-            batch.records.iter().map(|record| record.kind).collect();
-        assert_eq!(
-            kinds,
-            vec![
-                RecKind::Raw,
-                RecKind::Tx,
-                RecKind::Keystrokes,
-                RecKind::Note,
-                RecKind::Raw,
-                RecKind::Tx,
-                RecKind::Keystrokes,
-                RecKind::Note,
-                RecKind::Mark,
-            ],
-            ".rec record order must match enqueue order"
-        );
-        let payloads: Vec<&[u8]> = batch.records.iter().map(|record| record.payload).collect();
-        assert_eq!(
-            payloads,
-            vec![
-                b"R1".as_slice(),
-                b"T1".as_slice(),
-                b"K1".as_slice(),
-                b"[note] N1".as_slice(),
-                "R2-中文".as_bytes(),
-                b"T2\r\n".as_slice(),
-                &[b'K', b'2', 0x7f].as_slice(),
-                b"[note] N2".as_slice(),
-                "[mark] 供电边界".as_bytes(),
-            ],
-            ".rec payloads must match enqueued bytes exactly"
-        );
-        assert_eq!(
-            batch.valid_bytes,
-            raw.len(),
-            "no truncated trailing record allowed after drain"
-        );
-        // Timestamps are non-decreasing in consumer (enqueue) order.
-        let stamps: Vec<u64> = batch
-            .records
-            .iter()
-            .map(|record| record.ts_unix_ns)
-            .collect();
-        assert!(
-            stamps.windows(2).all(|pair| pair[0] <= pair[1]),
-            "timestamps must be non-decreasing: {stamps:?}"
-        );
-    }
-
-    /// LOG-12: portable archive mode (desktop layout) drains all three streams (`txt`/`bin`/`rec`)
-    /// losslessly on drop; the first message creates the segment directory when saving is enabled.
     /// Uses a valid archive-safe name (raw COM port names are reserved on Windows and rejected by
     /// `name_component`; the desktop layer guards them via `archive_safe_name`).
     #[test]
-    fn ctx_portable_archive_drains_all_three_streams() {
+    fn ctx_portable_archive_drains_only_text() {
         let root = std::env::current_dir()
             .unwrap()
             .join("target/test-tmp/demo/log12-portable")
@@ -1625,29 +1508,21 @@ mod tests {
             .map(|entry| entry.file_name().to_string_lossy().to_string())
             .filter(|name| name != ".log-sequence")
             .collect();
-        assert_eq!(entries.len(), 3, "one segment per stream: {entries:?}");
+        assert_eq!(entries.len(), 1, "one segment per stream: {entries:?}");
         assert!(entries.iter().all(|name| name.starts_with("dut-com8-001_")));
         assert!(entries.iter().any(|name| {
             std::path::Path::new(name)
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
         }));
-        assert!(entries.iter().any(|name| {
-            std::path::Path::new(name)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
-        }));
-        assert!(entries.iter().any(|name| {
-            std::path::Path::new(name)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("rec"))
-        }));
+        assert_eq!(
+            std::fs::read_to_string(logs_dir.join(&entries[0])).unwrap(),
+            "R1\n"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// PERF-1 audit side: each element of a merged keystroke batch logs to `.bin`
-    /// independently interleaved with RX chunks, verifying exact ordering and that
-    /// keystroke audit never enters `.log`.
+    /// Merged keystrokes preserve command boundaries and only device echo enters the log.
     #[test]
     fn merged_batch_keystroke_audit_lands_per_command_in_order() {
         let dir = std::env::current_dir()
@@ -1684,20 +1559,10 @@ mod tests {
             ctx.emit_raw(b"<echo>");
         }
         ctx.flush_logs();
-        let mut expected = Vec::new();
-        for element in &batch {
-            expected.extend_from_slice(element);
-            expected.extend_from_slice(b"<echo>");
-        }
-        let raw = std::fs::read(dir.join("sess-kaudit.bin")).unwrap();
-        assert_eq!(
-            raw, expected,
-            ".bin must persist each original command boundary in order"
-        );
         let text = std::fs::read_to_string(dir.join("sess-kaudit.log")).unwrap();
         assert_eq!(
             text, "<echo>\n<echo>\n<echo>\n",
-            "keystroke audit must go only to .bin, not .log"
+            "only device echoes belong in the text log"
         );
     }
 

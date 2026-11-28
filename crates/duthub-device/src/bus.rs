@@ -78,6 +78,8 @@ impl SessionBuffer {
 }
 
 pub struct EventBus {
+    #[cfg(test)]
+    pub(crate) demo_wire: Mutex<Vec<u8>>,
     tx: broadcast::Sender<EventEnvelope>,
     buffers: Mutex<HashMap<String, SessionBuffer>>,
     next_seq: AtomicU64,
@@ -105,6 +107,8 @@ impl EventBus {
         let (tx, _) = broadcast::channel(capacity.max(1));
         Self {
             tx,
+            #[cfg(test)]
+            demo_wire: Mutex::default(),
             buffers: Mutex::new(HashMap::new()),
             next_seq: AtomicU64::new(0),
         }

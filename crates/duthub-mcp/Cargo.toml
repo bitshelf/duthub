@@ -19,7 +19,7 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto", "service"] }
-regex = "1"
+fancy-regex.workspace = true
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
 rmcp = { version = "=3.10.0", features = [
     "server",

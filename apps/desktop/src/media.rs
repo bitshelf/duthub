@@ -646,7 +646,7 @@ fn executable_with_env(
     default: &str,
     lookup_env: impl Fn(&str) -> Option<String>,
 ) -> Result<PathBuf, String> {
-    static VAR: OnceLock<regex::Regex> = OnceLock::new();
+    static VAR: OnceLock<fancy_regex::Regex> = OnceLock::new();
     let spec = spec.trim();
     let spec = if spec.is_empty() { default } else { spec };
     if Path::new(spec).is_absolute() && Path::new(spec).is_file() {
@@ -658,8 +658,8 @@ fn executable_with_env(
         return Ok(path);
     }
     let mut missing = None;
-    let expanded = VAR.get_or_init(|| regex::Regex::new(r"%([A-Za-z_][A-Za-z0-9_]*)%|\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)").unwrap())
-        .replace_all(spec, |caps: &regex::Captures<'_>| {
+    let expanded = VAR.get_or_init(|| fancy_regex::Regex::new(r"%([A-Za-z_][A-Za-z0-9_]*)%|\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)").expect("static environment variable pattern is valid"))
+        .replace_all(spec, |caps: &fancy_regex::Captures<'_, str>| {
             let name = [1, 2, 3].into_iter().find_map(|i| caps.get(i)).expect("each variable syntax captures the name").as_str();
             lookup_env(name).unwrap_or_else(|| { missing = Some(name.to_string()); String::new() })
         });

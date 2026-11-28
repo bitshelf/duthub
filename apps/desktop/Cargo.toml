@@ -42,7 +42,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 nucleo-matcher = "0.3.1"
 portable-pty = "0.9"
 raw-window-handle = "0.6"
-regex = "1"
+fancy-regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smallvec = "1"

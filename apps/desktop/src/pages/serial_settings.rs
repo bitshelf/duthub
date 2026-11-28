@@ -330,10 +330,18 @@ pub(super) fn regex_preview_block(
         .font_family(crate::theme::MONO_FONT)
         .flex()
         .flex_wrap();
-    match regex::Regex::new(regex) {
+    match fancy_regex::Regex::new(regex) {
         Ok(re) if !regex.trim().is_empty() => {
             let mut last = 0;
-            for m in re.find_iter(sample).take(20) {
+            for found in crate::highlight::rule_matches(&re, sample).take(20) {
+                let m = match found {
+                    Ok(m) => m,
+                    Err(err) => {
+                        return div().text_color(p.red).child(SharedString::from(
+                            crate::i18n::message("regexMatchError", &[("error", &err.to_string())]),
+                        ));
+                    }
+                };
                 if m.start() > last {
                     preview =
                         preview.child(SharedString::from(sample[last..m.start()].to_string()));
