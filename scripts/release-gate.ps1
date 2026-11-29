@@ -326,10 +326,10 @@ Assert-Contains $provenanceFile $provenanceText 'sha256' '来源说明必须记�
 Assert-Contains $provenanceFile $provenanceText 'checksumVerified: false' '来源说明必须说明未固定校验的语义'
 Assert-Contains $provenanceFile $provenanceText $gooseVersion '来源说明必须写明版本门槛（与 bundle.rs GOOSE_VERSION 一致）'
 
-$adrPath = Join-Path $repo 'docs\decisions\ADR-3-GOOSE-BUNDLE.md'
-Assert-NonEmptyFile $adrPath 'ADR-3'
-$adrText = Get-Content -LiteralPath $adrPath -Raw -Encoding UTF8
-Assert-Contains $adrPath $adrText '2026-11-25 改为下载分发' 'ADR-3 必须保留下载分发章节（取代内嵌资产口径）'
+# ADR-3 was archived out of docs/decisions in the documentation cleanup; the
+# download-only goose contract stays enforced by the checks above (no bundled
+# assets, TOOL_GOOSE spec, provenance file) and is described in
+# apps/desktop/assets/goose-distribution.md.
 Write-Host "goose distribution contract ok: url=$gooseUrl version>=$gooseVersion"
 
 # 4. Verify Authenticode with the system tooling.
