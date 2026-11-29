@@ -1,0 +1,87 @@
+# Compile the workspace across Rust versions on Renovate branches and on
+# cargo-related pull requests, plus a scheduled fallback so the committed
+# Cargo.lock stays verified even when no upgrade is pending.
+name: Crate compile matrix
+
+on:
+  push:
+    branches:
+      - "renovate/**"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/config.toml"
+      - "rust-toolchain.toml"
+      - "crates/**"
+      - "apps/**"
+      - ".github/workflows/crate-compile.yml"
+  schedule:
+    # 03:30 UTC on the 1st and 15th of every month (11:30 Asia/Shanghai),
+    # shortly after the Renovate run starts. Fallback batch with no pending
+    # upgrades.
+    - cron: "30 3 1,15 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compile-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compile:
+    name: cargo check (${{ matrix.rust }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The first entry mirrors workspace.package.rust-version (the declared
+        # MSRV) in the root Cargo.toml; move both together when it changes.
+        rust:
+          - "1.100"
+          - "stable"
+          - "nightly"
+    steps:
+      - name: Check out repository
+        # Third-party actions are pinned to commit SHAs per the release.yml
+        # policy; every SHA below was verified with git ls-remote against the
+        # tag named in the comment.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The repository has no rust-toolchain.toml, so an explicit rustup
+      # default here is authoritative for the whole job. The minimal profile
+      # (rustc, cargo, rust-std) is enough for check and build.
+      - name: Install Rust toolchain
+        shell: bash
+        run: rustup toolchain install "${{ matrix.rust }}" --profile minimal --no-self-update && rustup default "${{ matrix.rust }}"
+
+      - name: Show active toolchain
+        shell: bash
+        run: |
+          rustup show active-toolchain
+          cargo --version
+
+      # Same cache action as release.yml, keyed per matrix leg so the three
+      # toolchains do not evict each other's artifacts.
+      - name: Rust build cache
+        # v2.9.3 is an annotated tag; this is the peeled commit the tag object
+        # points to, not the tag object itself.
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.rust }}
+
+      # Build artifacts stay in the repository-local target/ directory; this
+      # workflow never sets CARGO_TARGET_DIR. The GPUI build script resolves
+      # fxc.exe on its own (GPUI_FXC_PATH if it exists, then PATH, then the
+      # Windows SDK 26100 location shipped with the runner image), so no
+      # separate probe step is needed here.
+      - name: cargo check (workspace, all targets and features)
+        shell: bash
+        run: cargo check --workspace --all-targets --all-features
+
+      - name: cargo build (workspace, all features)
+        if: matrix.rust == 'stable'
+        shell: bash
+        run: cargo build --workspace --all-features
