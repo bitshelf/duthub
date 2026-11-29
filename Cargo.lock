@@ -1784,7 +1784,6 @@ dependencies = [
  "tokio",
  "tokio-serial",
  "tracing",
- "zerocopy",
 ]
 
 [[package]]

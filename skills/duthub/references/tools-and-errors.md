@@ -63,7 +63,7 @@ Response: `segmentCount`, `totalRawBytes`, `exportBytes`, `sha256`, `snapshotAtU
 - `image` — firmware images (`image/*`, legacy `images/data/*`, and root `.img`/`.bin`/`.iso`)
 - `TEST` — test artifacts and scripts
 - `压力&老化` — stress and burn-in logs/outputs
-- `串口日志` — segmented/continuous serial logs (`.log`, `.bin`, `.rec`)
+- `串口日志` — segmented/continuous serial logs (`.log`; legacy archives may contain `.bin`)
 - `misc` — miscellaneous captures, ADB pulls, and other files
 - `feedback` — structured Markdown feedback recorded via `agent_feedback`
 

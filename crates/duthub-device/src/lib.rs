@@ -14,7 +14,6 @@ pub mod heartbeat;
 pub mod logs;
 #[cfg(feature = "real-hardware")]
 pub mod real;
-pub mod rec;
 pub mod relay_watch;
 pub mod session;
 pub mod term;
@@ -333,7 +332,7 @@ impl DeviceService {
                     rx.recv()
                         .map_err(|_| DeviceError::Invalid("日志写线程已退出，分段未确认".into()))?
                 } else {
-                    // Writer thread gone: inline mark + companion rec record.
+                    // Writer thread gone: inline mark.
                     let mut writer = duthub_core::util::lock_unpoisoned(&logs);
                     writer.power_mark(&line)
                 }
@@ -888,62 +887,6 @@ impl DeviceService {
 
     pub fn logs_dir(&self) -> &PathBuf {
         &self.logs_dir
-    }
-
-    /// `.rec` segments of a session's structured record log, oldest first.
-    /// Normal mode: `logs_dir/sess-{dut_id}.rec(.N)`. Archive modes locate the
-    /// DUT folder by stable `dut_id` (owner-file match — the folder name follows
-    /// the archived DUT name and may differ from any display name), then
-    /// collect both layouts (portable `logs/NAME-*.rec`, flat
-    /// `dut-<hex>-*.rec`).
-    pub fn session_rec_segments(&self, dut_id: &str) -> Vec<PathBuf> {
-        if self.archive_saving.is_none() {
-            return crate::rec::list_rec_segments(&self.logs_dir, &format!("sess-{dut_id}"));
-        }
-        let Ok(entries) = std::fs::read_dir(&self.logs_dir) else {
-            return Vec::new();
-        };
-        let mut folder = None;
-        for entry in entries.flatten() {
-            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                continue;
-            }
-            let dir_name = entry.file_name().to_string_lossy().to_string();
-            // Owner-file match ties the folder to this stable dut_id regardless
-            // of what the archived DUT is named.
-            if duthub_core::dut_artifacts::open(&self.logs_dir, dut_id, &dir_name, false).is_ok() {
-                folder = Some(entry.path());
-                break;
-            }
-        }
-        let Some(folder) = folder else {
-            return Vec::new();
-        };
-        let mut found = Vec::new();
-        for dir in [
-            folder.join(duthub_core::dut_artifacts::SERIAL_LOGS_DIR),
-            folder.join(duthub_core::dut_artifacts::LEGACY_LOGS_DIR),
-            folder,
-        ] {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            let prefix = duthub_core::log_archive::archive_prefix(dut_id);
-            for entry in entries.flatten() {
-                let file_name = entry.file_name().to_string_lossy().to_string();
-                let owned = std::path::Path::new(&file_name)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rec"))
-                    && (dir.ends_with(duthub_core::dut_artifacts::SERIAL_LOGS_DIR)
-                        || dir.ends_with(duthub_core::dut_artifacts::LEGACY_LOGS_DIR)
-                        || file_name.starts_with(&prefix));
-                if owned {
-                    found.push(entry.path());
-                }
-            }
-        }
-        found.sort();
-        found
     }
 }
 

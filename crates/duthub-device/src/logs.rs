@@ -10,8 +10,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use duthub_core::{DeviceError, DeviceResult};
 
-use crate::rec::RecKind;
-
 const TEXT_ROTATE_BYTES: u64 = 2 * 1024 * 1024;
 const RAW_ROTATE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ROTATIONS: u32 = 20;
@@ -359,11 +357,6 @@ impl SessionLogWriter {
         self.text_rotation = next;
         self.text_bytes = 0;
         self.has_wire_data = false;
-        Ok(())
-    }
-
-    /// Accept legacy record submissions without persisting the payload.
-    pub fn append_rec(&mut self, _kind: RecKind, _payload: &[u8]) -> DeviceResult<()> {
         Ok(())
     }
 
@@ -728,7 +721,7 @@ mod tests {
     fn legacy_sidecars_survive_writes_rotation_and_reopen() {
         let dir = test_dir("legacy-sidecars");
         std::fs::create_dir_all(&dir).unwrap();
-        for ext in ["bin", "rec"] {
+        for ext in ["bin", "dat"] {
             std::fs::write(dir.join(format!("sess-a.{ext}")), b"history").unwrap();
         }
         for _ in 0..2 {
@@ -738,7 +731,7 @@ mod tests {
             writer.split().unwrap();
             writer.finish().unwrap();
         }
-        for ext in ["bin", "rec"] {
+        for ext in ["bin", "dat"] {
             assert_eq!(
                 std::fs::read(dir.join(format!("sess-a.{ext}"))).unwrap(),
                 b"history"

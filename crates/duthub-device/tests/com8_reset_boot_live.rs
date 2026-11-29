@@ -185,7 +185,6 @@ fn com8_reset_boot_live() {
     service.close_session(DUT).expect("failed to close session");
     let log = std::fs::read_to_string(dir.join(format!("sess-{DUT}.log"))).unwrap();
     assert!(!dir.join(format!("sess-{DUT}.bin")).exists());
-    assert!(!dir.join(format!("sess-{DUT}.rec")).exists());
     assert!(log.len() >= boot_text.chars().count());
     assert!(
         log.contains("Linux version"),
