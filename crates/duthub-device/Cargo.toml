@@ -15,7 +15,7 @@ chrono.workspace = true
 duthub-core = { path = "../duthub-core" }
 fancy-regex.workspace = true
 serde_json.workspace = true
-strsim = "0.11"
+strsim = "0.11.1"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
 tokio-serial = { workspace = true, optional = true }

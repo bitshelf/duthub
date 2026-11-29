@@ -13,7 +13,7 @@ async-trait.workspace = true
 duthub-core = { path = "../duthub-core" }
 tokio = { workspace = true, features = ["rt", "sync", "time", "io-util", "macros"] }
 tokio-serial = { workspace = true, optional = true }
-serialport = { version = "4", optional = true, default-features = false }
+serialport = { version = "4.10.1", optional = true, default-features = false }
 
 [features]
 default = []
