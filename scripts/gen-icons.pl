@@ -22,7 +22,7 @@ while ($html =~ /<symbol id="i-([a-z0-9-]+)" viewBox="0 0 24 24">(.*?)<\/symbol>
     $inner =~ s/ $//;
     push @icons, [$name, $inner];
 }
-die "未解析到图标" unless @icons >= 40;
+die "no icons parsed" unless @icons >= 40;
 
 {
     open my $out, '>', "$out_dir/icons_gen.rs" or die $!;
@@ -65,12 +65,12 @@ for my $line (@lines) {
     if ($line =~ /^\s*'zh-CN':\{(.+)$/) { $zh_body = strip_close($1); }
     elsif ($line =~ /^\s*'en-US':\{(.+)$/) { $en_body = strip_close($1); }
 }
-die "未找到 i18n 块" unless defined $zh_body && defined $en_body;
+die "i18n block not found" unless defined $zh_body && defined $en_body;
 my $zh = extract_kv($zh_body);
 my $en = extract_kv($en_body);
 my @missing_en = grep { !exists $en->{$_} } sort keys %$zh;
 my @missing_zh = grep { !exists $zh->{$_} } sort keys %$en;
-die "i18n 键不一致" if @missing_en || @missing_zh;
+die "mismatched i18n keys between zh-CN and en-US" if @missing_en || @missing_zh;
 
 {
     open my $out, '>', "$out_dir/i18n_gen.rs" or die $!;
@@ -78,7 +78,7 @@ die "i18n 键不一致" if @missing_en || @missing_zh;
     print $out "pub static I18N: &[(&str, &str, &str)] = &[\n";
     for my $k (sort keys %$zh) {
         my ($z, $e) = ($zh->{$k}, $en->{$k});
-        for my $v ($z, $e) { die "值包含 \"##\" 冲突: $k" if $v =~ /"\#\#/; }
+        for my $v ($z, $e) { die "value contains a conflicting \"## sequence: $k" if $v =~ /"\#\#/; }
         print $out "    (r#\"$k\"#, r##\"$zh->{$k}\"##, r##\"$en->{$k}\"##),\n";
     }
     print $out "];\n";

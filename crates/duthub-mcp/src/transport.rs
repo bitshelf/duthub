@@ -340,7 +340,7 @@ pub fn spawn_http_listener_on(
 ) -> Result<ListenerHandle, String> {
     let addr = listener
         .local_addr()
-        .map_err(|e| format!("取监听地址失败: {e}"))?;
+        .map_err(|e| format!("failed to get listener address: {e}"))?;
     let auth_enabled = access
         .as_ref()
         .is_some_and(|ctx| ctx.auth.settings().enabled);
@@ -348,7 +348,7 @@ pub fn spawn_http_listener_on(
     let advertised = advertised_endpoint(addr);
     listener
         .set_nonblocking(true)
-        .map_err(|e| format!("listener 设非阻塞失败: {e}"))?;
+        .map_err(|e| format!("failed to set the listener non-blocking: {e}"))?;
     let rt = build_http_runtime()?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let join = std::thread::Builder::new()
@@ -370,7 +370,7 @@ pub fn spawn_http_listener_on(
                 eprintln!("[mcp] HTTP listener stopped: {error}");
             }
         })
-        .map_err(|e| format!("MCP HTTP 线程启动失败: {e}"))?;
+        .map_err(|e| format!("failed to spawn the MCP HTTP thread: {e}"))?;
     Ok(ListenerHandle {
         endpoint: advertised,
         shutdown: Some(shutdown_tx),
@@ -389,7 +389,7 @@ pub fn spawn_http_listener_loopback(
     listener_dut: Option<Arc<str>>,
 ) -> Result<ListenerHandle, String> {
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .map_err(|e| format!("绑定回环端口失败: {e}"))?;
+        .map_err(|e| format!("failed to bind the loopback port: {e}"))?;
     spawn_http_listener_on(listener, state, access, listener_id, listener_dut, None)
 }
 
@@ -406,7 +406,7 @@ fn build_http_runtime() -> Result<tokio::runtime::Runtime, String> {
         .worker_threads(workers)
         .enable_all()
         .build()
-        .map_err(|e| format!("MCP runtime 启动失败: {e}"))
+        .map_err(|e| format!("failed to start the MCP runtime: {e}"))
 }
 
 /// Tune TCP socket buffers and disable Nagle's algorithm for high-throughput
@@ -455,7 +455,7 @@ async fn serve_listener(
         notifier,
     );
     let listener = tokio::net::TcpListener::from_std(listener)
-        .map_err(|e| format!("listener 迁移失败: {e}"))?;
+        .map_err(|e| format!("failed to migrate the listener: {e}"))?;
     eprintln!(
         "[mcp] HTTP serving on {} (advertised {advertised})",
         listener.local_addr().map_or_default(|a| a.to_string())
@@ -532,8 +532,8 @@ pub fn assert_bind_allowed(addr: &SocketAddr, auth_enabled: bool) -> Result<(), 
         return Ok(());
     }
     Err(format!(
-        "MCP HTTP 监听 {addr} 需要开启 Agent 接入认证（Bearer）；\
-         未认证的端点只允许绑定 loopback"
+        "MCP HTTP listener {addr} requires Agent access authentication (Bearer); \
+         unauthenticated endpoints may only bind loopback"
     ))
 }
 

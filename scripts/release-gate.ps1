@@ -76,14 +76,14 @@ function Get-JsonValue($Object, [string]$Name) {
 
 function Assert-File([string]$Path, [string]$Label) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-        Stop-Gate "$Label 缺失：$Path"
+        Stop-Gate "$Label missing: $Path"
     }
 }
 
 function Assert-NonEmptyFile([string]$Path, [string]$Label) {
     Assert-File $Path $Label
     if ((Get-Item -LiteralPath $Path).Length -eq 0) {
-        Stop-Gate "$Label 为空：$Path"
+        Stop-Gate "$Label is empty: $Path"
     }
 }
 
@@ -92,24 +92,24 @@ function Assert-NonEmptyFile([string]$Path, [string]$Label) {
 # statement) must stay. The label names the contract being defended.
 function Assert-Contains([string]$Path, [string]$Text, [string]$Needle, [string]$Label) {
     if ($Text.IndexOf($Needle, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
-        Stop-Gate "$Label 缺少必需内容 '$Needle'：$Path"
+        Stop-Gate "$Label is missing required content '$Needle': $Path"
     }
 }
 
 # Ordinal (case-sensitive) check for code tokens that must not reappear.
 function Assert-NotContains([string]$Path, [string]$Text, [string]$Needle, [string]$Label) {
     if ($Text.IndexOf($Needle, [System.StringComparison]::Ordinal) -ge 0) {
-        Stop-Gate "$Label 命中禁用内容 '$Needle'：$Path"
+        Stop-Gate "$Label contains forbidden content '$Needle': $Path"
     }
 }
 
 function Assert-SameFile([string]$ExpectedPath, [string]$ActualPath, [string]$Label) {
-    Assert-File $ExpectedPath "$Label 仓库源文件"
-    Assert-File $ActualPath "$Label 发布物副本"
+    Assert-File $ExpectedPath "$Label repository source"
+    Assert-File $ActualPath "$Label staged copy"
     $expected = (Get-FileHash -LiteralPath $ExpectedPath -Algorithm SHA256).Hash.ToLowerInvariant()
     $actual = (Get-FileHash -LiteralPath $ActualPath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($expected -ne $actual) {
-        Stop-Gate "$Label 发布物副本与仓库源文件不一致：$ActualPath"
+        Stop-Gate "$Label staged copy differs from the repository source: $ActualPath"
     }
     Write-Host "staged ok: $Label ($actual)"
 }
@@ -119,14 +119,14 @@ function Read-JsonFile([string]$Path, [string]$Label) {
     try {
         return Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
     } catch {
-        Stop-Gate "$Label 不是有效 JSON：$Path（$($_.Exception.Message)）"
+        Stop-Gate "$Label is not valid JSON: $Path ($($_.Exception.Message))"
     }
 }
 
 function Assert-AuditClean($Audit, [string]$Label) {
     $vulnerabilities = Get-JsonValue $Audit 'vulnerabilities'
     if ($null -eq $vulnerabilities) {
-        Stop-Gate "$Label 结构无法识别：缺少 vulnerabilities 段（是否用了 cargo audit --json？）"
+        Stop-Gate "$Label structure not recognized: missing vulnerabilities section (did you run cargo audit --json?)"
     }
     $found = Get-JsonValue $vulnerabilities 'found'
     $count = Get-JsonValue $vulnerabilities 'count'
@@ -136,23 +136,23 @@ function Assert-AuditClean($Audit, [string]$Label) {
     } elseif ($null -ne $count) {
         $hasVulnerabilities = [int64]$count -gt 0
     } else {
-        Stop-Gate "$Label 结构无法识别：vulnerabilities 段缺少 found/count"
+        Stop-Gate "$Label structure not recognized: vulnerabilities section lacks found/count"
     }
     if ($hasVulnerabilities) {
-        Stop-Gate "$Label 报告了漏洞，拒绝发布"
+        Stop-Gate "$Label reported vulnerabilities; rejecting the release"
     }
     Write-Host "audit ok: $Label"
 }
 
 function Assert-AuditExit([string]$ExitFilePath, [string]$AuditFilePath, [string]$Label) {
-    Assert-File $ExitFilePath "$Label 退出码文件（workflow 以 `$LASTEXITCODE 写入）"
+    Assert-File $ExitFilePath "$Label exit-code file (the workflow writes `$LASTEXITCODE into it)"
     $raw = (Get-Content -LiteralPath $ExitFilePath -Raw -Encoding UTF8).Trim()
     $exitCode = 0
     if (-not [int]::TryParse($raw, [ref]$exitCode)) {
-        Stop-Gate "$Label 退出码文件不是整数：'$raw'（$ExitFilePath）"
+        Stop-Gate "$Label exit-code file is not an integer: '$raw' ($ExitFilePath)"
     }
     if ($exitCode -ne 0) {
-        Stop-Gate "$Label cargo-audit 退出码非 0（退出码 $exitCode）：审计运行失败或发现漏洞，拒绝发布。详见 $AuditFilePath"
+        Stop-Gate "$Label cargo-audit exit code is nonzero (exit $exitCode): the audit run failed or found vulnerabilities; rejecting the release. See $AuditFilePath"
     }
     Write-Host "audit exit ok: $Label (exit 0)"
 }
@@ -166,7 +166,7 @@ if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
 }
 $repo = [System.IO.Path]::GetFullPath($RepoRoot)
 if (-not (Test-Path -LiteralPath $repo -PathType Container)) {
-    Stop-Gate "仓库根目录不存在：$repo"
+    Stop-Gate "repository root does not exist: $repo"
 }
 
 $dist = Resolve-GatePath $DistDir $repo
@@ -202,41 +202,41 @@ Write-Host "release gate: repo=$repo dist=$dist forbidden-goose=$embeddedGoose s
 # It would also skip launch-time hashing and invalidate the distribution policy.
 # The agent_host embedded_goose_assets_are_gone test checks the same rule independently.
 if (Test-Path -LiteralPath $embeddedGoose) {
-    Stop-Gate "apps/desktop/assets/goose 仍存在：goose 已改为下载分发（ADR-3 §9），不得再随仓库/构建内嵌 goose 二进制或声明文件。若确需恢复内嵌，必须先改 ADR-3、补回上游 Cargo.lock 审计并重新签字。"
+    Stop-Gate "apps/desktop/assets/goose still exists: goose moved to download-only distribution (ADR-3 §9); goose binaries or declaration files must not be embedded in the repository/build again. Restoring the bundle requires changing ADR-3 first, restoring the upstream Cargo.lock audit, and re-approval."
 }
 foreach ($name in @('goose-acp.exe', 'goose-x86_64-pc-windows-msvc.zip', 'goose.exe', 'Cargo.lock', 'manifest.json', 'LICENSE', 'NOTICE')) {
     $stale = Join-Path $embeddedGoose $name
     if (Test-Path -LiteralPath $stale) {
-        Stop-Gate "发现内嵌 goose 残留：$stale（goose 只允许由用户从上游下载安装，ADR-3 §9）"
+        Stop-Gate "leftover embedded goose found: $stale (goose may only be installed by the user from upstream, ADR-3 §9)"
     }
 }
 $assetsRoot = Join-Path $repo 'apps\desktop\assets'
 if (Test-Path -LiteralPath $assetsRoot -PathType Container) {
     $strayGooseExes = @(Get-ChildItem -LiteralPath $assetsRoot -Recurse -File -Filter 'goose*.exe')
     if ($strayGooseExes.Count -gt 0) {
-        Stop-Gate "apps/desktop/assets 下仍有 goose 可执行文件：$($strayGooseExes[0].FullName)（ADR-3 §9 禁止内嵌）"
+        Stop-Gate "goose executable still present under apps/desktop/assets: $($strayGooseExes[0].FullName) (embedding is forbidden by ADR-3 §9)"
     }
 }
 foreach ($name in @('goose-acp.exe', 'goose.exe', 'goose-x86_64-pc-windows-msvc.zip')) {
     $staged = Join-Path $dist $name
     if (Test-Path -LiteralPath $staged) {
-        Stop-Gate "dist/ 出现 goose 分发文件：$staged；发布物只含 duthub.exe，goose 由用户自行下载（ADR-3 §9）"
+        Stop-Gate "goose distribution file appeared in dist/: $staged; the release ships only duthub.exe, users download goose themselves (ADR-3 §9)"
     }
 }
 
 # Catch include_bytes! or include_str! embedding even if the asset directory check passes.
 # Check that the in-app licenses page describes the actual distribution.
 $bundlePath = Join-Path $repo 'apps\desktop\src\agent_host\bundle.rs'
-Assert-NonEmptyFile $bundlePath 'goose 兼容面 bundle.rs'
+Assert-NonEmptyFile $bundlePath 'goose compatibility surface bundle.rs'
 $bundleText = Get-Content -LiteralPath $bundlePath -Raw -Encoding UTF8
 foreach ($forbidden in @('include_bytes!', 'include_str!', 'assets/goose')) {
-    Assert-NotContains $bundlePath $bundleText $forbidden 'bundle.rs 不得再内嵌 goose 资产'
+    Assert-NotContains $bundlePath $bundleText $forbidden 'bundle.rs must not embed goose assets again'
 }
-Assert-Contains $bundlePath $bundleText '"embedded": false' 'bundle.rs 分发记录'
+Assert-Contains $bundlePath $bundleText '"embedded": false' 'bundle.rs distribution record'
 
 $versionMatch = [regex]::Match($bundleText, 'pub const GOOSE_VERSION: &str = "(?<version>[0-9]+\.[0-9]+\.[0-9]+)";')
 if (-not $versionMatch.Success) {
-    Stop-Gate "无法从 bundle.rs 解析 GOOSE_VERSION（版本门槛必须保持单一来源）"
+    Stop-Gate "cannot parse GOOSE_VERSION from bundle.rs (the version gate must keep a single source)"
 }
 $gooseVersion = $versionMatch.Groups['version'].Value
 
@@ -247,22 +247,22 @@ Assert-NonEmptyFile $specFile 'duthub-tooldown spec.rs'
 $specText = Get-Content -LiteralPath $specFile -Raw -Encoding UTF8
 $specMatch = [regex]::Match($specText, '(?ms)(?<block>(?:///[^\r\n]*\r?\n)+pub const TOOL_GOOSE: ToolSpec = ToolSpec \{.*?\r?\n\};)')
 if (-not $specMatch.Success) {
-    Stop-Gate "crates/duthub-tooldown/src/spec.rs 缺少 TOOL_GOOSE 定义（goose 下载分发的唯一来源）"
+    Stop-Gate "crates/duthub-tooldown/src/spec.rs lacks the TOOL_GOOSE definition (the single source of the goose download distribution)"
 }
 $gooseSpec = $specMatch.Groups['block'].Value
 if ($gooseSpec -notmatch 'id:\s*"goose"') {
-    Stop-Gate "TOOL_GOOSE.id 必须是 goose"
+    Stop-Gate "TOOL_GOOSE.id must be goose"
 }
 $urlMatch = [regex]::Match($gooseSpec, 'url:\s*"(?<url>https://[^"]+)"')
 if (-not $urlMatch.Success) {
-    Stop-Gate "TOOL_GOOSE 缺少 https URL（下载分发必须有明确来源）"
+    Stop-Gate "TOOL_GOOSE lacks an https URL (download distribution needs an explicit source)"
 }
 $gooseUrl = $urlMatch.Groups['url'].Value
 if ($gooseUrl -notmatch '^https://github\.com/aaif-goose/goose/releases/.+/goose-x86_64-pc-windows-msvc\.zip$') {
-    Stop-Gate "TOOL_GOOSE URL 不是 AAIF/goose 官方 release 的 Windows x64 zip：$gooseUrl"
+    Stop-Gate "TOOL_GOOSE URL is not the Windows x64 zip from the official AAIF/goose release: $gooseUrl"
 }
 if ($specText -notmatch '(?ms)pub fn builtin_specs\(\).*?&TOOL_GOOSE') {
-    Stop-Gate "TOOL_GOOSE 未登记进 builtin_specs()：spec 存在但工具下载页不会安装它"
+    Stop-Gate "TOOL_GOOSE is not registered in builtin_specs(): the spec exists but the tool downloads page will not install it"
 }
 
 # pinned_sha256 must explicitly be Some("<64 hex>") or None.
@@ -270,15 +270,15 @@ if ($specText -notmatch '(?ms)pub fn builtin_specs\(\).*?&TOOL_GOOSE') {
 # and a reason the moving download is unpinned.
 $pinMatch = [regex]::Match($gooseSpec, 'pinned_sha256:\s*(?<value>Some\("(?<hex>[0-9a-fA-F]{64})"\)|None)')
 if (-not $pinMatch.Success) {
-    Stop-Gate 'TOOL_GOOSE 必须显式声明 pinned_sha256: Some("<64 hex>") 或 None'
+    Stop-Gate 'TOOL_GOOSE must explicitly declare pinned_sha256: Some("<64 hex>") or None'
 }
 $digestMatch = [regex]::Matches($gooseSpec, '(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])')
 if ($pinMatch.Groups['value'].Value -eq 'None') {
     if ($digestMatch.Count -eq 0) {
-        Stop-Gate "TOOL_GOOSE 未固定 pin 时必须在 spec 注释记录实测 sha256（64 位 hex），否则无法复核下载内容"
+        Stop-Gate "with no pin, TOOL_GOOSE must record the measured sha256 (64 hex digits) in the spec comment; otherwise the downloaded content cannot be re-verified"
     }
     if ($gooseSpec -notmatch '(?i)not pinned|unpinned|rolling') {
-        Stop-Gate "TOOL_GOOSE 的 pinned_sha256: None 必须写明「滚动资产不固定 pin」的理由"
+        Stop-Gate "TOOL_GOOSE pinned_sha256: None requires a stated reason that the rolling asset is deliberately unpinned"
     }
 } else {
     Write-Host "goose spec: pinned_sha256 = $($pinMatch.Groups['hex'].Value)"
@@ -287,19 +287,19 @@ if ($pinMatch.Groups['value'].Value -eq 'None') {
 # Check that the installer enforces configured pins and reports verification accurately.
 # An unpinned download must report checksumVerified as false.
 $installPath = Join-Path $repo 'crates\duthub-tooldown\src\install.rs'
-Assert-NonEmptyFile $installPath 'tooldown 安装内核 install.rs'
+Assert-NonEmptyFile $installPath 'tooldown install kernel install.rs'
 $installText = Get-Content -LiteralPath $installPath -Raw -Encoding UTF8
-Assert-Contains $installPath $installText 'ChecksumMismatch' '安装内核必须在 pin 不符时硬失败'
-Assert-Contains $installPath $installText 'if let Some(pin) = spec.pinned_sha256' '安装内核必须执行 spec 的 pin'
-Assert-Contains $installPath $installText 'checksum_verified: spec.pinned_sha256.is_some()' '安装 manifest 必须把未固定下载记为未验证'
+Assert-Contains $installPath $installText 'ChecksumMismatch' 'install kernel must hard-fail on a pin mismatch'
+Assert-Contains $installPath $installText 'if let Some(pin) = spec.pinned_sha256' 'install kernel must enforce the spec pin'
+Assert-Contains $installPath $installText 'checksum_verified: spec.pinned_sha256.is_some()' 'install manifest must record unpinned downloads as unverified'
 
 # Check that desktop startup hashes the installed bytes and reports a missing install.
 $registryPath = Join-Path $repo 'apps\desktop\src\agent_host\registry.rs'
-Assert-NonEmptyFile $registryPath 'goose 解析链 registry.rs'
+Assert-NonEmptyFile $registryPath 'goose resolution chain registry.rs'
 $registryText = Get-Content -LiteralPath $registryPath -Raw -Encoding UTF8
-Assert-Contains $registryPath $registryText 'verify_downloaded_goose' '解析链必须在启动前复算已下载 goose 的 sha256'
-Assert-Contains $registryPath $registryText 'goose_install_state' '解析链必须上报 NotInstalled 供 UI 引导下载'
-Assert-Contains $registryPath $registryText 'pub const MIN_GOOSE_VERSION: &str = bundle::GOOSE_VERSION;' '版本门槛必须复用 bundle::GOOSE_VERSION（防止 UI 与启动门漂移）'
+Assert-Contains $registryPath $registryText 'verify_downloaded_goose' 'resolution chain must re-hash the downloaded goose before launch'
+Assert-Contains $registryPath $registryText 'goose_install_state' 'resolution chain must report NotInstalled so the UI can guide the download'
+Assert-Contains $registryPath $registryText 'pub const MIN_GOOSE_VERSION: &str = bundle::GOOSE_VERSION;' 'version gate must reuse bundle::GOOSE_VERSION (prevents drift between the UI and the launch gate)'
 
 # 3. Verify licensing and provenance.
 # Keep the download source, license, and verification policy documented after unbundling.
@@ -307,24 +307,24 @@ Assert-Contains $registryPath $registryText 'pub const MIN_GOOSE_VERSION: &str =
 $noticePath = Join-Path $repo 'NOTICE'
 Assert-NonEmptyFile $noticePath 'duthub NOTICE'
 $noticeText = Get-Content -LiteralPath $noticePath -Raw -Encoding UTF8
-Assert-Contains $noticePath $noticeText 'goose' 'NOTICE 必须保留 goose 段'
-Assert-Contains $noticePath $noticeText 'https://github.com/aaif-goose/goose' 'NOTICE 必须给出 goose 上游来源'
-Assert-Contains $noticePath $noticeText 'Apache' 'NOTICE 必须写明 goose 的 Apache 许可'
-Assert-Contains $noticePath $noticeText 'does not bundle' 'NOTICE 必须明确 duthub 不捆绑 goose'
-Assert-Contains $noticePath $noticeText 'checksumVerified: false' 'NOTICE 必须说明未固定校验的语义'
+Assert-Contains $noticePath $noticeText 'goose' 'NOTICE must keep the goose section'
+Assert-Contains $noticePath $noticeText 'https://github.com/aaif-goose/goose' 'NOTICE must give the goose upstream source'
+Assert-Contains $noticePath $noticeText 'Apache' 'NOTICE must state the goose Apache license'
+Assert-Contains $noticePath $noticeText 'does not bundle' 'NOTICE must state that duthub does not bundle goose'
+Assert-Contains $noticePath $noticeText 'checksumVerified: false' 'NOTICE must explain the unpinned-checksum semantics'
 # Reject obsolete NOTICE text claiming that duthub embeds or redistributes goose.
 # The release excludes goose executables.
-Assert-NotContains $noticePath $noticeText 'duthub embeds' 'NOTICE 不得再宣称内嵌/再分发 goose'
-Assert-NotContains $noticePath $noticeText 'Bundled third-party component' 'NOTICE 不得再宣称捆绑 goose'
+Assert-NotContains $noticePath $noticeText 'duthub embeds' 'NOTICE must not claim embedded or redistributed goose again'
+Assert-NotContains $noticePath $noticeText 'Bundled third-party component' 'NOTICE must not claim bundled goose again'
 
-Assert-NonEmptyFile $provenanceFile 'goose 来源说明 goose-distribution.md'
+Assert-NonEmptyFile $provenanceFile 'goose provenance goose-distribution.md'
 $provenanceText = Get-Content -LiteralPath $provenanceFile -Raw -Encoding UTF8
-Assert-Contains $provenanceFile $provenanceText 'not bundled' '来源说明必须明确 goose 不随发布物分发'
-Assert-Contains $provenanceFile $provenanceText $gooseUrl '来源说明必须与 TOOL_GOOSE 的下载 URL 一致'
-Assert-Contains $provenanceFile $provenanceText 'Apache-2.0' '来源说明必须写明 Apache-2.0'
-Assert-Contains $provenanceFile $provenanceText 'sha256' '来源说明必须记录 sha256 口径'
-Assert-Contains $provenanceFile $provenanceText 'checksumVerified: false' '来源说明必须说明未固定校验的语义'
-Assert-Contains $provenanceFile $provenanceText $gooseVersion '来源说明必须写明版本门槛（与 bundle.rs GOOSE_VERSION 一致）'
+Assert-Contains $provenanceFile $provenanceText 'not bundled' 'provenance must state that goose is not distributed with the release'
+Assert-Contains $provenanceFile $provenanceText $gooseUrl 'provenance must match the TOOL_GOOSE download URL'
+Assert-Contains $provenanceFile $provenanceText 'Apache-2.0' 'provenance must state Apache-2.0'
+Assert-Contains $provenanceFile $provenanceText 'sha256' 'provenance must record the sha256 policy'
+Assert-Contains $provenanceFile $provenanceText 'checksumVerified: false' 'provenance must explain the unpinned-checksum semantics'
+Assert-Contains $provenanceFile $provenanceText $gooseVersion 'provenance must state the version gate (matching bundle.rs GOOSE_VERSION)'
 
 # ADR-3 was archived out of docs/decisions in the documentation cleanup; the
 # download-only goose contract stays enforced by the checks above (no bundled
@@ -334,7 +334,7 @@ Write-Host "goose distribution contract ok: url=$gooseUrl version>=$gooseVersion
 
 # 4. Verify Authenticode with the system tooling.
 if (-not (Get-Command Get-AuthenticodeSignature -ErrorAction SilentlyContinue)) {
-    Stop-Gate "Get-AuthenticodeSignature 不可用；请在 Windows PowerShell/pwsh 上运行发布门"
+    Stop-Gate "Get-AuthenticodeSignature unavailable; run the release gate on Windows PowerShell/pwsh"
 }
 
 $duthubExe = Join-Path $dist 'duthub.exe'
@@ -347,9 +347,9 @@ if ($duthubStatus -ne 'Valid' -or $null -eq $duthubSignature.SignerCertificate) 
         # Honest degradation, not a claim of validity: the release notes below
         # record the real Authenticode status, and tag builds never reach here
         # unsigned because they do not pass -AllowUnsigned.
-        Write-Host "::warning::dist/duthub.exe 未通过 Authenticode 校验（Status=$duthubStatus）；这是非发布构建（-AllowUnsigned），发布仍需签名"
+        Write-Host "::warning::dist/duthub.exe failed Authenticode verification (Status=$duthubStatus); this is a non-release build (-AllowUnsigned), signing is still required for release"
     } else {
-        Stop-Gate "dist/duthub.exe 未通过 Authenticode 校验（Status=$duthubStatus）。发布构建必须先用受信任代码签名证书签名（signtool）；请配置签名证书后重跑。"
+        Stop-Gate "dist/duthub.exe failed Authenticode verification (Status=$duthubStatus). Release builds must be signed first with a trusted code-signing certificate (signtool); configure the signing certificate and rerun."
     }
 }
 if ($null -ne $duthubSignature.SignerCertificate) {
@@ -370,30 +370,30 @@ $gooseProvenanceOut = Join-Path $dist 'licenses\goose\PROVENANCE.md'
 foreach ($name in @('LICENSE', 'NOTICE', 'manifest.json')) {
     $stale = Join-Path $dist ('licenses\goose\' + $name)
     if (Test-Path -LiteralPath $stale) {
-        Stop-Gate "发布物仍旁附内嵌口径的 goose $name：$stale；新口径只允许 licenses/goose/PROVENANCE.md（ADR-3 §9）"
+        Stop-Gate "release still carries bundled-era goose $name beside the executable: $stale; the new policy allows only licenses/goose/PROVENANCE.md (ADR-3 §9)"
     }
 }
 Assert-SameFile (Join-Path $repo 'LICENSE') $duthubLicenseOut 'duthub LICENSE'
 Assert-SameFile (Join-Path $repo 'NOTICE') $duthubNoticeOut 'duthub NOTICE'
-Assert-SameFile $provenanceFile $gooseProvenanceOut 'goose 来源说明'
+Assert-SameFile $provenanceFile $gooseProvenanceOut 'goose provenance'
 
 # 6. Verify the SBOM and audit reports.
 $sbomJson = Read-JsonFile $sbom 'CycloneDX SBOM'
 if ((Get-JsonValue $sbomJson 'bomFormat') -ne 'CycloneDX') {
-    Stop-Gate "SBOM bomFormat 必须是 CycloneDX：$sbom"
+    Stop-Gate "SBOM bomFormat must be CycloneDX: $sbom"
 }
 if ((Get-JsonValue $sbomJson 'specVersion') -ne '1.7') {
-    Stop-Gate "SBOM specVersion 必须是 1.7（实际 $(Get-JsonValue $sbomJson 'specVersion')）"
+    Stop-Gate "SBOM specVersion must be 1.7 (got $(Get-JsonValue $sbomJson 'specVersion'))"
 }
 $components = Get-JsonValue $sbomJson 'components'
 if ($null -eq $components -or @($components).Count -eq 0) {
-    Stop-Gate "SBOM 没有 components：$sbom"
+    Stop-Gate "SBOM has no components: $sbom"
 }
 $metadata = Get-JsonValue $sbomJson 'metadata'
 $topComponent = Get-JsonValue $metadata 'component'
 $topName = [string](Get-JsonValue $topComponent 'name')
 if ([string]::IsNullOrWhiteSpace($topName) -or $topName -notlike '*duthub*') {
-    Stop-Gate "SBOM metadata.component.name 不像 duthub 包（实际 '$topName'）"
+    Stop-Gate "SBOM metadata.component.name does not look like the duthub package (got '$topName')"
 }
 Write-Host "sbom ok: $sbom ($(@($components).Count) components, top=$topName)"
 
@@ -406,14 +406,14 @@ Assert-AuditExit $auditExit $audit 'duthub cargo-audit'
 # The workflow writes a status file beginning with UNVERIFIED, which this gate requires.
 # An optional upstream audit supplies dist/sbom/audit-goose.json and its exit file.
 # When supplied, require a clean report and exit code zero.
-Assert-NonEmptyFile $gooseAuditStatus 'goose 运行时依赖审计状态占位（workflow 写入）'
+Assert-NonEmptyFile $gooseAuditStatus 'goose runtime dependency audit status placeholder (written by the workflow)'
 $gooseAuditStatusText = (Get-Content -LiteralPath $gooseAuditStatus -Raw -Encoding UTF8).Trim()
 if ($gooseAuditStatusText -notmatch '^UNVERIFIED') {
-    Stop-Gate "goose 审计状态占位必须以 UNVERIFIED 开头（明示未验证）：$gooseAuditStatus"
+    Stop-Gate "goose audit status placeholder must start with UNVERIFIED (stating unverified explicitly): $gooseAuditStatus"
 }
-Assert-Contains $gooseAuditStatus $gooseAuditStatusText 'ADR-3' 'goose 审计状态占位必须指向 ADR-3 §9 的解释'
+Assert-Contains $gooseAuditStatus $gooseAuditStatusText 'ADR-3' 'goose audit status placeholder must point to the ADR-3 §9 explanation'
 if (Test-Path -LiteralPath $gooseAudit -PathType Leaf) {
-    Assert-File $gooseAuditExit 'goose cargo-audit 退出码（提供了审计结果就必须提供退出码）'
+    Assert-File $gooseAuditExit 'goose cargo-audit exit code (a supplied audit result requires its exit code)'
     $gooseAuditJson = Read-JsonFile $gooseAudit 'goose cargo-audit JSON'
     Assert-AuditClean $gooseAuditJson 'goose cargo-audit'
     Assert-AuditExit $gooseAuditExit $gooseAudit 'goose cargo-audit'
@@ -437,7 +437,7 @@ $checksumTargets = @(
 )
 $checksumLines = foreach ($relative in $checksumTargets) {
     $path = Join-Path $dist ($relative -replace '/', [System.IO.Path]::DirectorySeparatorChar)
-    Assert-File $path "SHA256SUMS 目标 $relative"
+    Assert-File $path "SHA256SUMS target $relative"
     $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
     "$hash  $relative"
 }
@@ -491,9 +491,9 @@ See sbom/ for the CycloneDX SBOM and cargo-audit report of duthub itself.
 SHA256SUMS covers duthub.exe, the shipped licence/provenance files and the sbom
 files in this release.
 "@
-Assert-Contains $notes $releaseNotes 'checksumVerified: false' '发布说明必须保留 goose 未固定校验的事实'
-Assert-Contains $notes $releaseNotes 'UNVERIFIED' '发布说明必须标明 goose 运行时依赖未验证'
-Assert-NotContains $notes $releaseNotes 'goose-acp.exe' '发布说明不得再声明已删除的内嵌 goose 资产'
+Assert-Contains $notes $releaseNotes 'checksumVerified: false' 'release notes must keep the fact that goose checksums are unpinned'
+Assert-Contains $notes $releaseNotes 'UNVERIFIED' 'release notes must mark goose runtime dependencies as unverified'
+Assert-NotContains $notes $releaseNotes 'goose-acp.exe' 'release notes must not declare the removed embedded goose assets again'
 [System.IO.File]::WriteAllText($notes, $releaseNotes, $utf8NoBom)
 Write-Host "release notes written: $notes"
 

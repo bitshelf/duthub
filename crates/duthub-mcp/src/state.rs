@@ -341,7 +341,7 @@ pub trait McpState: Send + Sync + 'static {
         _holder: duthub_core::LeaseHolder,
         _wait_ms: u64,
     ) -> Result<LeaseGrantDto, String> {
-        Err("控制租约经此状态源不可用（仅桌面 HTTP 运行时支持）".into())
+        Err("control lease is unavailable on this state source (desktop HTTP runtime only)".into())
     }
 
     /// Acquire an exclusive lease while registering the caller's session name.
@@ -357,17 +357,17 @@ pub trait McpState: Send + Sync + 'static {
 
     /// Reset the lease TTL without advancing its generation.
     fn dut_renew_control(&self, _dut_id: &str, _lease_id: &str) -> Result<LeaseGrantDto, String> {
-        Err("控制租约经此状态源不可用（仅桌面 HTTP 运行时支持）".into())
+        Err("control lease is unavailable on this state source (desktop HTTP runtime only)".into())
     }
 
     /// Release a lease owned by the caller. Protected operations reject release.
     fn dut_release_control(&self, _dut_id: &str, _lease_id: &str) -> Result<(), String> {
-        Err("控制租约经此状态源不可用（仅桌面 HTTP 运行时支持）".into())
+        Err("control lease is unavailable on this state source (desktop HTTP runtime only)".into())
     }
 
     /// Return a read-only control status snapshot.
     fn dut_control_status(&self, _dut_id: &str) -> Result<ControlStatusDto, String> {
-        Err("控制租约经此状态源不可用（仅桌面 HTTP 运行时支持）".into())
+        Err("control lease is unavailable on this state source (desktop HTTP runtime only)".into())
     }
 
     /// Read up to the limit of log entries after the supplied sequence number.
@@ -480,7 +480,7 @@ pub trait McpState: Send + Sync + 'static {
     /// Query relay channel states without an approval token.
     /// Return channels that responded or an error if the backend cannot perform the query.
     fn relay_status(&self, _dut_id: &str) -> Result<Vec<(u8, bool)>, String> {
-        Err("relay.status 经此状态源不可用（仅桌面运行时支持）".into())
+        Err("relay.status is unavailable on this state source (desktop runtime only)".into())
     }
 
     /// Energize, verify, and release one relay channel.
@@ -492,12 +492,12 @@ pub trait McpState: Send + Sync + 'static {
         _approval_token: &str,
         _writer: duthub_core::lease::WriteIdentity,
     ) -> Result<duthub_core::backend::ChannelTestReport, String> {
-        Err("relay.test 经此状态源不可用（仅桌面运行时支持）".into())
+        Err("relay.test is unavailable on this state source (desktop runtime only)".into())
     }
 
     /// Return heartbeat configuration, latest status, and extracted system information.
     fn heartbeat_get(&self, _dut_id: &str) -> Result<HeartbeatViewDto, String> {
-        Err("heartbeat.get 经此状态源不可用（仅桌面运行时支持）".into())
+        Err("heartbeat.get is unavailable on this state source (desktop runtime only)".into())
     }
 
     /// Update heartbeat command, interval, or enablement.
@@ -507,18 +507,18 @@ pub trait McpState: Send + Sync + 'static {
         _dut_id: &str,
         _update: HeartbeatUpdate,
     ) -> Result<HeartbeatViewDto, String> {
-        Err("heartbeat.set 经此状态源不可用（仅桌面运行时支持）".into())
+        Err("heartbeat.set is unavailable on this state source (desktop runtime only)".into())
     }
 
     /// Add a segment marker to the DUT session log.
     fn log_mark(&self, _dut_id: &str, _label: &str) -> Result<(), String> {
-        Err("log_mark 经此状态源不可用（仅桌面运行时支持）".into())
+        Err("log_mark is unavailable on this state source (desktop runtime only)".into())
     }
 
     /// Export the skill under the work directory and return its path.
     /// The host resolves that directory using the shared configuration rules.
     fn skill_export(&self) -> Result<String, String> {
-        Err("skill.export 经此状态源不可用".into())
+        Err("skill.export is unavailable on this state source".into())
     }
     fn skill_export_for_listener(&self, _port: Option<u16>) -> Result<String, String> {
         self.skill_export()

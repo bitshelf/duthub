@@ -90,7 +90,7 @@ jobs:
         # The self-test passed locally. Report the runner outcome without blocking release.
         run: |
           & .\target\release\duthub.exe --self-test
-          Write-Host "self-test exit code: $LASTEXITCODE（runner 无显示环境时可能非 0，属预期）"
+          Write-Host "self-test exit code: $LASTEXITCODE (may be nonzero on a headless runner; expected)"
           exit 0
 
       - name: Stage artifact
