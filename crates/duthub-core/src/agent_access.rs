@@ -460,13 +460,12 @@ impl AgentAccessRuntime {
             .clone()
     }
 
-    /// From a GUI perspective, the status of connectivity can be determined by checking whether the
-    /// auth switch or any **persistent** listeners are enabled. This is not an HTTP-based
-    /// authentication mechanism, and it does not rely on the runtime overlay (session listeners
-    /// remain enabled regardless of runtime conditions).
+    /// Whether the global authentication switch is on. Persistent per-DUT
+    /// listeners are endpoint configuration and do not flip the switch.
     pub fn enabled(&self) -> bool {
-        let snapshot = crate::util::read_unpoisoned(&self.snapshot);
-        snapshot.settings.enabled || !snapshot.settings.listeners.is_empty()
+        crate::util::read_unpoisoned(&self.snapshot)
+            .settings
+            .enabled
     }
 
     pub fn http_port(&self) -> u16 {
@@ -739,6 +738,8 @@ impl AgentAccessRuntime {
     }
 
     /// Require an enabled HTTP endpoint and a listener-scoped credential.
+    /// Dedicated DUT listeners are the exception: they authenticate with their
+    /// own read-only token even when the global auth switch is off.
     /// **Only check persistent tables**: The runtime overlay token cannot be used to enable
     /// persistent listeners.
     pub fn authenticate_http(
@@ -756,8 +757,20 @@ impl AgentAccessRuntime {
         require_enabled: bool,
     ) -> Result<Principal, AuthError> {
         let snapshot = crate::util::read_unpoisoned(&self.snapshot).clone();
+        // Dedicated DUT endpoints authenticate with their own credential even
+        // when the global auth switch is off; every other HTTP endpoint stays
+        // fail-closed while authentication is disabled.
         if require_enabled && !snapshot.settings.enabled {
-            return Err(AuthError::Unauthorized);
+            let dedicated = listener_id.is_some_and(|id| {
+                snapshot
+                    .settings
+                    .listeners
+                    .iter()
+                    .any(|listener| listener.id == id && listener.dut_id.is_some())
+            });
+            if !dedicated {
+                return Err(AuthError::Unauthorized);
+            }
         }
         if let Some(id) = listener_id {
             if !snapshot
@@ -768,7 +781,7 @@ impl AgentAccessRuntime {
             {
                 return Err(AuthError::Unauthorized);
             }
-        } else if !snapshot.settings.enabled && snapshot.settings.listeners.is_empty() {
+        } else if !snapshot.settings.enabled {
             return Ok(Principal::LocalAdmin);
         }
         let Some(token) = bearer.map(str::trim).filter(|t| !t.is_empty()) else {
@@ -904,6 +917,82 @@ mod tests {
         assert_eq!(
             rt.authenticate(Some("garbage")).unwrap(),
             Principal::LocalAdmin
+        );
+    }
+
+    #[test]
+    fn dedicated_listener_authenticates_while_global_auth_is_off() {
+        let token = generate_token();
+        let rt = AgentAccessRuntime::from_settings(AgentAccessSettings {
+            enabled: false,
+            listeners: vec![AgentListener {
+                id: "listener-dut-a".into(),
+                port: 33_612,
+                dut_id: Some("dut-a".into()),
+            }],
+            agents: vec![AgentCredential {
+                listener_id: Some("listener-dut-a".into()),
+                ..cred(
+                    "cred-dut-a",
+                    &token,
+                    true,
+                    vec![DutGrant {
+                        dut_id: "dut-a".into(),
+                        actions: vec![DutAction::Read],
+                    }],
+                )
+            }],
+            ..Default::default()
+        });
+        // The auth switch stays the single source of truth even when a
+        // dedicated listener is provisioned.
+        assert!(!rt.enabled());
+        let p = rt
+            .authenticate_http(Some("listener-dut-a"), Some(&token))
+            .expect("dedicated listeners authenticate with their own token");
+        rt.authorize(&p, "dut-a", DutAction::Read).unwrap();
+        assert!(rt.authorize(&p, "dut-a", DutAction::SerialWrite).is_err());
+        // Missing or wrong bearer stays 401.
+        assert_eq!(
+            rt.authenticate_http(Some("listener-dut-a"), None),
+            Err(AuthError::Unauthorized)
+        );
+        assert_eq!(
+            rt.authenticate_http(Some("listener-dut-a"), Some("dth-wrong")),
+            Err(AuthError::Unauthorized)
+        );
+        // Generic endpoints keep failing closed while the switch is off.
+        assert_eq!(
+            rt.authenticate_http(None, Some(&token)),
+            Err(AuthError::Unauthorized)
+        );
+        assert_eq!(
+            rt.authenticate_http(None, None),
+            Err(AuthError::Unauthorized)
+        );
+    }
+
+    #[test]
+    fn generic_listener_stays_closed_while_global_auth_is_off() {
+        let token = generate_token();
+        let rt = AgentAccessRuntime::from_settings(AgentAccessSettings {
+            enabled: false,
+            listeners: vec![AgentListener {
+                id: "listener-generic".into(),
+                port: 8788,
+                dut_id: None,
+            }],
+            agents: vec![AgentCredential {
+                listener_id: Some("listener-generic".into()),
+                ..cred("cred-generic", &token, true, vec![])
+            }],
+            ..Default::default()
+        });
+        assert!(!rt.enabled());
+        assert_eq!(
+            rt.authenticate_http(Some("listener-generic"), Some(&token)),
+            Err(AuthError::Unauthorized),
+            "generic listeners still require the global auth switch"
         );
     }
 

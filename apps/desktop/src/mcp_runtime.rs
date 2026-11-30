@@ -1170,7 +1170,10 @@ impl McpRuntimeHandles {
                 let _ = handle.shutdown_and_join_with_timeout(Duration::from_millis(500));
             }
         }
-        let Some(access) = access.filter(|ctx| ctx.auth.enabled()) else {
+        // Dedicated DUT listeners authenticate with their own read-only tokens
+        // and run regardless of the global auth switch. The access context is
+        // still required because it carries the lease/audit authority.
+        let Some(access) = access else {
             return;
         };
         let ip = if lan {
@@ -1411,6 +1414,34 @@ mod tests {
         handles.sync_dedicated(listeners.iter(), &state, None, Some(&access), false);
         drop(TcpStream::connect(a).unwrap());
         assert_eq!(handles.dedicated["b"].1.endpoint, b);
+        handles.shutdown();
+    }
+
+    #[test]
+    fn dedicated_endpoints_run_while_global_auth_is_off() {
+        use duthub_core::agent_access::{AgentAccessSettings, AgentListener};
+        use duthub_mcp::{auth_http::AccessContext, snapshot::SnapshotState, state::McpState};
+        use std::net::TcpStream;
+        use std::sync::Arc;
+        let listener = AgentListener {
+            id: "dut-a".into(),
+            dut_id: Some("dut-a".into()),
+            port: 0,
+        };
+        let access = Arc::new(AccessContext::new(
+            duthub_core::AgentAccessRuntime::from_settings(AgentAccessSettings {
+                enabled: false,
+                listeners: vec![listener.clone()],
+                ..Default::default()
+            }),
+            Arc::new(duthub_core::lease::ControlLeaseManager::new(None)),
+            duthub_core::audit::AuditSink::memory(),
+        ));
+        let state: Arc<dyn McpState> = Arc::new(SnapshotState::empty());
+        let mut handles = super::McpRuntimeHandles::default();
+        handles.sync_dedicated([listener].iter(), &state, None, Some(&access), false);
+        let endpoint = handles.dedicated["dut-a"].1.endpoint;
+        drop(TcpStream::connect(endpoint).unwrap());
         handles.shutdown();
     }
 

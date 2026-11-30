@@ -701,15 +701,16 @@ impl Workbench {
         if self.agent_self_test {
             return;
         }
+        // Dedicated DUT endpoints are provisioned at DUT creation and are
+        // independent of the global auth switch: each one authenticates with
+        // its own read-only token.
         let desired = self
             .settings
             .agent_access
             .listeners
             .iter()
             .filter(|listener| {
-                self.agent_access
-                    .as_ref()
-                    .is_some_and(|ctx| ctx.auth.enabled())
+                self.agent_access.is_some()
                     && listener.dut_id.as_ref().is_some_and(|id| {
                         !self.duts.file.disabled_mcp_duts.contains(id)
                             && self.duts.file.duts.iter().any(|dut| &dut.id == id)
@@ -744,12 +745,10 @@ impl Workbench {
             .map(|addr| format!("http://{addr}/mcp"))
     }
 
-    /// Provision a read-only credential and port for each saved DUT. Binding
-    /// changes are applied when the MCP runtime starts.
+    /// Provision a read-only credential and port for each saved DUT. Dedicated
+    /// endpoints are allocated when the DUT is saved, independent of the global
+    /// auth switch; whether the listener binds is decided by the runtime sync.
     pub(super) fn ensure_dut_mcp_endpoints(&mut self) {
-        if !self.settings.agent_access.enabled {
-            return;
-        }
         let mut added = false;
         for dut in &self.duts.file.duts {
             if self.duts.file.disabled_mcp_duts.contains(&dut.id) {

@@ -926,9 +926,6 @@ pub(super) fn mcp_panel(
     let mut body = div();
 
     if saved && let Some((port, token)) = endpoint {
-        if !w.settings.agent_access.enabled {
-            body = body.child(subtle(crate::i18n::label("mcpEnableAuthHint"), p));
-        }
         let port_field = w.text_field(
             In::DutMcpPort,
             &port_value,
@@ -952,37 +949,41 @@ pub(super) fn mcp_panel(
                         .items_center()
                         .gap(px(6.))
                         .child(subtle(crate::i18n::label("mcpPort"), p))
-                        .child(div().w(px(68.)).child(port_field))
+                        .child(div().w(px(68.)).child(port_field)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .ml_auto()
                         .child(
-                            btn(
-                                "dut-mcp-random-port",
-                                crate::i18n::label("mcpRandomPort"),
-                                &BtnVariant::Tiny,
-                                p,
-                            )
-                            .on_click(cx.listener({
-                                let dut_id = dut.id.clone();
-                                move |this, _ev, _win, cx| {
-                                    this.randomize_dut_mcp_port(&dut_id);
-                                    cx.notify();
-                                }
-                            })),
+                            icon_btn("dut-mcp-random-port", "refresh", p)
+                                .w(px(28.))
+                                .h(px(28.))
+                                .accessibility_label(crate::i18n::label("mcpRegeneratePort"))
+                                .tooltip(crate::i18n::label("mcpRegeneratePort"))
+                                .on_click(cx.listener({
+                                    let dut_id = dut.id.clone();
+                                    move |this, _ev, _win, cx| {
+                                        this.randomize_dut_mcp_port(&dut_id);
+                                        cx.notify();
+                                    }
+                                })),
                         )
                         .child(
-                            btn(
-                                "dut-mcp-save-port",
-                                crate::i18n::label("save"),
-                                &BtnVariant::Tiny,
-                                p,
-                            )
-                            .tooltip(crate::i18n::label("mcpDutPortHint"))
-                            .on_click(cx.listener({
-                                let dut_id = dut.id.clone();
-                                move |this, _ev, _win, cx| {
-                                    this.save_dut_mcp_port(&dut_id);
-                                    cx.notify();
-                                }
-                            })),
+                            icon_btn("dut-mcp-save-port", "check", p)
+                                .w(px(28.))
+                                .h(px(28.))
+                                .accessibility_label(crate::i18n::label("mcpSavePort"))
+                                .tooltip(crate::i18n::label("mcpDutPortHint"))
+                                .on_click(cx.listener({
+                                    let dut_id = dut.id.clone();
+                                    move |this, _ev, _win, cx| {
+                                        this.save_dut_mcp_port(&dut_id);
+                                        cx.notify();
+                                    }
+                                })),
                         ),
                 ),
         );
@@ -1105,15 +1106,12 @@ pub(super) fn mcp_panel(
                 .child(subtle(crate::i18n::label("mcpCredentialMissing"), p).text_color(p.warn))
                 .child(div().flex().child(regenerate));
         }
+    } else if !saved {
+        body = body.child(subtle(crate::i18n::label("mcpSaveConnectionForPort"), p));
     } else {
-        let status = if !saved {
-            crate::i18n::label("mcpSaveConnectionForPort")
-        } else if !w.settings.agent_access.enabled {
-            crate::i18n::label("mcpEnableAuthHint")
-        } else {
-            crate::i18n::label("mcpNoDedicatedPort")
-        };
-        body = body.child(subtle(status, p));
+        // Dedicated endpoints are provisioned when the DUT is saved; this is a
+        // fallback for a corrupted or manually edited settings file.
+        body = body.child(subtle(crate::i18n::label("mcpNoDedicatedPort"), p));
     }
     header.render(w, Some(body), p, cx)
 }

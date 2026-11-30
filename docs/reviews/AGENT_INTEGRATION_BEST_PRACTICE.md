@@ -343,6 +343,8 @@ v5 的 workspace 目标为 11 个成员：现有 9 个 + `duthub-acp` + `duthub-
 | `set_runtime_listener(listener, cred)` | — | 写入 | 要求 `cred.listener_id == listener.id` |
 | `remove_runtime_listener(id)` | — | 删除 | 会话结束 → 该 listener 的 token 立刻 401 |
 
+> **取代说明（当前实现）**：DUT 专用端点是例外——`authenticate_http` 对 `listener_id` 指向 `dut_id.is_some()` 的持久 listener，在认证总开关关闭时仍按该 listener 自身的只读 Token 认证（无 Token 或错误 Token 仍 401）；通用 listener 与会话 listener 行为不变。`enabled()` 只反映认证总开关，不再把持久 listener 计为启用。DUT 专用端点随 DUT 保存（创建）即分配端口与 Token，与全局认证开关解耦。
+
 **租约唯一实例**：`device.lease_manager()`（本轮 `workspace.rs:801`、`:819`）。`lease.set_agent_access(access_runtime.clone())` 只成功一次（`lease.rs:288` 的 `OnceLock`、`:330` 的 set、`:334` 的 `holder_enabled`）。Host 不得自建 runtime，也不得使用 `main.rs:171-177` 缺 `.with_gui_session_lifetime()` 的实例；构造链统一补该方法并加回归（`lease.rs:318` 定义、`duthub-device/src/lib.rs:93` 已用）。
 
 **每会话 listener**：ID 用 `session-<uuid>`，写入 overlay 的 `runtime_listeners`；`AuthSvc` 按 listener_id 是否属于 `runtime_listeners` 选择入口：命中走 `authenticate_internal`，否则走 `authenticate_http`。主 token 的 `listener_id=None` 不在 `runtime_listeners` 中，按 listener scope 被拒，而不是只靠「另一个 runtime 实例」隔离。若未来有写/租约动作，`lease_credential_required` 从 runtime cred 的 `lease_required` 读取。
