@@ -310,7 +310,7 @@ fn restart_only_after_ready() {
     assert_eq!(
         transcript
             .iter()
-            .filter(|entry| entry.text.contains("秒后自动重启"))
+            .filter(|entry| entry.text.contains("restarting automatically in"))
             .count(),
         MAX_RESTARTS_PER_WINDOW,
         "each restart must write one system note"
