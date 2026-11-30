@@ -130,8 +130,8 @@ pub struct TransferConfig {
         skip_serializing_if = "base_path_is_default"
     )]
     pub base_path: String,
-    /// Staging + publish root. `None` resolves to `<exe_dir>/duthub-data/images`
-    /// (AGENTS.md: runtime data lives under `duthub-data/`).
+    /// Staging + publish root. `None` resolves to `<exe_dir>/.duthub/images`
+    /// (AGENTS.md: runtime data lives under `.duthub/`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer_dir: Option<String>,
     /// `Upload-Length` ceiling; surfaced as `Tus-Max-Size` and fed to fileloft.
@@ -268,15 +268,15 @@ pub enum TransferConfigError {
     TransferDir(String),
 }
 
-/// `<work_root>/duthub-data/images` — the default staging + publish root.
+/// `<work_root>/.duthub/images` — the default staging + publish root.
 #[must_use]
 pub fn default_transfer_dir_in(work_root: &Path) -> PathBuf {
-    work_root.join("duthub-data").join("images")
+    work_root.join(".duthub").join("images")
 }
 
 /// Resolve the transfer directory **inside** `work_root`.
 ///
-/// - `None` / empty / `"images"` → `<work_root>/duthub-data/images`;
+/// - `None` / empty / `"images"` → `<work_root>/.duthub/images`;
 /// - other relative paths anchor at `work_root`;
 /// - absolute paths are accepted only when they resolve inside `work_root`
 ///   (normalized lexically first, so `..` cannot escape);
@@ -554,10 +554,10 @@ mod tests {
     }
 
     #[test]
-    fn transfer_dir_defaults_under_duthub_data() {
+    fn transfer_dir_defaults_under_duthub() {
         assert_eq!(
             resolve_transfer_dir(None, &exe_dir()).unwrap(),
-            exe_dir().join("duthub-data").join("images")
+            exe_dir().join(".duthub").join("images")
         );
         assert_eq!(
             resolve_transfer_dir(Some(""), &exe_dir()).unwrap(),
@@ -565,11 +565,11 @@ mod tests {
         );
         assert_eq!(
             resolve_transfer_dir(Some("images"), &exe_dir()).unwrap(),
-            exe_dir().join("duthub-data").join("images")
+            exe_dir().join(".duthub").join("images")
         );
         assert_eq!(
             resolve_transfer_dir(Some("  images  "), &exe_dir()).unwrap(),
-            exe_dir().join("duthub-data").join("images")
+            exe_dir().join(".duthub").join("images")
         );
     }
 

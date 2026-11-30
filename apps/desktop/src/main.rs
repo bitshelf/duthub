@@ -201,8 +201,11 @@ fn main() {
             exit(1);
         }
     };
-    let work_dir = artifact_root.join("duthub-data");
-    if let Err(error) = duthub_core::store::ensure_portable_child(&work_dir, "runtime") {
+    let work_dir = duthub_core::store::runtime_dir_in(&data_dir);
+    if let Err(error) =
+        duthub_core::store::ensure_portable_child(&data_dir, duthub_core::store::DATA_SUBDIR)
+            .and_then(|()| duthub_core::store::ensure_portable_child(&work_dir, "runtime"))
+    {
         eprintln!("{error}");
         exit(1);
     }

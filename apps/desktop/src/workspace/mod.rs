@@ -1357,10 +1357,9 @@ pub struct Workbench {
     /// Configuration directories: bootstrap. The settings.json and duts.json files are located in
     /// the same directory, at the path .duthub/.
     data_dir: PathBuf,
-    /// Working directory (valid values for resolution): logs / captures / exports / runtime output
-    /// root.
-    /// For detailed resolution rules, refer to `duthub_core::store::resolve_work_dir_in` (settings
-    /// > --workdir > default setting).
+    /// Runtime directory (`<config>/.duthub/data`): logs / exports / runtime output root.
+    /// The workspace root that owns the per-DUT artifact directories lives in
+    /// [`Self::artifact_root`].
     pub work_dir: PathBuf,
     pub artifact_root: PathBuf,
     pub(crate) artifact_quota: Arc<duthub_core::dut_quota::DutQuota>,
@@ -2060,6 +2059,7 @@ impl Workbench {
             media.media_op_submitter(),
             alerts.clone(),
             wb_work_dir.clone(),
+            artifact_root.clone(),
             access_ctx.clone(),
             mcp_tools_config.clone(),
         ));

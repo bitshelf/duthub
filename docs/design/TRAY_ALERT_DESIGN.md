@@ -401,7 +401,7 @@ impl duthub_mcp::notify::UserNotifier for RuntimeMcpState { fn notify(&self, req
 
 - **浮窗 panic 定向证伪**：① 开浮窗 → X → 隐藏 → 恢复 → 浮窗按钮仍可用；② 开浮窗 → X（用测试开关强制 `tray_failed`，走 Quit 分支）→ **进程真的退出**；③ 开浮窗 → 托盘菜单「退出」→ 进程 5 s 内退出、无孤儿窗口。`accept-tray.ps1` 增加三步并断言无 panic 日志。
 - **按住测试安全**：按住某通道期间点 X → 隐藏；继电器日志出现 OFF（`[mark]` 含「隐藏到托盘：释放继电器按住测试」）、`STATUS` 回读为释放态；再退出一次同样断言（退出路径会 join worker）。
-- `accept-tray.ps1` 判据：① 启动 `--workdir <tmp>`，`MainWindowHandle != 0` 且进程存活；② `PostMessageW(hwnd, WM_CLOSE)` → 3 s 后进程存活、`MainWindowHandle == 0`；③ 隐藏期每 5 s 采样 `duthub-data/runtime/mcp-state.json` 的 `ts_unix_ms` 必须递增（tick 存活判据）；④ 隐藏期主监听器 `tools/list` 仍 200 且 **14 个工具**；⑤ 隐藏期 `notify_user` → `queued`，`ShowWindow(SW_SHOW)` 恢复后 Dialog 弹出；⑥ 同一 exe 再启动 → 弹「已在运行」并退出；⑦ 托盘菜单退出 → 进程 5 s 内退出、无残留；⑧ 开浮窗再执行 ② 的两条退出路径。
+- `accept-tray.ps1` 判据：① 启动 `--workdir <tmp>`，`MainWindowHandle != 0` 且进程存活；② `PostMessageW(hwnd, WM_CLOSE)` → 3 s 后进程存活、`MainWindowHandle == 0`；③ 隐藏期每 5 s 采样 `.duthub/data/runtime/mcp-state.json` 的 `ts_unix_ms` 必须递增（tick 存活判据）；④ 隐藏期主监听器 `tools/list` 仍 200 且 **14 个工具**；⑤ 隐藏期 `notify_user` → `queued`，`ShowWindow(SW_SHOW)` 恢复后 Dialog 弹出；⑥ 同一 exe 再启动 → 弹「已在运行」并退出；⑦ 托盘菜单退出 → 进程 5 s 内退出、无残留；⑧ 开浮窗再执行 ② 的两条退出路径。
 - 人工清单（截图）：⚠ 图标尺寸、气球文案、右键两项、**最大化后隐藏再恢复仍最大化**、开「减少动画效果」后不闪、演示模式下不弹气球、隐藏 10 分钟后 CPU 占用与快照时间戳仍推进、隐藏后预览/采集的最终状态、隐藏/恢复各一次后 stderr 无 borrow 错误。
 - **门禁顺序**：`cargo fmt --all` → `cargo clippy --workspace --all-targets -- -D warnings`（新 `unsafe` 必带 `SAFETY:`，注释英文）→ `cargo test --workspace` → `bash scripts/regression` → §10.2 `--ignored` → 上面的实机项；并行构建用隔离 target（坑 #10/#91）。
 

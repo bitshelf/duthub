@@ -541,7 +541,7 @@
   "promptRulePath": "Current directory in the prompt",
   "promptRuleSuffix": "Trailing prompt symbol ($ or #)",
   "promptRuleCustom": "Custom regex rule",
-  "relay": "Control",
+  "relay": "Control device",
   "relay2": "Relay",
   "relayActions": "Actions · Enable only wired channels",
   "relayBindingHint": "Add a device under Device Tools → Control Devices, then bind its channels to this DUT.",

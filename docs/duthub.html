@@ -459,7 +459,7 @@ button.chip:hover{color:var(--text);background:var(--hover)}
             <div class="field" id="usbSerialField" hidden><label>绑定的 ADB 序列号</label><div class="combo"><input placeholder="选择或输入设备标识" spellcheck="false"></div><div class="help">当前未检测到 ADB 设备</div></div>
           </div></div>
           <!-- Control -->
-          <div class="panel"><div class="panel-head"><div class="panel-title"><svg><use href="#i-bolt"/></svg><span>控制</span></div></div>
+          <div class="panel"><div class="panel-head"><div class="panel-title"><svg><use href="#i-bolt"/></svg><span>控制设备</span></div></div>
           <div class="panel-body">
             <div class="field"><label>控制设备</label><div class="select"><select id="fRelay"><option>None</option><option selected>CH340 · COM25</option></select></div></div>
             <div id="relayRows">
@@ -521,7 +521,7 @@ button.chip:hover{color:var(--text);background:var(--hover)}
         </div>
       </div>
       <div class="dock-foot" id="connDockFoot">
-        <span class="hint" id="connFootHint">保存后同步到 duthub-data\duts.json</span>
+        <span class="hint" id="connFootHint">保存后同步到 .duthub\duts.json</span>
         <button type="button" class="btn" id="connFootCancel" hidden>取消</button><button type="button" class="btn primary" id="connFootSave"><svg><use href="#i-check"/></svg><span>保存绑定</span></button>
       </div>
     </aside>
@@ -789,7 +789,7 @@ Usage: upgrade_tool [options]</div></div>
             <div class="panel-head" style="padding:15px 0 14px"><div class="panel-title"><svg><use href="#i-folder"/></svg><span>工作目录</span></div><span class="badge-tag">settings.json</span></div>
             <div class="field"><label>当前生效路径</label><div class="readonly-box">\\?\C:\Users\luo-j\Desktop\duthub\duthub\target\release</div></div>
             <div class="field"><label>工作目录</label><div class="path-input"><input placeholder="留空则使用程序同级目录" spellcheck="false"><button type="button" class="btn">浏览…</button></div></div>
-            <div class="btn-row"><button type="button" class="btn tiny primary">保存工作目录</button><span class="subtle">修改保存后重启生效；settings.json / duts.json 等配置仍保存在程序同级 duthub-data/。</span></div>
+            <div class="btn-row"><button type="button" class="btn tiny primary">保存工作目录</button><span class="subtle">修改保存后重启生效；settings.json / duts.json 等配置仍保存在程序同级 .duthub/。</span></div>
             <div class="field" style="margin-top:14px"><label>每台 DUT 容量上限（GiB）</label><div class="inline-row" style="max-width:220px"><input value="10" inputmode="numeric"><button type="button" class="btn tiny">保存</button></div><div class="help">超出上限时自动删除该 DUT 最旧的文件，镜像也计入容量。</div></div>
             <div class="btn-row" style="margin-top:6px"><button type="button" class="btn tiny">导出 skill</button></div>
             <p class="subtle" style="margin:8px 0 0">生成 MCP 使用技能文档 SKILL.md（工作目录 skill/duthub/，与 skill_export 工具同一生成器），供 Agent 客户端读取学习本服务器全部工具的用法。</p>
@@ -845,7 +845,7 @@ Usage: upgrade_tool [options]</div></div>
 
           <div class="settings-panel">
             <div class="panel-head" style="padding:15px 0 14px"><div class="panel-title"><svg><use href="#i-code"/></svg><span>JSON 配置文件</span></div><span class="badge-tag">LOCAL · USER-OWNED</span></div>
-            <p class="subtle" style="margin:8px 0 0">个人偏好与 DUT 连接关系分别保存到 duthub-data/；导出文件可放进 Git 管理。</p>
+            <p class="subtle" style="margin:8px 0 0">个人偏好与 DUT 连接关系分别保存到 .duthub/；导出文件可放进 Git 管理。</p>
             <div class="json-row"><div><div class="jt">settings.json</div><div class="jd">主题 · 语言 · Prompt 高亮 · 全局快捷命令</div></div><div class="btns"><button type="button" class="btn tiny">编辑 JSON</button><button type="button" class="btn tiny">导入</button><button type="button" class="btn tiny primary">导出</button></div></div>
             <div class="json-row"><div><div class="jt">duts.json</div><div class="jd">PC / Host · DUT · 串口 · USB ADB · 控制单元 · MCP · 烧录工具</div></div><div class="btns"><button type="button" class="btn tiny">编辑 JSON</button><button type="button" class="btn tiny">导入</button><button type="button" class="btn tiny primary">导出</button></div></div>
           </div>
@@ -925,7 +925,7 @@ function openConnDock(mode){
   if(create){$('fMcpUrl').placeholder='http://127.0.0.1:8787/mcp'}
   $('connFootCancel').hidden=!create;
   $('connDockBody').scrollTop=0;
-  $('connFootHint').textContent=create?'':'保存后同步到 duthub-data\\duts.json';
+  $('connFootHint').textContent=create?'':'保存后同步到 .duthub\\duts.json';
   $('connFootHint').style.display=create?'none':'';
   $('connFootSave').querySelector('span').textContent=create?'创建并连接':'保存绑定';
   $('connDock').classList.add('open');$('connToggle').classList.add('selected');

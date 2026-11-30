@@ -8,12 +8,15 @@
 | 类别 | 位置 | 里面有什么 |
 | --- | --- | --- |
 | 配置 | exe 旁 `.duthub/` | `settings.json`（全局设置）、`duts.json`（主机与 DUT 清单） |
-| 运行数据 | 工作目录 `duthub-data/` | 每台 DUT 的日志、镜像、反馈、捕获、Agent 目录 |
+| 运行数据 | `.duthub/data/` | MCP 快照、`agents.json`、Agent 会话与沙箱、导出的 skill、exports |
+| DUT 资料 | 工作目录根 | 每台 DUT 的串口日志、镜像、反馈、截图/录像 |
 | 机密 | 系统凭据库 | 模型 API key、A2A token、MCP Bearer token —— **永不写进 JSON** |
 
 工作目录怎么定（`crates/duthub-core/src/store.rs`）：
 命令行 `--workdir` > `settings.json` 的 `workspaceDir` > exe 所在目录。
-stdio 子进程用同一套优先级找快照，两边看到的是同一份数据。
+它只决定每台 DUT 目录的位置；运行数据固定放在 `.duthub/data/`。
+stdio 子进程用同一套规则找 `.duthub/data/runtime/mcp-state.json` 快照，旧版
+`duthub-data/` 快照只读兼容。旧 `duthub-data/` 不会被自动迁移或删除。
 
 ## settings.json：全局设置
 
@@ -62,10 +65,21 @@ stdio 子进程用同一套优先级找快照，两边看到的是同一份数�
 
 继电器按住测试的 ON/OFF 永远走同一物理通道；失焦、离开页面、关闭窗口时必须释放。
 
-## 运行数据：每台 DUT 一个目录
+## 运行数据：`.duthub/data/` 与每 DUT 一个目录
 
 ```
-duthub-data/
+.duthub/
+├── settings.json  duts.json      ← 配置
+├── tools/                        ← 下载的工具资产
+├── logs/{audit,traces}/          ← 审计与 trace
+└── data/                         ← 运行数据
+    ├── runtime/mcp-state.json    ← 桌面写给 stdio 的快照（含 artifactRoot）
+    ├── agents.json  agent-bindings.json
+    ├── agent/dut/<hex>/          ← Agent 会话、沙箱、goose 配置
+    ├── skill/                    ← 导出的 SKILL.md
+    └── exports/                  ← 手动导出的配置副本
+
+<工作目录>/
 └── <DUT 目录>/
     ├── .duthub-dut-id          ← 归属锁：内容必须等于稳定 DUT ID，不符即拒绝访问
     ├── image/                  ← 固件镜像（.img / .bin / .iso）

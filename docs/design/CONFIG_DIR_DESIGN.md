@@ -2,6 +2,8 @@
 
 日期：2026-11-20 · 状态：已实施（原「设计稿（待评审后实施）」；`config_dir_in` 已落地为 exe 同级 `.duthub/`（`store.rs:18`、`:60-63`），`initialize_config_dir` 逐文件补齐在位（`store.rs:66-76`，`main.rs:78` 接线）——2026-11-28 复测仍成立；**§2.3「移除配置导出」与 §3「duthub-data → .duthub 迁移规则」未按本文实施**，偏差见各节 2026-11-28 注记；§3 stdio 候选偏差见该节 2026-11-23 注记）
 
+> 2026-11-30 取代说明：运行数据已并入配置目录，固定在 `.duthub/data/`（`runtime/`、`agents.json`、`agent/`、`skill/`、`exports/`）；每 DUT 目录仍留在工作目录根，`workspaceDir` 语义不变。旧 `duthub-data/` 不自动迁移、不删除，仅 stdio 侧保留只读快照回退。本文 §3 的「duthub-data → .duthub 配置迁移」方案因此作废。
+
 ## 0. 需求原话与目标
 
 > 配置文件也别导出了，如果 .duthub 不存在，就在 .duthub/ 创建默认的配置文件，如果存在，就使用里面的配置文件。

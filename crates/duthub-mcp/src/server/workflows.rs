@@ -144,7 +144,8 @@ struct FirmwareArgs {
     sha256: Option<String>,
 }
 struct LogJob {
-    root: PathBuf,
+    work_dir: PathBuf,
+    artifact_root: PathBuf,
     args: LogArgs,
 }
 enum Work {
@@ -229,13 +230,21 @@ impl McpServerCore {
                     None => return Ok(CallToolResult::success(vec![]).into()),
                 }
             }
-            LOG => Work::Logs(LogJob {
-                root: self
+            LOG => {
+                let work_dir = self
                     .state
                     .log_archive_dir()
-                    .ok_or_else(|| invalid("No log archive"))?,
-                args: serde_json::from_value(raw).map_err(|e| invalid(e.to_string()))?,
-            }),
+                    .ok_or_else(|| invalid("No log archive"))?;
+                let artifact_root = self
+                    .state
+                    .dut_artifact_root()
+                    .unwrap_or_else(|| work_dir.clone());
+                Work::Logs(LogJob {
+                    work_dir,
+                    artifact_root,
+                    args: serde_json::from_value(raw).map_err(|e| invalid(e.to_string()))?,
+                })
+            }
             FIRMWARE => Work::Firmware {
                 root: self
                     .state
@@ -375,12 +384,17 @@ async fn logs(
     store: Weak<Workflows>,
     task: Option<&TaskContext>,
 ) -> Result<Value, TaskExit> {
-    let LogJob { root, args } = job;
-    let (root, segments) = blocking({
+    let LogJob {
+        work_dir,
+        artifact_root,
+        args,
+    } = job;
+    let (work_dir, artifact_root, segments) = blocking({
         let dut = args.dut_id.clone();
         move || {
-            let segments = log_archive::snapshot_segments_with_paths(&root, &dut, None, None);
-            Ok((root, segments))
+            let roots = log_archive::resolve_roots(&work_dir, Some(&artifact_root));
+            let segments = log_archive::snapshot_segments_with_paths(&roots, &dut, None, None);
+            Ok((work_dir, artifact_root, segments))
         }
     })
     .await?;
@@ -431,13 +445,14 @@ async fn logs(
     let selected = segments[first..last].to_vec();
     grant.check()?;
     let result=blocking(move||{
+        let roots=log_archive::resolve_roots(&work_dir,Some(&artifact_root));
         let mut file=tempfile::NamedTempFile::new().map_err(io_error)?;
         let mut hash=Sha256::new();
         let mut preview=Vec::new();
         let mut size=0;
         let mut buffer=vec![0;65536];
         for item in &selected {
-            let input=log_archive::open_snapshot_segment(&root,&args.dut_id,item).map_err(io_error)?;
+            let input=log_archive::open_snapshot_segment(&roots,&args.dut_id,item).map_err(io_error)?;
             let mut input=input.take(item.segment.bytes);
             while input.limit()>0 {
                 let n=input.read(&mut buffer).map_err(io_error)?;

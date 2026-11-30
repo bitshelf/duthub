@@ -25,7 +25,7 @@ Rust 工作区，桌面应用使用 gpui-kit。修改前先读本文件，按任
 ## 持久化与设备
 
 - 配置固定在 exe 同级 .duthub/，缺失时逐文件补默认值并保留已有配置。桌面进程只加载一次 settings.json，损坏文件保留备份并报告。保存空 DUT 列表是有效操作。
-- 工作目录优先级为 --workdir、已保存 workspaceDir、exe 所在目录。DUT 资料按稳定 DUT ID 确认所有权。运行数据放 duthub-data/，stdio 与桌面共用快照定位规则。工具资产放 .duthub/tools/，解析顺序为显式路径、已下载路径、PATH。
+- 工作目录优先级为 --workdir、已保存 workspaceDir、exe 所在目录。DUT 资料按稳定 DUT ID 确认所有权。运行数据放 .duthub/data/（快照、agents、Agent 会话、skill、exports），stdio 与桌面共用快照定位规则；每 DUT 目录仍在工作目录根。工具资产放 .duthub/tools/，解析顺序为显式路径、已下载路径、PATH。
 - 保留现有 JSON、MCP 和 A2A 契约。Serde 持久化键沿用 camelCase，新默认字段应遵循现有 skip_serializing_if 约定。独立编辑只提交目标记录。令牌存系统 keyring，MCP 凭据落盘走 save_settings_secured。
 - 桌面默认使用真实硬件。串口初次打开失败只报一次，曾连上后断线才退避重连。终端键入依赖设备回显，视口持有焦点并尊重设备设置的 ANSI 模式。
 - 串口终端快照与审计流分离。原始 RX/TX 日志保持顺序、字节和完整收尾。供电动作前同步确认分段写入。日志回调释放 writer 锁后再发错误注记。

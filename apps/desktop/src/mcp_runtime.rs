@@ -153,8 +153,10 @@ pub struct RuntimeMcpState {
     media_ops: crate::media_page::MediaOpSubmitter,
     /// Alert center shared between MCP HTTP threads and the Workbench UI.
     alerts: Arc<std::sync::Mutex<AlertCenter>>,
-    /// Work directory (`resolve_work_dir_in`): anchor for logs and skill export.
+    /// Runtime directory (`<config>/.duthub/data`): anchor for logs and skill export.
     work_dir: PathBuf,
+    /// Workspace root that owns the per-DUT artifact directories.
+    artifact_root: PathBuf,
     /// Agent access context (auth / leases / audit) shared with `DeviceService`.
     access: Option<Arc<AccessContext>>,
     /// Live flash presets and ADB executable path synced from `settings.json`.
@@ -180,6 +182,7 @@ impl RuntimeMcpState {
         media_ops: crate::media_page::MediaOpSubmitter,
         alerts: Arc<std::sync::Mutex<AlertCenter>>,
         work_dir: PathBuf,
+        artifact_root: PathBuf,
         access: Option<Arc<AccessContext>>,
         tools_config: Arc<Mutex<RuntimeToolsConfig>>,
     ) -> Self {
@@ -193,6 +196,7 @@ impl RuntimeMcpState {
             media_ops,
             alerts,
             work_dir,
+            artifact_root,
             access,
             tools_config,
             notify_limiter: NotifyRateLimiter::new(),
@@ -374,7 +378,7 @@ impl McpState for RuntimeMcpState {
     }
 
     fn dut_artifact_root(&self) -> Option<PathBuf> {
-        self.work_dir.parent().map(std::path::Path::to_path_buf)
+        Some(self.artifact_root.clone())
     }
     fn media_streams(&self, dut_id: &str) -> std::collections::BTreeMap<String, String> {
         self.media_urls

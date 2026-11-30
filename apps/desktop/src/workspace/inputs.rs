@@ -1765,6 +1765,7 @@ impl Workbench {
             ts_unix_ms,
             duts,
             media_bindings,
+            artifact_root: Some(self.artifact_root.clone()),
         };
     }
 

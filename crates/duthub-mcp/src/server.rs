@@ -2001,9 +2001,11 @@ impl McpServerCore {
             .state
             .log_archive_dir()
             .ok_or_else(|| state_err("Log archive unavailable"))?;
+        let artifact_root = self.state.dut_artifact_root();
+        let roots = duthub_core::log_archive::resolve_roots(&dir, artifact_root.as_deref());
         let limit = args.limit.clamp(1, 200);
         let mut segments =
-            duthub_core::log_archive::list(&dir, &args.dut_id, args.offset, limit + 1);
+            duthub_core::log_archive::list(&roots, &args.dut_id, args.offset, limit + 1);
         let next_offset = (segments.len() > limit).then(|| args.offset.saturating_add(limit));
         segments.truncate(limit);
         let segments: Vec<serde_json::Value> = segments
@@ -2037,8 +2039,10 @@ impl McpServerCore {
             .state
             .log_archive_dir()
             .ok_or_else(|| state_err("Log archive unavailable"))?;
+        let artifact_root = self.state.dut_artifact_root();
+        let roots = duthub_core::log_archive::resolve_roots(&dir, artifact_root.as_deref());
         let mut page =
-            duthub_core::log_archive::read(&dir, &args.dut_id, &args.segment_id, args.offset)
+            duthub_core::log_archive::read(&roots, &args.dut_id, &args.segment_id, args.offset)
                 .map_err(|err| state_err(&err.to_string()))?;
         page.text = crate::keys::strip_ansi_codes(&page.text);
         Ok(Json(serde_json::json!(page)))
@@ -2060,6 +2064,7 @@ impl McpServerCore {
             .state
             .log_archive_dir()
             .ok_or_else(|| state_err("Log archive unavailable"))?;
+        let artifact_root = self.state.dut_artifact_root();
         let strip_ansi = args.strip_ansi.unwrap_or(true);
         let dut_id = args.dut_id.clone();
         let since = args.since_segment_id.clone();
@@ -2069,6 +2074,7 @@ impl McpServerCore {
         let bundle = tokio::task::spawn_blocking(move || {
             crate::http_transfer::build_snapshot_log_export(
                 &dir,
+                artifact_root.as_deref(),
                 &dut_id,
                 since.as_deref(),
                 tail,
@@ -4771,10 +4777,12 @@ impl ServerHandler for McpServerCore {
                 .state
                 .log_archive_dir()
                 .ok_or_else(|| state_err("Log archive unavailable"))?;
+            let artifact_root = self.state.dut_artifact_root();
+            let roots = duthub_core::log_archive::resolve_roots(&dir, artifact_root.as_deref());
             let mut out = String::new();
             let mut offset = 0u64;
             loop {
-                let page = duthub_core::log_archive::read(&dir, dut_id, segment_id, offset)
+                let page = duthub_core::log_archive::read(&roots, dut_id, segment_id, offset)
                     .map_err(|err| state_err(&err.to_string()))?;
                 let clean_page = crate::keys::strip_ansi_codes(&page.text);
                 if !clean_page.is_empty() {

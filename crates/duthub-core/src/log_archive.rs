@@ -92,16 +92,55 @@ fn matching_files(dir: &Path, dut_id: &str, archived: bool) -> Vec<PathBuf> {
         .collect()
 }
 
-fn segment_files(work_dir: &Path, dut_id: &str) -> Vec<(String, PathBuf)> {
-    let logs = work_dir.join("logs");
+/// Runtime work directory plus the workspace root that owns per-DUT artifact directories.
+#[derive(Debug, Clone, Copy)]
+pub struct ArchiveRoots<'a> {
+    /// Runtime directory (`<config>/.duthub/data`): legacy flat logs and segment identity.
+    pub work_dir: &'a Path,
+    /// Workspace root holding the per-DUT artifact directories.
+    pub artifact_root: &'a Path,
+}
+
+impl<'a> ArchiveRoots<'a> {
+    #[must_use]
+    pub fn new(work_dir: &'a Path, artifact_root: &'a Path) -> Self {
+        Self {
+            work_dir,
+            artifact_root,
+        }
+    }
+}
+
+/// Legacy layouts stored the runtime directory beside the DUT artifacts, so
+/// the workspace root was its parent.
+#[must_use]
+pub fn legacy_artifact_root(work_dir: &Path) -> Option<&Path> {
+    work_dir.parent().filter(|_| {
+        work_dir
+            .file_name()
+            .is_some_and(|name| name == crate::store::LEGACY_WORK_DIR)
+    })
+}
+
+/// Build archive roots, falling back to the legacy layout when the caller has
+/// no explicit artifact root.
+#[must_use]
+pub fn resolve_roots<'a>(work_dir: &'a Path, artifact_root: Option<&'a Path>) -> ArchiveRoots<'a> {
+    ArchiveRoots::new(
+        work_dir,
+        artifact_root.unwrap_or_else(|| legacy_artifact_root(work_dir).unwrap_or(work_dir)),
+    )
+}
+
+fn segment_files(roots: &ArchiveRoots<'_>, dut_id: &str) -> Vec<(String, PathBuf)> {
+    let logs = roots.work_dir.join("logs");
     let mut paths = Vec::new();
-    if let Some(root) = portable_root(work_dir)
-        && let Ok(entries) = fs::read_dir(root)
-    {
+    if let Ok(entries) = fs::read_dir(roots.artifact_root) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            let Ok(dut_dir) = crate::dut_artifacts::open(root, dut_id, name, false) else {
+            let Ok(dut_dir) = crate::dut_artifacts::open(roots.artifact_root, dut_id, name, false)
+            else {
                 continue;
             };
             let log_dirs = [
@@ -138,7 +177,7 @@ fn segment_files(work_dir: &Path, dut_id: &str) -> Vec<(String, PathBuf)> {
             }
         }
     }
-    if portable_root(work_dir).is_some() {
+    if !paths.is_empty() {
         paths.sort_by_cached_key(|(_, path)| {
             std::cmp::Reverse((
                 fs::metadata(path)
@@ -189,25 +228,20 @@ fn segment_files(work_dir: &Path, dut_id: &str) -> Vec<(String, PathBuf)> {
     paths
 }
 
-fn portable_root(work_dir: &Path) -> Option<&Path> {
-    work_dir.parent().filter(|_| {
-        work_dir
-            .file_name()
-            .is_some_and(|name| name == "duthub-data")
-    })
-}
-
-fn open_segment(work_dir: &Path, dut_id: &str, id: &str, path: &Path) -> std::io::Result<File> {
-    if id.starts_with("dut/")
-        && let Some(root) = portable_root(work_dir)
-    {
+fn open_segment(
+    roots: &ArchiveRoots<'_>,
+    dut_id: &str,
+    id: &str,
+    path: &Path,
+) -> std::io::Result<File> {
+    if id.starts_with("dut/") {
         let relative = id
             .strip_prefix("dut/")
             .ok_or(std::io::ErrorKind::InvalidData)?;
         let (name, file) = relative
             .split_once('/')
             .ok_or(std::io::ErrorKind::InvalidData)?;
-        let dir = crate::dut_artifacts::open(root, dut_id, name, false)?;
+        let dir = crate::dut_artifacts::open(roots.artifact_root, dut_id, name, false)?;
         let dir = if file.starts_with(&format!("{}/", crate::dut_artifacts::SERIAL_LOGS_DIR)) {
             crate::dut_artifacts::open_logs(&dir)?
         } else if file.starts_with(&format!("{}/", crate::dut_artifacts::LEGACY_LOGS_DIR)) {
@@ -219,7 +253,11 @@ fn open_segment(work_dir: &Path, dut_id: &str, id: &str, path: &Path) -> std::io
             .open(path.file_name().ok_or(std::io::ErrorKind::InvalidData)?)
             .map(cap_std::fs::File::into_std);
     }
-    let root = portable_root(work_dir).unwrap_or(work_dir);
+    let root = if path.starts_with(roots.work_dir) {
+        roots.work_dir
+    } else {
+        roots.artifact_root
+    };
     let relative = path
         .strip_prefix(root)
         .map_err(|_| std::io::ErrorKind::PermissionDenied)?;
@@ -228,13 +266,13 @@ fn open_segment(work_dir: &Path, dut_id: &str, id: &str, path: &Path) -> std::io
 }
 
 #[must_use]
-pub fn list(work_dir: &Path, dut_id: &str, offset: usize, limit: usize) -> Vec<Segment> {
-    segment_files(work_dir, dut_id)
+pub fn list(roots: &ArchiveRoots<'_>, dut_id: &str, offset: usize, limit: usize) -> Vec<Segment> {
+    segment_files(roots, dut_id)
         .into_iter()
         .skip(offset)
         .take(limit)
         .filter_map(|(id, path)| {
-            let file = open_segment(work_dir, dut_id, &id, &path).ok()?;
+            let file = open_segment(roots, dut_id, &id, &path).ok()?;
             let meta = file.metadata().ok()?;
             let bytes = meta.len();
             let mtime_unix_ms = meta.modified().ok().and_then(|ts| {
@@ -273,12 +311,12 @@ pub struct SnapshotSegment {
 }
 
 fn snapshot_entries(
-    work_dir: &Path,
+    roots: &ArchiveRoots<'_>,
     dut_id: &str,
     since_segment_id: Option<&str>,
     tail_segments: Option<usize>,
 ) -> Vec<SnapshotSegment> {
-    let mut entries: Vec<SnapshotSegment> = segment_files(work_dir, dut_id)
+    let mut entries: Vec<SnapshotSegment> = segment_files(roots, dut_id)
         .into_iter()
         .map(|(id, path)| {
             // Metadata only: exports must keep segments that cannot be opened
@@ -323,12 +361,12 @@ fn snapshot_entries(
 /// byte lengths captured at call time so growing active logs keep a deterministic export boundary.
 #[must_use]
 pub fn snapshot_segments(
-    work_dir: &Path,
+    roots: &ArchiveRoots<'_>,
     dut_id: &str,
     since_segment_id: Option<&str>,
     tail_segments: Option<usize>,
 ) -> Vec<Segment> {
-    snapshot_entries(work_dir, dut_id, since_segment_id, tail_segments)
+    snapshot_entries(roots, dut_id, since_segment_id, tail_segments)
         .into_iter()
         .map(|entry| entry.segment)
         .collect()
@@ -339,34 +377,34 @@ pub fn snapshot_segments(
 /// file after quota rotation or deletion. Chronological order, oldest first.
 #[must_use]
 pub fn snapshot_segments_with_paths(
-    work_dir: &Path,
+    roots: &ArchiveRoots<'_>,
     dut_id: &str,
     since_segment_id: Option<&str>,
     tail_segments: Option<usize>,
 ) -> Vec<SnapshotSegment> {
-    snapshot_entries(work_dir, dut_id, since_segment_id, tail_segments)
+    snapshot_entries(roots, dut_id, since_segment_id, tail_segments)
 }
 
 /// Open the captured segment through its owning DUT directory.
 pub fn open_snapshot_segment(
-    root: &Path,
+    roots: &ArchiveRoots<'_>,
     dut_id: &str,
     entry: &SnapshotSegment,
 ) -> std::io::Result<File> {
-    open_segment(root, dut_id, &entry.segment.id, &entry.path)
+    open_segment(roots, dut_id, &entry.segment.id, &entry.path)
 }
 
 /// Read up to `max_bytes` from a segment using the path captured with the
 /// snapshot, without re-enumerating the archive. Ownership is re-verified via
 /// [`open_segment`], so no path outside the DUT archive becomes readable.
 pub fn read_segment_at(
-    work_dir: &Path,
+    roots: &ArchiveRoots<'_>,
     dut_id: &str,
     segment_id: &str,
     path: &Path,
     max_bytes: u64,
 ) -> std::io::Result<Vec<u8>> {
-    let file = open_segment(work_dir, dut_id, segment_id, path)?;
+    let file = open_segment(roots, dut_id, segment_id, path)?;
     let cap = usize::try_from(max_bytes.min(64 * 1024 * 1024)).unwrap_or(64 * 1024 * 1024);
     let mut buf = Vec::with_capacity(cap.min(64 * 1024));
     file.take(max_bytes).read_to_end(&mut buf)?;
@@ -375,12 +413,12 @@ pub fn read_segment_at(
 
 /// Read up to `max_bytes` from a verified owned log segment starting at offset 0.
 pub fn read_segment_bounded(
-    work_dir: &Path,
+    roots: &ArchiveRoots<'_>,
     dut_id: &str,
     segment_id: &str,
     max_bytes: u64,
 ) -> std::io::Result<Vec<u8>> {
-    let Some((_, path)) = segment_files(work_dir, dut_id)
+    let Some((_, path)) = segment_files(roots, dut_id)
         .into_iter()
         .find(|(id, _)| id == segment_id)
     else {
@@ -389,7 +427,7 @@ pub fn read_segment_bounded(
             "log segment not found",
         ));
     };
-    let file = open_segment(work_dir, dut_id, segment_id, &path)?;
+    let file = open_segment(roots, dut_id, segment_id, &path)?;
     let cap = usize::try_from(max_bytes.min(64 * 1024 * 1024)).unwrap_or(64 * 1024 * 1024);
     let mut buf = Vec::with_capacity(cap.min(64 * 1024));
     file.take(max_bytes).read_to_end(&mut buf)?;
@@ -402,18 +440,19 @@ mod tests {
 
     #[test]
     fn portable_segments_use_the_dut_owner() {
-        use super::{list, read};
+        use super::{ArchiveRoots, list, read};
         use std::io::Write;
 
         let portable = tempfile::tempdir().unwrap();
-        let archive = portable.path().join("duthub-data");
+        let archive = portable.path().join(".duthub").join("data");
+        let roots = ArchiveRoots::new(&archive, portable.path());
         let target = crate::dut_artifacts::open_archive(portable.path(), "a", "RK3576").unwrap();
         let filename = "RK3576-001_20260918_114520.txt";
         crate::dut_artifacts::create_new(&target, filename)
             .unwrap()
             .write_all(b"serial evidence")
             .unwrap();
-        let entries = list(&archive, "a", 0, 20);
+        let entries = list(&roots, "a", 0, 20);
         assert_eq!(entries.len(), 1);
         assert_eq!(
             entries[0].id,
@@ -422,10 +461,10 @@ mod tests {
                 crate::dut_artifacts::SERIAL_LOGS_DIR
             )
         );
-        assert!(list(&archive, "b", 0, 20).is_empty());
-        assert!(read(&archive, "b", &entries[0].id, 0).is_err());
+        assert!(list(&roots, "b", 0, 20).is_empty());
+        assert!(read(&roots, "b", &entries[0].id, 0).is_err());
         assert_eq!(
-            read(&archive, "a", &entries[0].id, 0).unwrap().text,
+            read(&roots, "a", &entries[0].id, 0).unwrap().text,
             "serial evidence"
         );
 
@@ -438,11 +477,11 @@ mod tests {
             .unwrap()
             .write_all(b"legacy evidence")
             .unwrap();
-        let combined = list(&archive, "a", 0, 20);
+        let combined = list(&roots, "a", 0, 20);
         assert_eq!(combined.len(), 2);
         let legacy_id = format!("dut/RK3576/logs/{legacy_name}");
         assert_eq!(
-            read(&archive, "a", &legacy_id, 0).unwrap().text,
+            read(&roots, "a", &legacy_id, 0).unwrap().text,
             "legacy evidence"
         );
     }
@@ -455,6 +494,7 @@ mod tests {
         };
 
         let root = tempfile::tempdir().unwrap();
+        let roots = super::ArchiveRoots::new(root.path(), root.path());
         let folder = root.path().join("logs").join("Board One");
         std::fs::create_dir_all(&folder).unwrap();
         let prefix = archive_prefix("board-a");
@@ -465,7 +505,7 @@ mod tests {
         std::fs::write(folder.join(&first_name), first_body).unwrap();
         std::fs::write(folder.join(&second_name), second_body).unwrap();
 
-        let entries = snapshot_segments_with_paths(root.path(), "board-a", None, None);
+        let entries = snapshot_segments_with_paths(&roots, "board-a", None, None);
         assert_eq!(
             entries.len(),
             2,
@@ -492,7 +532,7 @@ mod tests {
         // Reading through the captured path matches the re-enumerating reader
         // without doing the enumeration.
         let raw = read_segment_at(
-            root.path(),
+            &roots,
             "board-a",
             &entries[0].segment.id,
             &entries[0].path,
@@ -501,7 +541,7 @@ mod tests {
         .unwrap();
         assert_eq!(raw, first_body.to_vec());
         let bounded = read_segment_bounded(
-            root.path(),
+            &roots,
             "board-a",
             &entries[0].segment.id,
             entries[0].segment.bytes,
@@ -510,7 +550,7 @@ mod tests {
         assert_eq!(raw, bounded);
 
         // The public snapshot shape is preserved for export callers.
-        let segments = snapshot_segments(root.path(), "board-a", None, None);
+        let segments = snapshot_segments(&roots, "board-a", None, None);
         assert_eq!(
             segments
                 .iter()
@@ -523,15 +563,11 @@ mod tests {
         );
 
         // since/tail semantics are unchanged.
-        let tailed = snapshot_segments_with_paths(root.path(), "board-a", None, Some(1));
+        let tailed = snapshot_segments_with_paths(&roots, "board-a", None, Some(1));
         assert_eq!(tailed.len(), 1);
         assert_eq!(tailed[0].segment.id, format!("Board One/{second_name}"));
-        let since = snapshot_segments_with_paths(
-            root.path(),
-            "board-a",
-            Some(&entries[0].segment.id),
-            None,
-        );
+        let since =
+            snapshot_segments_with_paths(&roots, "board-a", Some(&entries[0].segment.id), None);
         assert_eq!(since.len(), 1);
         assert_eq!(since[0].segment.id, format!("Board One/{second_name}"));
     }
@@ -556,18 +592,18 @@ pub struct SegmentRead {
 }
 
 pub fn read(
-    work_dir: &Path,
+    roots: &ArchiveRoots<'_>,
     dut_id: &str,
     segment_id: &str,
     offset: u64,
 ) -> std::io::Result<SegmentRead> {
-    let (id, path) = segment_files(work_dir, dut_id)
+    let (id, path) = segment_files(roots, dut_id)
         .into_iter()
         .find(|(id, _)| id == segment_id)
         .ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::NotFound, "Log segment not found")
         })?;
-    let mut file = open_segment(work_dir, dut_id, &id, &path)?;
+    let mut file = open_segment(roots, dut_id, &id, &path)?;
     let size = file.metadata()?.len();
     let offset = offset.min(size);
     file.seek(SeekFrom::Start(offset))?;

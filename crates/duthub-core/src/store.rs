@@ -16,6 +16,10 @@ use crate::model::{
 pub use crate::util::{sha256_file, sha256_hex};
 
 const CONFIG_DIR: &str = ".duthub";
+/// Runtime data subdirectory inside [`config_dir_in`] (`<config>/.duthub/data`).
+pub const DATA_SUBDIR: &str = "data";
+/// Legacy runtime data directory beside the executable, kept for discovery only.
+pub const LEGACY_WORK_DIR: &str = "duthub-data";
 
 /// Directory containing the executable, used as the base for relative paths.
 pub fn exe_dir() -> DeviceResult<PathBuf> {
@@ -106,10 +110,25 @@ fn create_default_config(
         .map_err(|error| DeviceError::Invalid(format!("无法初始化 {}: {error}", path.display())))
 }
 
-/// Default runtime output directory, `duthub-data/` beside the executable.
+/// Runtime data directory inside the configuration directory: `.duthub/data`.
+#[must_use]
+pub fn runtime_dir_in(config_dir: &Path) -> PathBuf {
+    config_dir.join(DATA_SUBDIR)
+}
+
+/// Default runtime output directory, `.duthub/data/` beside the executable.
 #[must_use]
 pub fn default_work_dir_in(exe_dir: &Path) -> PathBuf {
-    exe_dir.join("duthub-data")
+    runtime_dir_in(&config_dir_in(exe_dir))
+}
+
+/// Legacy runtime directory (`duthub-data/` beside the executable).
+///
+/// Only the stdio bridge still reads this location to keep existing
+/// installations discoverable; new processes never write here.
+#[must_use]
+pub fn legacy_work_dir_in(exe_dir: &Path) -> PathBuf {
+    exe_dir.join(LEGACY_WORK_DIR)
 }
 
 /// Pure portable workspace root resolution: CLI `--workdir` > `workspaceDir` > `exe_dir`.
@@ -128,6 +147,10 @@ pub fn resolve_portable_work_dir_in(
 
 /// Resolve the desktop's trusted artifact root. Settings and startup options
 /// are local operator inputs, separate from the read-only MCP interface.
+///
+/// The runtime directory itself lives under the configuration directory
+/// ([`runtime_dir_in`]); this only validates the workspace that owns the
+/// per-DUT artifact directories.
 pub fn ensure_portable_work_dir(
     exe_dir: &Path,
     settings_dir: Option<&str>,
@@ -137,7 +160,6 @@ pub fn ensure_portable_work_dir(
     if dir_writable(&selected) {
         let root = std::fs::canonicalize(&selected)
             .map_err(|error| DeviceError::Invalid(error.to_string()))?;
-        ensure_portable_child(&root, "duthub-data")?;
         return Ok((root, None));
     }
     Err(DeviceError::Invalid(format!(
@@ -833,8 +855,25 @@ mod tests {
             let (root, warning) = ensure_portable_work_dir(anchor, configured, startup).unwrap();
             assert_eq!(root, std::fs::canonicalize(anchor.join(expected)).unwrap());
             assert!(warning.is_none());
-            assert!(root.join("duthub-data").is_dir());
+            assert!(!root.join(".duthub").exists());
         }
+    }
+
+    #[test]
+    fn runtime_dir_nests_under_the_configuration_directory() {
+        let exe_dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            runtime_dir_in(&config_dir_in(exe_dir.path())),
+            exe_dir.path().join(".duthub").join(DATA_SUBDIR)
+        );
+        assert_eq!(
+            default_work_dir_in(exe_dir.path()),
+            exe_dir.path().join(".duthub").join(DATA_SUBDIR)
+        );
+        assert_eq!(
+            legacy_work_dir_in(exe_dir.path()),
+            exe_dir.path().join("duthub-data")
+        );
     }
 
     #[test]
@@ -856,7 +895,7 @@ mod tests {
         }
         std::fs::write(anchor.join("file"), "test").unwrap();
         assert!(ensure_portable_work_dir(anchor, None, Some("file")).is_err());
-        assert!(!anchor.join("duthub-data").exists());
+        assert!(!anchor.join(".duthub").exists());
     }
     #[test]
     fn usb_tool_paths_are_saved_independently() {

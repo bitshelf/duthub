@@ -598,42 +598,62 @@ impl CellSpec {
     }
 
     /// Like [`Self::protected_paths`], but when `allowed_exe_dir` lies inside
-    /// `<exe dir>/.duthub/tools/<tool>`, excludes that tool directory from
-    /// denial while still denying all sibling config entries in `.duthub/`
-    /// (such as `settings.json` and `duts.json`).
+    /// `<exe dir>/.duthub/tools/<tool>`, keeps that tool directory readable
+    /// while still denying the remaining config entries (such as
+    /// `settings.json` and `duts.json`).
+    ///
+    /// Runtime data lives inside `.duthub/data`, so the configuration
+    /// directory cannot be denied as a whole: the Agent cell sits inside it.
+    /// Deny the direct children of the configuration directory that contain
+    /// neither the cell root nor the granted tool directory, and deny the known
+    /// runtime entries explicitly.
     pub fn protected_paths_excluding(&self, allowed_exe_dir: Option<&Path>) -> Vec<PathBuf> {
         let mut paths = Vec::new();
         let allowed_exe_dir = allowed_exe_dir.map(strip_verbatim);
+        let cell_root = strip_verbatim(&self.root);
 
+        let mut config_dirs = Vec::new();
         if let Some(duthub_dir) = host_config_dir() {
-            let duthub_dir = strip_verbatim(&duthub_dir);
-            if let Some(exe_dir) = allowed_exe_dir.as_deref()
-                && path_within(exe_dir, &duthub_dir)
-            {
-                // Deny every direct entry inside `.duthub/` that does not contain
-                // `exe_dir`, so `settings.json` / `duts.json` remain blocked even
-                // while `.duthub/tools/<tool>` is granted read-only for launch.
-                if let Ok(entries) = std::fs::read_dir(&duthub_dir) {
-                    for entry in entries.flatten() {
-                        let path = strip_verbatim(&entry.path());
-                        if !path_within(exe_dir, &path) {
-                            paths.push(path);
-                        }
-                    }
-                }
-            } else {
-                paths.push(duthub_dir);
+            config_dirs.push(strip_verbatim(&duthub_dir));
+        }
+        if let Some(parent) = self.work_dir.parent()
+            && parent.file_name().is_some_and(|name| name == ".duthub")
+        {
+            let parent = strip_verbatim(parent);
+            if !config_dirs.contains(&parent) {
+                config_dirs.push(parent);
             }
         }
+        for config_dir in config_dirs {
+            deny_children_except(
+                &mut paths,
+                &config_dir,
+                allowed_exe_dir.as_deref(),
+                &cell_root,
+            );
+        }
 
-        let data_dir = self.work_dir.join("duthub-data");
-        if data_dir.is_dir() && !is_excluded_ancestor(&data_dir, allowed_exe_dir.as_deref()) {
-            paths.push(data_dir);
+        // Keep the known configuration-adjacent runtime entries private. The
+        // Agent subtree stays reachable (the cell lives inside it), and unknown
+        // files are left alone so programs launched from beside the runtime
+        // directory keep working.
+        for entry in [
+            "runtime",
+            "skill",
+            "exports",
+            "agents.json",
+            "agent-bindings.json",
+        ] {
+            let path = self.work_dir.join(entry);
+            if path.exists() {
+                paths.push(path);
+            }
         }
-        let agents_file = self.work_dir.join("agents.json");
-        if agents_file.is_file() {
-            paths.push(agents_file);
+        let pending = self.work_dir.join("agent").join("pending-cleanup.json");
+        if pending.is_file() {
+            paths.push(pending);
         }
+
         if let Some(user_profile) =
             std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
         {
@@ -661,6 +681,26 @@ impl CellSpec {
             }
         }
         paths
+    }
+}
+
+/// Deny every direct child of `dir` that contains neither an explicitly
+/// granted directory nor the Agent cell root.
+fn deny_children_except(
+    paths: &mut Vec<PathBuf>,
+    dir: &Path,
+    allowed_exe_dir: Option<&Path>,
+    cell_root: &Path,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = strip_verbatim(&entry.path());
+        let contains_allowed = allowed_exe_dir.is_some_and(|allowed| path_within(allowed, &path));
+        if !contains_allowed && !path_within(cell_root, &path) {
+            paths.push(path);
+        }
     }
 }
 
@@ -1132,6 +1172,55 @@ mod tests {
         assert_eq!(rebuilt.work_dir(), work.as_path());
         assert!(CellSpec::for_dut(&work, "  ").is_err());
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn protected_paths_keep_config_entries_and_own_cell_separate() {
+        let root = temp_dir("protected");
+        let config = root.join(".duthub");
+        let work = config.join("data");
+        let cell = CellSpec::for_dut(&work, "dut-A").unwrap();
+        std::fs::create_dir_all(cell.root()).unwrap();
+        std::fs::create_dir_all(work.join("runtime")).unwrap();
+        std::fs::create_dir_all(work.join("skill")).unwrap();
+        std::fs::write(config.join("settings.json"), "{}").unwrap();
+        std::fs::write(config.join("duts.json"), "{}").unwrap();
+        std::fs::write(work.join("agents.json"), "{}").unwrap();
+        std::fs::write(work.join("agent-bindings.json"), "{}").unwrap();
+        std::fs::write(work.join("runtime").join("mcp-state.json"), "{}").unwrap();
+        std::fs::write(work.join("agent").join("pending-cleanup.json"), "{}").unwrap();
+
+        let policy = SandboxPolicy::script_cell(&cell);
+        let denied = |name: &str| policy.deny_read.iter().any(|path| path.ends_with(name));
+        for entry in [
+            "settings.json",
+            "duts.json",
+            "runtime",
+            "skill",
+            "agents.json",
+            "agent-bindings.json",
+            "pending-cleanup.json",
+        ] {
+            assert!(
+                denied(entry),
+                "config-adjacent entry must stay denied: {entry}"
+            );
+        }
+        assert!(
+            !policy
+                .deny_read
+                .iter()
+                .any(|path| work.starts_with(path) || work == *path),
+            "the runtime directory itself must stay reachable"
+        );
+        assert!(
+            !policy
+                .deny_read
+                .iter()
+                .any(|path| cell.root().starts_with(path) || cell.root() == *path),
+            "the Agent cell must stay writable"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

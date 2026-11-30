@@ -3,7 +3,7 @@
 //! The snapshot cannot dispatch writes because it has no callback to the live desktop.
 //! Clients that need device writes connect to the desktop's Streamable HTTP listener.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,10 @@ pub struct StateSnapshot {
     pub duts: Vec<SnapshotDut>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media_bindings: Vec<String>,
+    /// Workspace root that owns the per-DUT artifact directories. Absent in
+    /// snapshots written before the runtime directory moved under `.duthub/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -261,9 +265,23 @@ impl ReloadingSnapshotState {
     }
 }
 
+/// Legacy snapshots stored the runtime directory beside the DUT artifacts, so
+/// the workspace root was the runtime directory's parent.
+fn legacy_artifact_root(work_dir: &Path) -> Option<PathBuf> {
+    duthub_core::log_archive::legacy_artifact_root(work_dir).map(Path::to_path_buf)
+}
+
 impl McpState for ReloadingSnapshotState {
     fn log_archive_dir(&self) -> Option<std::path::PathBuf> {
         self.work_dir()
+    }
+
+    fn dut_artifact_root(&self) -> Option<PathBuf> {
+        if let Some(root) = self.fresh().snapshot.artifact_root {
+            return Some(root);
+        }
+        let work_dir = self.work_dir()?;
+        legacy_artifact_root(&work_dir)
     }
     fn list_duts(&self) -> Vec<DutSummary> {
         self.fresh().list_duts()

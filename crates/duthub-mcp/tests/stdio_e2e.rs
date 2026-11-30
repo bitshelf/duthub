@@ -134,7 +134,7 @@ async fn stdio_end_to_end() {
         serde_json::json!({ "streams": {} })
     );
 
-    // 2) dut_list: no snapshot -> empty list (no duthub-data in binary workdir).
+    // 2) dut_list: no snapshot -> empty list (no runtime directory beside the binary).
     eprintln!("[test] calling dut_list...");
     let result = call(&client, "dut_list", serde_json::json!({}))
         .await
@@ -160,7 +160,7 @@ async fn stdio_end_to_end() {
 }
 
 /// Verify `skill_export` is registered (asserts `list_tools` only without calling it,
-/// because `discover_data_dir` in the binary could fall back to the repo `duthub-data/`
+/// because `discover_data_dir` in the binary could fall back to the repo's `.duthub/data/`
 /// under test cwd; disk writes are covered by `snapshot.rs` and `skill.rs` unit tests
 /// using an explicit temp directory).
 #[tokio::test]

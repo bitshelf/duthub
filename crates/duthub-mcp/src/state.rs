@@ -376,9 +376,11 @@ pub trait McpState: Send + Sync + 'static {
     fn serial_screen(&self, _dut_id: &str) -> Option<String> {
         None
     }
+    /// Runtime directory (`<config>/.duthub/data`) holding archived serial logs.
     fn log_archive_dir(&self) -> Option<std::path::PathBuf> {
         None
     }
+    /// Workspace root that owns the per-DUT artifact directories.
     fn dut_artifact_root(&self) -> Option<std::path::PathBuf> {
         None
     }

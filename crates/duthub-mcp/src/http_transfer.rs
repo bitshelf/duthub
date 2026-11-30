@@ -1472,6 +1472,7 @@ async fn handle_logs_export(
             serde_json::json!({ "error": "log_archive_unavailable" }),
         );
     };
+    let artifact_root = ctx.state.dut_artifact_root();
     let strip_ansi = query.strip_ansi.unwrap_or(true);
     let gzip = query
         .format
@@ -1481,11 +1482,13 @@ async fn handle_logs_export(
     let tail = query.tail_segments;
     let dut_for_job = dut_id.clone();
     // Kept outside the worker closure so failure reasons can be scrubbed
-    // against the archive root before they reach the client.
+    // against the archive roots before they reach the client.
     let reason_dir = log_dir.clone();
+    let reason_artifact_root = artifact_root.clone();
     let exported = tokio::task::spawn_blocking(move || {
         build_snapshot_log_export(
             &log_dir,
+            artifact_root.as_deref(),
             &dut_for_job,
             since.as_deref(),
             tail,
@@ -1498,11 +1501,15 @@ async fn handle_logs_export(
         Ok(Ok(bundle)) => bundle,
         Ok(Err(err)) => {
             eprintln!("[mcp] log export failed for {dut_id}: {err}");
+            let roots = duthub_core::log_archive::resolve_roots(
+                &reason_dir,
+                reason_artifact_root.as_deref(),
+            );
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 serde_json::json!({
                     "error": "log_export_failed",
-                    "reason": sanitize_export_reason(&reason_dir, &err.to_string()),
+                    "reason": sanitize_export_reason(&roots, &err.to_string()),
                 }),
             );
         }
@@ -1593,18 +1600,21 @@ impl std::fmt::Debug for ExportedLogBundle {
 
 /// Replace local filesystem locations in a failure summary so export
 /// diagnostics never disclose the host's directory layout to clients.
-fn sanitize_export_reason(log_dir: &std::path::Path, reason: &str) -> String {
+fn sanitize_export_reason(
+    roots: &duthub_core::log_archive::ArchiveRoots<'_>,
+    reason: &str,
+) -> String {
     let mut text = reason.to_owned();
-    for root in [
-        log_dir.to_path_buf(),
-        log_dir
-            .canonicalize()
-            .unwrap_or_else(|_| log_dir.to_path_buf()),
-    ] {
-        if let Some(marker) = root.to_str()
-            && !marker.is_empty()
-        {
-            text = text.replace(marker, "<duthub-data>");
+    for root in [roots.work_dir, roots.artifact_root] {
+        for candidate in [
+            root.to_path_buf(),
+            root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
+        ] {
+            if let Some(marker) = candidate.to_str()
+                && !marker.is_empty()
+            {
+                text = text.replace(marker, "<data-dir>");
+            }
         }
     }
     scrub_windows_paths(&mut text);
@@ -2026,21 +2036,23 @@ async fn handle_file_download(
 
 pub(crate) fn build_snapshot_log_export(
     log_dir: &std::path::Path,
+    artifact_root: Option<&std::path::Path>,
     dut_id: &str,
     since_segment_id: Option<&str>,
     tail_segments: Option<usize>,
     strip_ansi: bool,
     gzip: bool,
 ) -> std::io::Result<ExportedLogBundle> {
+    let roots = duthub_core::log_archive::resolve_roots(log_dir, artifact_root);
     let snapshot = duthub_core::log_archive::snapshot_segments_with_paths(
-        log_dir,
+        &roots,
         dut_id,
         since_segment_id,
         tail_segments,
     );
-    assemble_export(log_dir, &snapshot, strip_ansi, gzip, |entry| {
+    assemble_export(&roots, &snapshot, strip_ansi, gzip, |entry| {
         duthub_core::log_archive::read_segment_at(
-            log_dir,
+            &roots,
             dut_id,
             &entry.segment.id,
             &entry.path,
@@ -2053,7 +2065,7 @@ pub(crate) fn build_snapshot_log_export(
 /// segments with a sanitized reason instead of failing the whole export.
 /// Fatal only when the snapshot is non-empty and every segment failed.
 fn assemble_export(
-    log_dir: &std::path::Path,
+    roots: &duthub_core::log_archive::ArchiveRoots<'_>,
     snapshot: &[duthub_core::log_archive::SnapshotSegment],
     strip_ansi: bool,
     gzip: bool,
@@ -2086,7 +2098,7 @@ fn assemble_export(
             }
             Err(err) => skipped.push(ExportSkip {
                 segment_id: entry.segment.id.clone(),
-                reason: sanitize_export_reason(log_dir, &err.to_string()),
+                reason: sanitize_export_reason(roots, &err.to_string()),
             }),
         }
     }
@@ -2252,9 +2264,10 @@ mod export_tests {
     #[test]
     fn unreadable_segments_are_skipped_with_a_reason_not_fatal() {
         let log_dir = std::path::Path::new("/archive");
+        let roots = duthub_core::log_archive::ArchiveRoots::new(log_dir, log_dir);
         let snapshot = vec![snapshot_entry("a", 32), snapshot_entry("b", 32)];
         let bundle = assemble_export(
-            log_dir,
+            &roots,
             &snapshot,
             true,
             false,
@@ -2276,9 +2289,10 @@ mod export_tests {
     #[test]
     fn all_segments_failing_is_fatal_with_an_aggregated_reason() {
         let log_dir = std::path::Path::new("/archive");
+        let roots = duthub_core::log_archive::ArchiveRoots::new(log_dir, log_dir);
         let snapshot = vec![snapshot_entry("a", 8), snapshot_entry("b", 8)];
         let err = assemble_export(
-            log_dir,
+            &roots,
             &snapshot,
             true,
             false,
@@ -2298,7 +2312,8 @@ mod export_tests {
     #[test]
     fn empty_snapshot_exports_an_empty_payload() {
         let log_dir = std::path::Path::new("/archive");
-        let bundle = assemble_export(log_dir, &[], true, false, reader_for(&[], "unused"))
+        let roots = duthub_core::log_archive::ArchiveRoots::new(log_dir, log_dir);
+        let bundle = assemble_export(&roots, &[], true, false, reader_for(&[], "unused"))
             .expect("empty archive is a valid empty export");
         assert_eq!(bundle.segment_count, 0);
         assert_eq!(bundle.skipped.len(), 0);
@@ -2308,23 +2323,24 @@ mod export_tests {
     #[test]
     fn failure_reasons_never_disclose_local_paths() {
         let work = tempfile::tempdir().expect("tempdir");
-        let log_dir = work.path().join("duthub-data");
+        let log_dir = work.path().join(".duthub").join("data");
+        let roots = duthub_core::log_archive::ArchiveRoots::new(&log_dir, work.path());
         let archive_reason = format!(
             "open failed: {}\\logs\\Io Fixture\\dut-1.log and os error 2",
             log_dir.display()
         );
-        let cleaned = sanitize_export_reason(&log_dir, &archive_reason);
+        let cleaned = sanitize_export_reason(&roots, &archive_reason);
         assert!(
             !cleaned.contains(&work.path().display().to_string()),
             "{cleaned}"
         );
-        assert!(cleaned.contains("<duthub-data>"), "{cleaned}");
+        assert!(cleaned.contains("<data-dir>"), "{cleaned}");
 
-        let drive = sanitize_export_reason(&log_dir, "reading C:\\Users\\secret\\evidence failed");
+        let drive = sanitize_export_reason(&roots, "reading C:\\Users\\secret\\evidence failed");
         assert!(!drive.contains("C:\\Users"), "{drive}");
         assert!(drive.contains("<path>"), "{drive}");
 
-        let unc = sanitize_export_reason(&log_dir, "reading \\\\nas\\share\\image.img failed");
+        let unc = sanitize_export_reason(&roots, "reading \\\\nas\\share\\image.img failed");
         assert!(!unc.contains("nas"), "{unc}");
         assert!(unc.contains("<path>"), "{unc}");
     }

@@ -20,7 +20,7 @@ dist/
 .vscode/
 
 # 运行时数据与便携产物
-duthub-data/
+.duthub/
 duthub-GUI.exe
 /.zcode/
 __pycache__/

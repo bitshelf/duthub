@@ -37,7 +37,7 @@ struct FlashTransferFixture {
 
 impl FlashTransferFixture {
     fn new(base: &std::path::Path, lease: Arc<ControlLeaseManager>) -> Arc<Self> {
-        let work_dir = base.join("duthub-data");
+        let work_dir = base.join(".duthub").join("data");
         std::fs::create_dir_all(&work_dir).unwrap();
         let dut_dir = base.join("DUT-2");
         std::fs::create_dir_all(dut_dir.join("串口日志")).unwrap();

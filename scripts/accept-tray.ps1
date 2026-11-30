@@ -139,7 +139,7 @@ function Get-MainWindowHandle {
 
 function Get-SnapshotTimestamp {
     param([string]$WorkRoot)
-    $snapshot = Join-Path $WorkRoot 'duthub-data\runtime\mcp-state.json'
+    $snapshot = Join-Path $WorkRoot '.duthub\data\runtime\mcp-state.json'
     if (-not (Test-Path -LiteralPath $snapshot)) { return $null }
     try {
         $json = Get-Content -LiteralPath $snapshot -Raw | ConvertFrom-Json
@@ -212,7 +212,7 @@ try {
         Start-Sleep -Seconds $HiddenSeconds
         $second = Get-SnapshotTimestamp -WorkRoot $workRoot
         if ($null -eq $first -or $null -eq $second) {
-            Write-Skip -Name 'snapshot timestamp increases while hidden' -Reason "no ts_unix_ms in $workRoot\duthub-data\runtime\mcp-state.json"
+            Write-Skip -Name 'snapshot timestamp increases while hidden' -Reason "no ts_unix_ms in $workRoot\.duthub\data\runtime\mcp-state.json"
         }
         else {
             Write-Result -Name 'snapshot timestamp increases while hidden' -Ok ($second -gt $first) -Detail ("{0} -> {1}" -f $first, $second)

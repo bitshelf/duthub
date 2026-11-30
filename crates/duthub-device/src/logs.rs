@@ -508,7 +508,9 @@ mod tests {
             log.append_text(&format!("part {value}")).unwrap();
             log.split().unwrap();
         }
-        let logs = duthub_core::log_archive::list(&root.join("duthub-data"), "a", 0, 20);
+        let work = root.join(".duthub").join("data");
+        let roots = duthub_core::log_archive::ArchiveRoots::new(&work, &root);
+        let logs = duthub_core::log_archive::list(&roots, "a", 0, 20);
         assert_eq!(logs.len(), 3);
         for (segment, number) in logs.iter().zip([3, 2, 1]) {
             assert!(segment.id.starts_with(&format!(
@@ -528,14 +530,15 @@ mod tests {
     fn dut_archive_is_live_split_and_discoverable_after_reopen() {
         let root = test_dir("dut-archive");
         let dir = root.join("logs");
+        let roots = duthub_core::log_archive::ArchiveRoots::new(&root, &root);
         let enabled = Arc::new(AtomicBool::new(true));
         let mut log = SessionLogWriter::archive(&dir, "board-a", "开发板 A", enabled.clone());
         log.append(b"before\r\n", "before").unwrap();
-        let first = duthub_core::log_archive::list(&root, "board-a", 0, 10);
+        let first = duthub_core::log_archive::list(&roots, "board-a", 0, 10);
         assert_eq!(first.len(), 1);
         assert!(first[0].id.starts_with("开发板 A/"));
         assert_eq!(
-            duthub_core::log_archive::read(&root, "board-a", &first[0].id, 0)
+            duthub_core::log_archive::read(&roots, "board-a", &first[0].id, 0)
                 .unwrap()
                 .text,
             "before\n"
@@ -547,14 +550,14 @@ mod tests {
         ] {
             log.mark(&format!("[mark] {label}")).unwrap();
             log.append(raw.as_bytes(), raw).unwrap();
-            let segments = duthub_core::log_archive::list(&root, "board-a", 0, 10);
+            let segments = duthub_core::log_archive::list(&roots, "board-a", 0, 10);
             let current = &segments[0].id;
-            let page = duthub_core::log_archive::read(&root, "board-a", current, 0).unwrap();
+            let page = duthub_core::log_archive::read(&roots, "board-a", current, 0).unwrap();
             assert_eq!(page.text, format!("[mark] {label}\n{raw}\n"));
             assert!(!dir.join(current).with_extension("bin").exists());
         }
         assert_eq!(
-            duthub_core::log_archive::list(&root, "board-a", 0, 10).len(),
+            duthub_core::log_archive::list(&roots, "board-a", 0, 10).len(),
             4
         );
 
@@ -562,7 +565,7 @@ mod tests {
         log.append(b"offline", "offline").unwrap();
         log.mark("disabled").unwrap();
         assert_eq!(
-            duthub_core::log_archive::list(&root, "board-a", 0, 10).len(),
+            duthub_core::log_archive::list(&roots, "board-a", 0, 10).len(),
             4
         );
         enabled.store(true, Ordering::Release);
@@ -572,11 +575,11 @@ mod tests {
         renamed.append(b"reopened", "reopened").unwrap();
         let mut other = SessionLogWriter::archive(&dir, "board-b", "新名称", enabled);
         other.append(b"other", "other").unwrap();
-        let segments = duthub_core::log_archive::list(&root, "board-a", 0, 10);
+        let segments = duthub_core::log_archive::list(&roots, "board-a", 0, 10);
         assert_eq!(segments.len(), 6);
         assert!(segments[0].id.starts_with("新名称/"));
-        assert!(duthub_core::log_archive::read(&root, "board-b", &segments[0].id, 0).is_err());
-        assert!(duthub_core::log_archive::read(&root, "board-a", "../settings.json", 0).is_err());
+        assert!(duthub_core::log_archive::read(&roots, "board-b", &segments[0].id, 0).is_err());
+        assert!(duthub_core::log_archive::read(&roots, "board-a", "../settings.json", 0).is_err());
     }
 
     #[test]
@@ -830,15 +833,16 @@ mod tests {
             log.note(&line).unwrap();
             lines.push(line);
         }
-        let archive = root.join("duthub-data");
-        let segments = duthub_core::log_archive::list(&archive, "sz", 0, 20);
+        let work = root.join(".duthub").join("data");
+        let roots = duthub_core::log_archive::ArchiveRoots::new(&work, &root);
+        let segments = duthub_core::log_archive::list(&roots, "sz", 0, 20);
         let ids: Vec<&str> = segments.iter().map(|s| s.id.as_str()).collect();
         assert!(segments.len() >= 2, "should trigger auto-split: {ids:?}");
         // Reverse the newest-first listing before comparing the full chronological stream.
         let mut all_text = String::new();
         for segment in segments.iter().rev() {
             all_text.push_str(
-                &duthub_core::log_archive::read(&archive, "sz", &segment.id, 0)
+                &duthub_core::log_archive::read(&roots, "sz", &segment.id, 0)
                     .unwrap()
                     .text,
             );
@@ -914,8 +918,9 @@ mod tests {
             SessionLogWriter::portable_archive(&root, "sv", "SAVING-DUT", saving.clone(), quota);
         log.note("seg-a-1").unwrap();
         log.note("seg-a-2").unwrap();
-        let archive = root.join("duthub-data");
-        let first = duthub_core::log_archive::list(&archive, "sv", 0, 10);
+        let work = root.join(".duthub").join("data");
+        let roots = duthub_core::log_archive::ArchiveRoots::new(&work, &root);
+        let first = duthub_core::log_archive::list(&roots, "sv", 0, 10);
         assert_eq!(first.len(), 1);
         let first_id = first[0].id.clone();
 
@@ -923,12 +928,9 @@ mod tests {
         saving.store(false, Ordering::Release);
         log.note("while-off").unwrap();
         log.mark("while-off").unwrap();
+        assert_eq!(duthub_core::log_archive::list(&roots, "sv", 0, 10).len(), 1);
         assert_eq!(
-            duthub_core::log_archive::list(&archive, "sv", 0, 10).len(),
-            1
-        );
-        assert_eq!(
-            duthub_core::log_archive::read(&archive, "sv", &first_id, 0)
+            duthub_core::log_archive::read(&roots, "sv", &first_id, 0)
                 .unwrap()
                 .text,
             "seg-a-1\nseg-a-2\n"
@@ -937,7 +939,7 @@ mod tests {
         // Re-enable to open segment 002 and preserve the old file.
         saving.store(true, Ordering::Release);
         log.note("seg-b-1").unwrap();
-        let segments = duthub_core::log_archive::list(&archive, "sv", 0, 10);
+        let segments = duthub_core::log_archive::list(&roots, "sv", 0, 10);
         let ids: Vec<&str> = segments.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             segments.len(),
@@ -951,13 +953,13 @@ mod tests {
             segments[0].id
         );
         assert_eq!(
-            duthub_core::log_archive::read(&archive, "sv", &segments[0].id, 0)
+            duthub_core::log_archive::read(&roots, "sv", &segments[0].id, 0)
                 .unwrap()
                 .text,
             "seg-b-1\n"
         );
         assert_eq!(
-            duthub_core::log_archive::read(&archive, "sv", &first_id, 0)
+            duthub_core::log_archive::read(&roots, "sv", &first_id, 0)
                 .unwrap()
                 .text,
             "seg-a-1\nseg-a-2\n"
@@ -1008,14 +1010,15 @@ mod tests {
             .append_rx(b"back to continuous\n".to_vec(), "back to continuous")
             .unwrap();
         second.finish().unwrap();
-        let data = root.join("duthub-data");
-        let segments = log_archive::list(&data, "continuous", 0, 10);
+        let work = root.join(".duthub").join("data");
+        let roots = duthub_core::log_archive::ArchiveRoots::new(&work, &root);
+        let segments = log_archive::list(&roots, "continuous", 0, 10);
         assert_eq!(segments.len(), 2);
         let continuous = segments
             .iter()
             .find(|segment| segment.id.ends_with("/serial.txt"))
             .unwrap();
-        let text = log_archive::read(&data, "continuous", &continuous.id, 0)
+        let text = log_archive::read(&roots, "continuous", &continuous.id, 0)
             .unwrap()
             .text;
         assert_eq!(
@@ -1055,7 +1058,9 @@ mod tests {
         log.flush_rx_prefix().unwrap();
         log.finish().unwrap();
 
-        let segments = duthub_core::log_archive::list(&root.join("duthub-data"), "boot-dut", 0, 10);
+        let work = root.join(".duthub").join("data");
+        let roots = duthub_core::log_archive::ArchiveRoots::new(&work, &root);
+        let segments = duthub_core::log_archive::list(&roots, "boot-dut", 0, 10);
         assert_eq!(segments.len(), 2);
         for (segment, expected) in segments
             .iter()

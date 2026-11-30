@@ -586,7 +586,7 @@ async fn mcp_file_fence_blocks_traversal_junctions_and_outside_writes() {
     }
 
     let lease = Arc::new(ControlLeaseManager::new(None));
-    let log_dir = duthub_root.join("duthub-data");
+    let log_dir = duthub_root.join(".duthub").join("data");
     std::fs::create_dir_all(&log_dir).unwrap();
     let state = Arc::new(InteractiveTestState::new(
         duthub_root.clone(),
@@ -788,7 +788,7 @@ async fn mcp_board_control_reset_loader_and_manual_takeover() {
     let lease = Arc::new(ControlLeaseManager::new(None));
     let state = Arc::new(InteractiveTestState::new(
         sandbox.path().to_path_buf(),
-        sandbox.path().join("duthub-data"),
+        sandbox.path().join(".duthub").join("data"),
         lease.clone(),
     ));
     let readonly_token = generate_token();
@@ -975,7 +975,7 @@ async fn mcp_http_concurrent_stress_and_oversized_body_defense() {
     let lease = Arc::new(ControlLeaseManager::new(None));
     let state = Arc::new(InteractiveTestState::new(
         sandbox.path().to_path_buf(),
-        sandbox.path().join("duthub-data"),
+        sandbox.path().join(".duthub").join("data"),
         lease.clone(),
     ));
     let token = generate_token();
@@ -1099,7 +1099,7 @@ async fn mcp_adb_and_flash_respect_grants_and_file_fence() {
     let lease = Arc::new(ControlLeaseManager::new(None));
     let state = Arc::new(InteractiveTestState::new(
         duthub_root.clone(),
-        duthub_root.join("duthub-data"),
+        duthub_root.join(".duthub").join("data"),
         lease.clone(),
     ));
     let ro_token = generate_token();
@@ -1346,7 +1346,7 @@ async fn mcp_multi_agent_arbitration_and_human_intervention_alerts() {
     let lease = Arc::new(ControlLeaseManager::new(None).with_wait_poll(Duration::from_millis(20)));
     let state = Arc::new(InteractiveTestState::new(
         sandbox.path().to_path_buf(),
-        sandbox.path().join("duthub-data"),
+        sandbox.path().join(".duthub").join("data"),
         lease.clone(),
     ));
     let notifier = Arc::new(RecordingNotifier::default());
@@ -1740,7 +1740,7 @@ async fn dut_state_screen_wait_and_logical_keys_work_end_to_end() {
     let lease = Arc::new(ControlLeaseManager::new(None).with_wait_poll(Duration::from_millis(20)));
     let state = Arc::new(InteractiveTestState::new(
         dir.path().to_path_buf(),
-        dir.path().join("duthub-data"),
+        dir.path().join(".duthub").join("data"),
         lease.clone(),
     ));
     let notifier = Arc::new(RecordingNotifier::default());

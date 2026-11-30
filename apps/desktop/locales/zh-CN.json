@@ -541,7 +541,7 @@
   "promptRulePath": "提示符中的当前目录",
   "promptRuleSuffix": "行尾提示符（$ 或 #）",
   "promptRuleCustom": "自定义正则规则",
-  "relay": "控制",
+  "relay": "控制设备",
   "relay2": "继电器",
   "relayActions": "控制动作 · 勾选后启用对应通道",
   "relayBindingHint": "在「设备工具 → 控制设备」添加设备，再为此 DUT 选择通道。",

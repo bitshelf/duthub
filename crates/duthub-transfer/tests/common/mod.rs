@@ -1,7 +1,7 @@
 //! Shared helpers for the duthub-transfer integration tests.
 //!
 //! Every test runs against its own `tempfile::TempDir` and an ephemeral
-//! loopback port — never against the repository's `duthub-data/`.
+//! loopback port — never against the repository's `.duthub/`.
 
 #![allow(dead_code)]
 
