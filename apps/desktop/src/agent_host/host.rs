@@ -105,11 +105,23 @@ pub enum HostError {
 impl std::fmt::Display for HostError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            HostError::AlreadyRunning(dut) => write!(formatter, "DUT {dut} 的 Agent 会话已在运行"),
-            HostError::NotRunning(dut) => write!(formatter, "DUT {dut} 没有 Agent 会话"),
-            HostError::NotReady(dut) => write!(formatter, "DUT {dut} 的 Agent 会话尚未就绪"),
-            HostError::Invalid(reason) => write!(formatter, "Agent 会话参数无效: {reason}"),
-            HostError::Prompt(reason) => write!(formatter, "发送 prompt 失败: {reason}"),
+            HostError::AlreadyRunning(dut) => {
+                write!(
+                    formatter,
+                    "an agent session is already running for DUT {dut}"
+                )
+            }
+            HostError::NotRunning(dut) => write!(formatter, "no agent session for DUT {dut}"),
+            HostError::NotReady(dut) => {
+                write!(
+                    formatter,
+                    "the agent session for DUT {dut} is not ready yet"
+                )
+            }
+            HostError::Invalid(reason) => {
+                write!(formatter, "invalid agent session arguments: {reason}")
+            }
+            HostError::Prompt(reason) => write!(formatter, "failed to send the prompt: {reason}"),
         }
     }
 }
@@ -310,7 +322,7 @@ impl HostManager {
     ) -> Result<(), HostError> {
         let dut_id = dut_id.trim();
         if dut_id.is_empty() {
-            return Err(HostError::Invalid("DUT id 为空".into()));
+            return Err(HostError::Invalid("DUT id is empty".into()));
         }
         // The CLI is rejected immediately by the UI thread, preventing users from encountering
         // errors after clicking "Start" and until the work thread processes the request.
@@ -326,7 +338,9 @@ impl HostManager {
             .map_err(HostError::Invalid)?;
         if agent.is_goose() && binding.is_none() {
             return Err(HostError::Invalid(
-                "goose 会话需要模型绑定：请先在「Agent 模型」中保存 provider/model/Token".into(),
+                "goose sessions require a model binding: save the provider/model/token \
+                 in the agent model settings first"
+                    .into(),
             ));
         }
         // F8: First, the old records that have been completed and whose worker threads have joined
@@ -371,7 +385,9 @@ impl HostManager {
         let join = std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || run_worker(&context, &rx))
-            .map_err(|error| HostError::Invalid(format!("Agent 工作线程启动失败: {error}")))?;
+            .map_err(|error| {
+                HostError::Invalid(format!("failed to spawn the agent worker thread: {error}"))
+            })?;
         self.sessions.insert(
             dut_id.to_owned(),
             HostSession {
@@ -394,7 +410,7 @@ impl HostManager {
     fn start_cli_entry(&mut self, dut_id: &str, agent: AgentDefinition) -> Result<(), HostError> {
         let dut_id = dut_id.trim();
         if dut_id.is_empty() {
-            return Err(HostError::Invalid("DUT id 为空".into()));
+            return Err(HostError::Invalid("DUT id is empty".into()));
         }
         cli::ensure_cli_launchable(&agent).map_err(HostError::Invalid)?;
         self.remove_finished(dut_id);
@@ -435,7 +451,9 @@ impl HostManager {
                 // only exists so `tick`/`stop_and_join` can reconcile.
                 let _ = cli::run_cli_worker(&context, &rx);
             })
-            .map_err(|error| HostError::Invalid(format!("Agent 工作线程启动失败: {error}")))?;
+            .map_err(|error| {
+                HostError::Invalid(format!("failed to spawn the agent worker thread: {error}"))
+            })?;
         self.sessions.insert(
             dut_id.to_owned(),
             HostSession {
@@ -539,7 +557,7 @@ impl HostManager {
             return Err(HostError::NotRunning(dut_id.to_owned()));
         };
         if text.trim().is_empty() {
-            return Err(HostError::Invalid("prompt 不能为空".into()));
+            return Err(HostError::Invalid("prompt must not be empty".into()));
         }
         // ACP sessions need a sessionId before a prompt can be routed. CLI
         // sessions spawn a fresh process per turn; their first result event
@@ -555,7 +573,9 @@ impl HostManager {
             .try_transition(&SessionStatus::Ready, SessionStatus::Busy)
         {
             return Err(match current {
-                SessionStatus::Busy => HostError::NotReady("上一轮尚未结束".into()),
+                SessionStatus::Busy => {
+                    HostError::NotReady("the previous turn has not finished".into())
+                }
                 _ => HostError::NotReady(dut_id.to_owned()),
             });
         }
@@ -572,13 +592,15 @@ impl HostManager {
                 session
                     .view
                     .try_transition(&SessionStatus::Busy, SessionStatus::Ready);
-                Err(HostError::Prompt("命令队列已满，请稍后重试".into()))
+                Err(HostError::Prompt(
+                    "command queue is full; try again later".into(),
+                ))
             }
             Err(TrySendError::Disconnected(_)) => {
                 session
                     .view
                     .try_transition(&SessionStatus::Busy, SessionStatus::Ready);
-                Err(HostError::Prompt("工作线程已结束".into()))
+                Err(HostError::Prompt("the worker thread has exited".into()))
             }
         }
     }
@@ -621,9 +643,9 @@ impl HostManager {
             let panicked = join.join().is_err();
             if !session.view.status().is_terminal() {
                 let message = if panicked {
-                    "Agent 工作线程异常退出（panic）"
+                    "agent worker thread exited abnormally (panic)"
                 } else {
-                    "Agent 工作线程已结束但未设置终止状态"
+                    "agent worker thread finished without setting a terminal status"
                 };
                 session.view.fail(message.to_owned());
                 session
@@ -720,7 +742,8 @@ fn run_worker(context: &WorkerContext, rx: &Receiver<WorkerCommand>) {
         restarts += 1;
         let delay = budget.next_delay().unwrap_or(MAX_RESTART_DELAY);
         context.view.push_entry(TranscriptEntry::system(format!(
-            "Agent 会话异常退出，{} 秒后自动重启（第 {restarts}/{MAX_RESTARTS_PER_WINDOW} 次）",
+            "agent session exited unexpectedly; restarting automatically in {} s \
+             (attempt {restarts}/{MAX_RESTARTS_PER_WINDOW})",
             delay.as_secs()
         )));
         context.dirty.store(true, Ordering::Relaxed);
@@ -733,7 +756,7 @@ fn run_worker(context: &WorkerContext, rx: &Receiver<WorkerCommand>) {
     // F3 fallback: Any abnormal return paths must result in a termination state. Otherwise, the
     // session will never be able to be restarted.
     if !context.view.status().is_terminal() {
-        let message = "Agent 工作线程意外结束".to_owned();
+        let message = "agent worker thread ended unexpectedly".to_owned();
         context
             .view
             .push_entry(TranscriptEntry::error(message.clone()));
@@ -779,7 +802,8 @@ fn run_attempt(
     let probe_status = duthub_sandbox::status();
     if !probe_status.supports_agent_isolation() {
         return Err(format!(
-            "OS 沙箱后端不可用或缺少必需隔离能力，已拒绝启动 Agent（{}）",
+            "OS sandbox backend unavailable or missing required isolation capabilities; \
+             refusing to start the agent ({})",
             probe_status.summary()
         ));
     }
@@ -800,7 +824,7 @@ fn run_attempt(
         NetworkPolicy::LoopbackAndOutbound { proxy_url: None },
     )?;
     context.view.push_entry(TranscriptEntry::system(format!(
-        "OS 隔离状态：{}",
+        "OS isolation status: {}",
         sandbox_state.status.summary()
     )));
     context.view.set_os_isolation(sandbox_state.status.clone());
@@ -810,7 +834,8 @@ fn run_attempt(
     for (key, _) in &launch.env {
         if duthub_core::agent_config::is_reserved_env_key(key) {
             return Err(format!(
-                "Agent {} 的 envKeys 包含 duthub 保留变量 {key}，已拒绝启动",
+                "envKeys of agent {} contain the duthub-reserved variable {key}; \
+                 refusing to start",
                 launch.agent_name
             ));
         }
@@ -871,7 +896,7 @@ fn run_attempt(
         .map_err(|error| error.to_string())?;
     if !initialize.mcp_http {
         return Err(format!(
-            "{} 未声明 mcpCapabilities.http，无法注入 duthub MCP",
+            "{} does not declare mcpCapabilities.http; cannot inject the duthub MCP server",
             launch.agent_name
         ));
     }
@@ -906,13 +931,14 @@ fn run_attempt(
         ResumeOutcome::Fresh | ResumeOutcome::Degraded(_) => {
             if launch.agent_id == registry::GOOSE_AGENT_ID {
                 validate_extension_results(&session.extension_results)
-                    .map_err(|error| format!("goose 工具面校验失败: {error}"))?;
+                    .map_err(|error| format!("goose tool-surface validation failed: {error}"))?;
             } else {
                 // Generic ACP: do not assume goose's extensionResults shape;
                 // the Agent declares its own tools and duthub only injects the
                 // MCP listener (initialize already checked mcpCapabilities.http).
                 context.view.push_entry(TranscriptEntry::system(format!(
-                    "非 goose ACP Agent（{}）：未校验 goose extensionResults，duthub MCP 已注入",
+                    "non-goose ACP agent ({}): goose extensionResults not validated; \
+                     duthub MCP injected",
                     launch.agent_name
                 )));
             }
@@ -929,14 +955,20 @@ fn run_attempt(
             let tools =
                 probe::list_tool_names(&url, &token, MCP_PROBE_TIMEOUT).map_err(|error| {
                     remove_resume_markers(&paths, context.view.as_ref());
-                    format!("已恢复的会话未通过 MCP 工具面复验（{error}）；请重新启动以新建会话")
+                    format!(
+                        "the resumed session failed the MCP tool-surface re-check ({error}); \
+                     restart to create a new session"
+                    )
                 })?;
             if tools.is_empty() {
                 remove_resume_markers(&paths, context.view.as_ref());
-                return Err("已恢复的会话未暴露任何 duthub MCP 工具；请重新启动以新建会话".into());
+                return Err(
+                    "the resumed session exposes no duthub MCP tools; restart to create a new session"
+                        .into(),
+                );
             }
             context.view.push_entry(TranscriptEntry::system(format!(
-                "已恢复上次会话（{}）；MCP 工具面复验通过（{} 个工具）",
+                "resumed the previous session ({}); MCP tool-surface re-check passed ({} tools)",
                 session.session_id,
                 tools.len()
             )));
@@ -955,12 +987,12 @@ fn run_attempt(
     let ready_reached = context
         .view
         .try_transition(&SessionStatus::Starting, SessionStatus::Ready);
-    let model_detail = context
-        .binding
-        .as_ref()
-        .map_or_else(|| "Agent 自带认证".to_owned(), GooseBinding::redacted_debug);
+    let model_detail = context.binding.as_ref().map_or_else(
+        || "agent brings its own credentials".to_owned(),
+        GooseBinding::redacted_debug,
+    );
     context.view.push_entry(TranscriptEntry::system(format!(
-        "Agent 会话已启动（{} · {} · {}）",
+        "Agent session started ({} · {} · {})",
         launch.agent_name,
         model_detail,
         session.current_mode.as_deref().unwrap_or("default mode")

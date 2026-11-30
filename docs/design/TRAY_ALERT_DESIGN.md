@@ -1,7 +1,8 @@
 # 托盘关窗 · 放大告警 · 继电器掉线监测 · Agent 通知（设计）
 
-> 状态：第 6 版（含 P1–P6 最终定向修订），待实现。本文是唯一设计源；实现方照 §8 冻结签名编码。
-> 事实来源：本仓库源码 + `windows 0.62.2` / `gpui-pre-0.3.12` / `rmcp-3.10.0` 源码阅读（行号见正文）。**本轮未编译、未运行任何测试**；「不会 panic / 不丢最大化」类结论均为源码推导，证伪项见 §10。
+> 状态：第 6 版（含 P1–P6 最终定向修订）。**已实现（2026-11-28 工作树实测）**：`apps/desktop/src/tray.rs` / `tray_ui.rs` / `tray_lifecycle.rs`、`crates/duthub-device/src/relay_watch.rs`、`crates/duthub-mcp/src/notify.rs`，以及 `tests/tray_logic.rs` / `tray_lifecycle.rs` / `tray_architecture.rs` / `tray_contract.rs` / `tray_win32.rs` / `tray_alert_route.rs` 均已落地；托盘接线在 `workspace/render.rs`（首次 render `tray::install`）与 `workspace/tray_ctrl.rs`（`begin_quit` / `release_relay_and_join` / `alert_present_tick` / `sync_relay_watch` / `drain_relay_events`），单实例守卫在 `tray.rs` 的 `single_instance`（`main.rs:178` 调用）。实现与本文的已核实偏差见 §4.2/§5.1/§5.3/§7/§9/§12.6 的「实现注记（2026-11-28）」。本文仍是托盘/告警面的设计源与架构契约（§12）。
+> 锚点说明：本文行号为设计时实测；此后 `apps/desktop/src/workspace.rs` 已拆分为 `workspace/` 目录、`pages.rs` 已拆分为 `pages/` 目录，涉及这些文件的行号不再逐一对应（文件级引用按目录定位）。
+> 事实来源：本仓库源码 + `windows 0.62.2` / `gpui-pre-0.3.12` / `rmcp-3.10.0` 源码阅读（行号见正文）；「不会 panic / 不丢最大化」类结论均为源码推导，证伪项见 §10。
 
 ## 0. 结论（feasibility）
 
@@ -114,6 +115,8 @@ run_close_plan(cx: &mut App)                 // defer 回调：此刻没有 Work
 
 图标与主窗同源：`build.rs:1-11` 把 `assets/app.ico` 嵌为 ID 1，托盘用 `LoadIconMetric(hinst, 1, LIM_SMALL)`；告警帧计划用 `assets/tray-alert.ico` = **ID 2**（`winresource::set_icon_with_id`），**本轮未交付该资源与 build 改动**：`load_alert_icon` 先试 ID 2，缺失时用 `IDI_WARNING` 的私有副本闪烁（绝不把普通图标当告警帧），连系统警告图标都拿不到才退化为纯气球；补齐资源是独立交付项（§12.6）。**不用 `LR_SHARED`**：两个 HICON 归我们所有，线程退出各 `DestroyIcon` 一次（gpui 主窗那个是 `LR_SHARED`，`platform.rs:1686-1700`，绝不混用）。**每一条 `Shell_NotifyIconW`（ADD/SETVERSION/MODIFY/DELETE）都必须带 `NIF_GUID` + 同一个 `guidItem`**：官方要求「用 GUID 识别后，后续任何调用都要用同一 GUID」；`uFlags = NIF_MESSAGE|NIF_ICON|NIF_TIP|NIF_GUID|NIF_SHOWTIP`（v4 下标准 tooltip 默认被抑制），`cbSize = size_of::<NOTIFYICONDATAW>()`。**GUID 由当前 exe 绝对路径（小写）哈希成 128 位确定性生成，同一路径永不改变**——不能写死 const：单实例互斥量按 exe 路径分键，不同目录两份可同时运行，共用 GUID 时后退出者的 `NIM_DELETE` 会删掉先启动者仍在用的图标。代价是搬目录后图标偏好失效（与平台「GUID 注册绑定二进制路径」一致，§11.4）。
 
+> **实现注记（2026-11-28）**：告警帧兜底已偏离本段——`assets/tray-alert.ico` 与 `build.rs` 的 `set_icon_with_id` 仍未交付（`build.rs` 仍只嵌 ID 1），且实现**绝不回退到 `IDI_WARNING`**：`load_alert_icon` 只尝试资源 ID 2，失败返回 `None`（`apps/desktop/src/tray.rs:1117-1127`，注释「Never falls back to the Win32 system warning triangle」）；闪烁仅在该自定义告警图标存在时切换图标（`tray.rs:1565-1569`），缺失时保持常态图标、只靠气球提示。本段「缺失时用 `IDI_WARNING` 的私有副本闪烁」与 §12.6.5 的同款描述已不成立。
+
 ### 4.3 注册、版本、重建
 
 `NIM_ADD → NIM_SETVERSION(uVersion = NOTIFYICON_VERSION_4)` 每次成对（版本设置不跨登录保持）。`TaskbarCreated = RegisterWindowMessageW("TaskbarCreated")` 必须在首次 ADD **之前**注册好；收到后按**当前期望状态**整体重放 `NIM_ADD + NIM_SETVERSION`；**重放失败 → `send(TrayEvent::IconLost)`**（UI 恢复主窗 + toast，§2.1 防呆②）。首次渲染成功注册后，图标在最小化、隐藏和恢复期间持续存在，退出时由 `remove()` 清理。
@@ -158,6 +161,8 @@ alert_present_tick():                        // 每 50 ms tick 调一次；闭�
 
 **气球数据通道（P4）**：`AlertItem` 增加 `level: AlertLevel`（`Info|Warning|Error`，由 `report_at_for` 的 `level` 参数写入），`AlertCenter::latest() -> Option<AlertSummary>` 返回 `{ source, level, title, detail }`（只读、不 pop）。`critical` 用 `latest.source`（非 `agentNotice` 即设备级）、NIIF 等级用 `latest.level`——`notify_user` 的 `level` 因此不再被丢弃。`HiddenAlertRouter` 只持 `last_generation`、`flash_started_ms`、`armed`，无 I/O。新 i18n：`trayAlertTitle`（"duthub 需要处理 {count} 条告警"）、`trayShowMain`/`trayQuit`/`trayTooltip`、`relaySource`、`agentNoticeSource`、`agentNoticeTitle`、`trayUnavailable`、`trayIconFailed`、`toastOmitted`。两个 locale 必须同键集（`agent_host.rs:249-262`、`i18n.rs:154-172`）。
 
+> **实现注记（2026-11-28）**：`trayAlertTitle` 未被采纳——两个 locale 均无该键；隐藏态气球的标题按空串发送，正文由 `alerts::alert_headline(source, title, detail)` 组装（`apps/desktop/src/workspace/tray_ctrl.rs:897-918` `present_hidden_alert`）。`trayTooltip`/`trayShowMain`/`trayQuit`/`trayUnavailable`/`trayHideFailed`/`trayIconFailed`/`relaySource`/`agentNoticeSource`/`toastOmitted` 等其余键均已落地。
+
 ### 5.2 放大警告
 
 `render_alert_dialog_body`（`workspace.rs:7320-7449`）：`icon("alert").size(px(25.))` → 独立首行 `px(44.)`（`p.red`），来源 chip 与相对时间同排；标题/正文/按钮排顺序与文案**逐字不变**；浮层按钮继续手绘 div（坑 #2）。
@@ -174,6 +179,8 @@ alert_present_tick():                        // 每 50 ms tick 调一次；闭�
 - 非 DUT 来源的忽略记录保存在 `settings.json` 的 `alerts.suppressedSources`。
 - **toast 队列也上界**：`pending_toasts`（`workspace.rs:1136`，只在 `render_root:7288-7290` 消费）与 `agent_host_toasts`（`workspace.rs:985`，`agent_host_tick:6421-6427` 转投前者）隐藏期只涨不消 → 两者 `MAX_TOASTS = 200`（丢最旧并计数，恢复后首条用 `toastOmitted` 报「已省略 N 条」）。
 - **来源**：新增 `Relay`（key `"relay"`，label 键 `relaySource`）与 `AgentNotice`（key `"agentNotice"`，label 键 `agentNoticeSource`），同步 `key`/`from_key`/`label` 三处 + 设置页来源数组（`pages.rs:3574-3580`）+ 两个 locale 各一个 label 键 + **`alerts.rs` 两个既有枚举测试扩列**（`source_keys_roundtrip` `:496-506`、`master_switch_silences_all_sources` `:450-469`，4 → 6）。`AlertsHint`（`zh-CN.json:294`）不改，代价见 §11.6。
+
+> **实现注记（2026-11-28）**：`AlertSource` 此后又随「每 DUT 串口乱码检测」新增 `SerialGarbled`（`apps/desktop/src/alerts.rs:74-125`，现为 8 个来源），故本节「4 → 6」为设计时快照；`master_switch_silences_all_sources` 已随全局总开关移除而不存在。其余均已按本文落地：`MAX_PENDING=64`/`MAX_PENDING_PER_SOURCE=16`（`alerts.rs:67-69`）、`ReportRejection{Disabled,Suppressed,Duplicate,Capacity}` 与 checked 变体（`alerts.rs:187`、`:322-385`）、`enabled_for` 无全局开关语义（`alerts.rs:280-286`）、`AlertSummary`/`latest()`/`generation()` 齐备。
 
 ## 6. 继电器掉线监测
 
@@ -219,6 +226,8 @@ notify_user(message: string, title?: string, level?: "info"|"warning"|"error", d
 - `plan_tool_allowed` **保持 13 个**，`agent_host/cli.rs` 的 `PLAN_TOOLS` **不动**（仍 13），`plan_badges` 与 locale 的「13 个 Plan 工具（只读）」**不改**（`CAPTURE_STREAM_BACKENDS.md:963` 的「plan_badges/locale 文案不改」因此依然成立）——`agent_cli.rs:520` 的「listener 暴露 == `cli::PLAN_TOOLS`」因此仍然成立。
 - `notify_user` 作为**第 14 条路由**存在于 `#[tool_router]`，但由**两个静态路由表**分流：`PLAN_ROUTER`（13，移除 notify 路由）与 `PLAN_ROUTER_WITH_NOTIFY`（14）。`ServerHandler` 的 `list_tools`/`get_tool`/`call_tool` **手写**（`#[tool_handler]` 只在 impl 未定义时生成这几个方法，`rmcp-macros-3.10.0/src/tool_handler.rs:64`），按 `self.notifier.is_some()` 选表；`notifier=None` 的端点连 `tools/list` 都看不到它，调用回 `PLAN_MODE_ONLY`。
 - 用户配置的监听器（`spawn_mcp_runtime` 注入 notifier）看到 14 个工具，其中 `notify_user` 可用。**Plan 模式因此能唤起用户界面**，文档与 SECURITY 必须写明这一点并说明它受限流与抑制约束（拍板 1）。
+
+> **实现注记（2026-11-28）**：工具面此后继续演进，本节「13 个 Plan 工具 + `notify_user` 第 14 条」的计数已不成立——`PLAN_TOOL_NAMES` 现为 11 项（`crates/duthub-mcp/src/server.rs:4157-4169`），`USER_EXTRA_TOOL_NAMES` 另含 `notify_user`/`dut_control`/`serial_exec`/`adb_exec`/`agent_feedback` 五项（`server.rs:54-60`），`agent_host/cli.rs` 的 `PLAN_TOOLS` 已改为 `duthub_mcp::PLAN_TOOL_NAMES` 的别名（`apps/desktop/src/agent_host/cli.rs:73`）。两张静态路由表按 `notifier.is_some()` 分流的机制已按本文实现（`server.rs:759-762`、`:4306-4330`），「有 notifier 才可见/可用 `notify_user`」的契约不变；计数请以现行常量为准。
 
 **同步清单（P5）**：`docs/API_CONTRACT.md:47/55-70`、`docs/SECURITY.md` 第 3 条（「唯一例外 capture」→「两个例外：capture 与 notify_user，后者不触设备但能唤起界面」）、`docs/ARCHITECTURE.md:101-103`、**`docs/reviews/AGENT_INTEGRATION_BEST_PRACTICE.md:46/50/317/504`**、**`docs/guides/AGENT_INTEGRATION_HANDOFF.md:58/271`**、**`43c58dc:docs/GOOSE_AGENT_FEASIBILITY.md:32`**、`docs/design/CAPTURE_STREAM_BACKENDS.md:963`（确认「不改」仍成立）、`crates/duthub-mcp/src/server.rs:1771` 的 `get_info` instructions（补一句「notify_user 仅用户配置的 MCP 监听器可用，桌面 Agent 会话回 disabled」）、`crates/duthub-mcp/src/skill.rs` 工具表（注明仅用户监听器可用）。统一表述：**「13 个只读 Plan 工具 + 1 个通知工具（仅用户配置的 MCP 监听器可用）」**，不得写成「14 个 Plan 工具」让 Agent 会话以为它可用。
 
@@ -365,7 +374,7 @@ impl duthub_mcp::notify::UserNotifier for RuntimeMcpState { fn notify(&self, req
 
 | owner | 文件 |
 |---|---|
-| **A1 托盘底层** | `apps/desktop/src/tray.rs`(新：HWND 获取、`hide_main`/`show_main`、`TrayBackend` 端口、`animations_enabled`/`notification_gate`、`TrayProbe`/`test_probe`、`IconLost`、路径派生 GUID)、`tray_ui.rs`(新：`CloseStep`/`close_plan`、`NotificationGate`、`AlertRoute`、`FlashPlan`、`HiddenAlertRouter`)、`tray_lifecycle.rs`(新：生命周期协调器)、`apps/desktop/src/lib.rs`(+3 `pub mod`)、`apps/desktop/Cargo.toml`（windows 特性 + `raw-window-handle`）、`apps/desktop/tests/tray_logic.rs`(新)、`tests/tray_lifecycle.rs`(新)、`tests/tray_architecture.rs`(新)、`tests/tray_win32.rs`(新, 含 `#[ignore]` 实机项)、`scripts/accept-tray.ps1`(新)。**未交付**：`build.rs` 资源 ID 2 与 `assets/tray-alert.ico` —— 当前告警帧用 `IDI_WARNING` 的私有副本兜底（见 §12.6） |
+| **A1 托盘底层** | `apps/desktop/src/tray.rs`(新：HWND 获取、`hide_main`/`show_main`、`TrayBackend` 端口、`animations_enabled`/`notification_gate`、`TrayProbe`/`test_probe`、`IconLost`、路径派生 GUID)、`tray_ui.rs`(新：`CloseStep`/`close_plan`、`NotificationGate`、`AlertRoute`、`FlashPlan`、`HiddenAlertRouter`)、`tray_lifecycle.rs`(新：生命周期协调器)、`apps/desktop/src/lib.rs`(+3 `pub mod`)、`apps/desktop/Cargo.toml`（windows 特性 + `raw-window-handle`）、`apps/desktop/tests/tray_logic.rs`(新)、`tests/tray_lifecycle.rs`(新)、`tests/tray_architecture.rs`(新)、`tests/tray_win32.rs`(新, 含 `#[ignore]` 实机项)、`scripts/accept-tray.ps1`(新)。**仍未交付**：`build.rs` 资源 ID 2 与 `assets/tray-alert.ico`——缺失时不再回退 `IDI_WARNING`，告警帧保持常态图标、只靠气球提示（见 §12.6.5 的 2026-11-28 注记） |
 | **A2 桌面接线** | `apps/desktop/src/main.rs`（单实例互斥量）、`workspace.rs`（首次 render 调 `tray::install(window, …)`、`run_close_plan` 执行器、唯一的 float/main `window_closed` 观察者 body 改 defer、隐藏前 release_relay、退出时 `release_relay_and_join`、`dialog_open` 字段、`alert_present_tick`、`sync_relay_watch`、继电器事件 `try_recv`、快照 250 ms 节流、toast 上界、告警图标 44 px、`suppress_alert_source_globally`；**只调用** tray 的公开函数，不直接用 `windows` crate）、`alerts.rs`（`AlertLevel` + `AlertItem.level`、`AlertSummary`/`latest()`、`enabled_for`、`ReportRejection{Disabled,…}` + checked 变体（bool 版不变）、每来源配额、merge、generation、`suppress` 系列转正、6 来源）、`mcp_runtime.rs`（双桶限流 + `spawn_mcp_runtime` 新参 + `UserNotifier` impl）、`pages.rs`（来源数组）、`i18n.rs`、`locales/zh-CN.json`、`locales/en-US.json`、`apps/desktop/tests/tray_contract.rs`(新) |
 | **B 继电器监测** | `crates/duthub-device/src/relay_watch.rs`(新)、`control.rs`（仅追加）、`lib.rs`(+`pub mod relay_watch;`)、`crates/duthub-device/tests/relay_watch.rs`(新)、`crates/duthub-core/src/backend.rs`（仅追加 `probe_channel` 默认方法）、`crates/duthub-control/src/driver.rs`（仅追加 `probe_channel` 实现） |
 | **C 通知工具** | `crates/duthub-mcp/src/notify.rs`(新)、`server.rs`（两张静态路由表 + 手写 list_tools/get_tool/call_tool + `get_info` instructions）、`skill.rs`、`lib.rs`(+`pub mod notify;`)、`transport.rs`、`crates/duthub-mcp/tests/notify_tool.rs`(新)、`docs/API_CONTRACT.md`、`docs/SECURITY.md`、`docs/ARCHITECTURE.md`、`docs/reviews/AGENT_INTEGRATION_BEST_PRACTICE.md`、`docs/guides/AGENT_INTEGRATION_HANDOFF.md`、`43c58dc:docs/GOOSE_AGENT_FEASIBILITY.md`、`docs/design/CAPTURE_STREAM_BACKENDS.md`(确认不改) |
@@ -500,5 +509,5 @@ crates/duthub-device/src/relay_watch.rs    ← 端口 RelayBoardProbe + 纯状�
 2. **`tests/tray_contract.rs::main_guards_a_single_instance` 逐字钉住 `main.rs` 含 `CreateMutexW`/`ERROR_ALREADY_EXISTS`/`MessageBoxW`**：实际调用已移到 `tray::single_instance`，这些字面量只保留在 `main.rs` 的文档注释里以保持既有测试原样通过（不改测试的代价）。为免契约空转，`tests/tray_architecture.rs::the_single_instance_guard_runs_through_the_tray_port` 另行钉住 `main` 的端口调用与 `tray.rs` 的 Win32 实现。
 3. **`tray_ui::close_plan` 仍是三步**（`tests/tray_logic.rs::close_plan_order_is_locked` 锁死 `[ReleaseRelay, CloseFloat, HideWindow/DestroyMain]`）；`StopPreview` 由 `tray_lifecycle` 只在 Quit 路径追加。把 `StopPreview` 加进隐藏路径会改变隐藏态采集/预览行为（R5），需要产品另行拍板。
 4. **`alerts.rs` 仍持有来源标签与文案函数**（`AlertSource::label`、`heartbeat_alert_texts` 等）："无 UI 类型" 的口径是「不依赖 gpui/OS 类型、只产出字符串」，文案键仍随 `alerts.rs` 走，因为既有单测逐字断言中文文案。`agent_transition_alert_texts` 另依赖 `crate::agent::RunStatus`（领域枚举）；`agent` 模块本身是 UI 重的，所以模块图上有一条 `alerts → agent` 边，但 `alerts.rs` 自身不出现 gpui/OS 类型。
-5. **告警图标资源未交付**：`RESOURCE_ALERT_ICON = 2` 之前没有对应的 `assets/tray-alert.ico`，`build.rs` 也只有 `set_icon`（ID 1）。当前告警帧改用 `IDI_WARNING` 的私有副本（`CopyIcon`）闪烁、拿不到时退化为纯气球——不伪造「用普通图标当告警帧」。补齐资源与 `set_icon_with_id` 是独立交付项。
-6. **`HiddenAlertRouter` + 真实 `TrayHandle` 的联动没有独立用例**（原计划的 `tests/tray_alert_route.rs` 未落地）：纯路由在 `tests/tray_logic.rs`、真实气球在 `tests/tray_win32.rs` 的 `#[ignore]` 用例各自覆盖，组合路径尚未被自动化钉住。
+5. **告警图标资源仍未交付（实现注记 2026-11-28）**：`assets/tray-alert.ico` 与 `build.rs` 的 `set_icon_with_id`（ID 2）仍未落地（`build.rs` 仍只有 `set_icon` ID 1）。实现已改为**绝不回退到 `IDI_WARNING`**：`load_alert_icon` 只试资源 ID 2，缺失返回 `None`（`tray.rs:1117-1127`）；闪烁仅在该图标存在时切换（`tray.rs:1565-1569`），缺失时保持常态图标、只靠气球。补齐资源是独立交付项。
+6. **`HiddenAlertRouter` + 真实 `TrayHandle` 的联动已有独立用例（实现注记 2026-11-28）**：原计划的 `tests/tray_alert_route.rs` 已落地（`apps/desktop/tests/tray_alert_route.rs`，`#[ignore]` 实机用例），本条原文「未落地、组合路径未被自动化钉住」不再成立。

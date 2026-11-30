@@ -146,7 +146,7 @@ impl McpState for SnapshotState {
         _writer: duthub_core::lease::WriteIdentity,
     ) -> Result<(), String> {
         Err(
-            "stdio 快照模式为只读；写操作请连接 desktop 的 Streamable HTTP 端点（回环或已开启的局域网地址）"
+            "stdio snapshot mode is read-only; connect to the desktop Streamable HTTP endpoint (loopback or an enabled LAN address) for write operations"
                 .into(),
         )
     }
@@ -161,7 +161,7 @@ impl McpState for SnapshotState {
         _argv: &[String],
         _writer: duthub_core::lease::WriteIdentity,
     ) -> Result<ProcessResultDto, String> {
-        Err("stdio 快照模式为只读；adb.shell 请连接 desktop 的 Streamable HTTP 端点".into())
+        Err("stdio snapshot mode is read-only; connect to the desktop Streamable HTTP endpoint for adb.shell".into())
     }
 
     fn control_power(
@@ -171,7 +171,7 @@ impl McpState for SnapshotState {
         _approval_token: &str,
         _writer: duthub_core::lease::WriteIdentity,
     ) -> Result<(), String> {
-        Err("stdio 快照模式为只读；控制操作请连接 desktop 的 Streamable HTTP 端点".into())
+        Err("stdio snapshot mode is read-only; connect to the desktop Streamable HTTP endpoint for control operations".into())
     }
 
     fn control_reset(
@@ -180,7 +180,7 @@ impl McpState for SnapshotState {
         _approval_token: &str,
         _writer: duthub_core::lease::WriteIdentity,
     ) -> Result<(), String> {
-        Err("stdio 快照模式为只读；控制操作请连接 desktop 的 Streamable HTTP 端点".into())
+        Err("stdio snapshot mode is read-only; connect to the desktop Streamable HTTP endpoint for control operations".into())
     }
 
     fn control_power_key(
@@ -190,11 +190,11 @@ impl McpState for SnapshotState {
         _approval_token: &str,
         _writer: duthub_core::lease::WriteIdentity,
     ) -> Result<(), String> {
-        Err("stdio 快照模式为只读；控制操作请连接 desktop 的 Streamable HTTP 端点".into())
+        Err("stdio snapshot mode is read-only; connect to the desktop Streamable HTTP endpoint for control operations".into())
     }
 
     fn flash_test(&self, _preset_id: &str) -> Result<ProcessResultDto, String> {
-        Err("stdio 快照模式为只读；flash.test 请连接 desktop 的 Streamable HTTP 端点".into())
+        Err("stdio snapshot mode is read-only; connect to the desktop Streamable HTTP endpoint for flash.test".into())
     }
 
     fn approval_issue(
@@ -335,9 +335,9 @@ impl McpState for ReloadingSnapshotState {
     }
 
     fn skill_export(&self) -> Result<String, String> {
-        let dir = self
-            .work_dir()
-            .ok_or_else(|| "快照路径缺少父目录，无法定位工作目录".to_string())?;
+        let dir = self.work_dir().ok_or_else(|| {
+            "snapshot path has no parent directory; cannot locate the work directory".to_string()
+        })?;
         crate::skill::export_skill_for_listener(&dir, None)
             .map(|path| path.display().to_string())
             .map_err(|err| err.to_string())

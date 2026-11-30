@@ -183,10 +183,10 @@ pub(crate) struct CliWorkerContext {
 /// Synchronous pre-flight used by `HostManager::start_entry` on the UI thread.
 pub fn ensure_cli_launchable(agent: &AgentDefinition) -> Result<(), String> {
     if !agent.enabled {
-        return Err(format!("Agent {} 已停用", agent.id));
+        return Err(format!("Agent {} is disabled", agent.id));
     }
     if agent.kind != duthub_core::agent_config::AgentKind::Cli {
-        return Err(format!("Agent {} 不是 CLI profile", agent.id));
+        return Err(format!("Agent {} is not a CLI profile", agent.id));
     }
     match agent
         .cli_profile
@@ -197,25 +197,28 @@ pub fn ensure_cli_launchable(agent: &AgentDefinition) -> Result<(), String> {
         Some(CLAUDE_CODE_PROFILE) => {}
         Some(other) => {
             return Err(format!(
-                "暂不支持 CLI profile {other}；本轮实现 {CLAUDE_CODE_PROFILE}"
+                "CLI profile {other} is not supported yet; this build ships {CLAUDE_CODE_PROFILE}"
             ));
         }
         None => {
             return Err(format!(
-                "Agent {} 是 CLI profile 但未配置 cliProfile；请选择 {CLAUDE_CODE_PROFILE}",
+                "Agent {} is a CLI profile but cliProfile is not configured; select {CLAUDE_CODE_PROFILE}",
                 agent.id
             ));
         }
     }
-    let raw = agent
-        .program_path()
-        .ok_or_else(|| format!("Agent {} 缺少 program（CLI 不支持内嵌）", agent.id))?;
+    let raw = agent.program_path().ok_or_else(|| {
+        format!(
+            "Agent {} is missing program (CLI profiles cannot be embedded)",
+            agent.id
+        )
+    })?;
     if !registry::is_absolute_program(raw) {
-        return Err(format!("CLI 程序必须是绝对路径: {raw}"));
+        return Err(format!("CLI program must be an absolute path: {raw}"));
     }
     expected_sha256(agent)?;
     validate_custom_args(&agent.args)
-        .map_err(|reason| format!("Agent {} 的 args 无效: {reason}", agent.id))
+        .map_err(|reason| format!("invalid args for agent {}: {reason}", agent.id))
 }
 
 /// Custom args are an allowlist: only model/effort selection is accepted.
@@ -236,30 +239,32 @@ fn validate_custom_args(args: &[String]) -> Result<(), String> {
     let mut index = 0;
     while let Some(arg) = args.get(index) {
         if arg.contains('\0') || arg.contains('\r') || arg.contains('\n') {
-            return Err("自定义参数含控制字符".into());
+            return Err("custom args contain control characters".into());
         }
         if is_reserved_cli_arg(arg) {
-            return Err(format!("不能覆盖 duthub 固定的 CLI 参数: {arg}"));
+            return Err(format!("cannot override duthub-fixed CLI arguments: {arg}"));
         }
         if let Some((name, value)) = arg.split_once('=') {
             if VALUE_FLAGS.contains(&name) {
                 if value.is_empty() {
-                    return Err(format!("参数 {name} 缺少值"));
+                    return Err(format!("argument {name} requires a value"));
                 }
                 index += 1;
                 continue;
             }
             if SWITCH_FLAGS.contains(&name) {
-                return Err(format!("参数 {name} 不接受值"));
+                return Err(format!("argument {name} does not take a value"));
             }
-            return Err(format!("不支持的 CLI 自定义参数: {arg}"));
+            return Err(format!("unsupported CLI custom argument: {arg}"));
         }
         if VALUE_FLAGS.contains(&arg.as_str()) {
             let Some(value) = args.get(index + 1) else {
-                return Err(format!("参数 {arg} 缺少值"));
+                return Err(format!("argument {arg} requires a value"));
             };
             if value.starts_with('-') {
-                return Err(format!("参数 {arg} 缺少值（下一项 {value} 是另一个参数）"));
+                return Err(format!(
+                    "argument {arg} requires a value (next item {value} is another argument)"
+                ));
             }
             index += 2;
             continue;
@@ -269,10 +274,11 @@ fn validate_custom_args(args: &[String]) -> Result<(), String> {
             continue;
         }
         if arg.starts_with('-') {
-            return Err(format!("不支持的 CLI 自定义参数: {arg}"));
+            return Err(format!("unsupported CLI custom argument: {arg}"));
         }
         return Err(format!(
-            "位置参数 {arg} 会被 Claude 当作 prompt 并覆盖 stdin 轮次，已拒绝"
+            "positional argument {arg} would be treated by Claude as the prompt and \
+             override the stdin turn; rejected"
         ));
     }
     Ok(())
@@ -296,12 +302,15 @@ pub fn claude_code_plan_with_resume(
 ) -> Result<CliPlan, String> {
     ensure_cli_launchable(agent)?;
     if !sandbox.is_dir() {
-        return Err(format!("CLI 沙箱目录不存在: {}", sandbox.display()));
+        return Err(format!(
+            "CLI sandbox directory does not exist: {}",
+            sandbox.display()
+        ));
     }
     validate_mcp_url(mcp_url)?;
     let raw = agent
         .program_path()
-        .ok_or_else(|| format!("Agent {} 缺少 program", agent.id))?;
+        .ok_or_else(|| format!("Agent {} is missing program", agent.id))?;
     let program = PathBuf::from(raw);
     verify_program_hash(&program, agent)?;
     let mcp_config = sandbox.join(MCP_CONFIG_FILE_NAME);
@@ -317,7 +326,7 @@ pub fn claude_code_plan_with_resume(
     ];
     if let Some(session_id) = resume.map(str::trim).filter(|id| !id.is_empty()) {
         if !is_valid_session_id(session_id) {
-            return Err(format!("CLI resume session id 不合法: {session_id}"));
+            return Err(format!("invalid CLI resume session id: {session_id}"));
         }
         args.push("--resume".to_owned());
         args.push(session_id.to_owned());
@@ -403,7 +412,7 @@ pub fn parse_claude_event(line: &str) -> Option<CliEvent> {
                 if !duthub.is_empty() {
                     let _ = write!(
                         text,
-                        " · duthub 工具 {} 个: {}",
+                        " · duthub tools {}: {}",
                         duthub.len(),
                         duthub.join(", ")
                     );
@@ -411,7 +420,7 @@ pub fn parse_claude_event(line: &str) -> Option<CliEvent> {
             }
             mcp_errors.extend(parse_mcp_server_errors(value.get("mcp_server_errors")));
             if !mcp_errors.is_empty() {
-                let _ = write!(text, " · MCP 错误: {}", mcp_errors.join("; "));
+                let _ = write!(text, " · MCP errors: {}", mcp_errors.join("; "));
             }
             Some(CliEvent::System {
                 subtype,
@@ -639,7 +648,7 @@ fn describe_permission_denial(value: &Value) -> String {
         .map_or_default(|input| truncate_chars(&summarize_json(input), 300));
     let mut text = tool.to_owned();
     if !id.is_empty() {
-        let _ = write!(text, "（{id}）");
+        let _ = write!(text, " ({id})");
     }
     if !input.is_empty() {
         text.push(' ');
@@ -706,7 +715,8 @@ fn run_cli_session(context: &CliWorkerContext, rx: &Receiver<WorkerCommand>) -> 
     let probe_status = duthub_sandbox::status();
     if !probe_status.supports_agent_isolation() {
         return Err(format!(
-            "OS 沙箱后端不可用或缺少必需隔离能力，已拒绝启动 CLI Agent（{}）",
+            "OS sandbox backend unavailable or missing required isolation capabilities; \
+             refusing to start the CLI agent ({})",
             probe_status.summary()
         ));
     }
@@ -740,7 +750,7 @@ fn run_cli_session(context: &CliWorkerContext, rx: &Receiver<WorkerCommand>) -> 
         NetworkPolicy::LoopbackAndOutbound { proxy_url: None },
     )?;
     context.view.push_entry(TranscriptEntry::system(format!(
-        "OS 隔离状态：{}",
+        "OS isolation status: {}",
         sandbox_state.status.summary()
     )));
     context.view.set_os_isolation(sandbox_state.status.clone());
@@ -785,12 +795,12 @@ fn run_cli_session(context: &CliWorkerContext, rx: &Receiver<WorkerCommand>) -> 
         return Ok(());
     }
     let auth_detail = if context.agent.auth_mode.eq_ignore_ascii_case("inherit") {
-        "继承本机 CLI 登录"
+        "inherits the local CLI login"
     } else {
-        "CLI 自带凭据"
+        "CLI brings its own credentials"
     };
     context.view.push_entry(TranscriptEntry::system(format!(
-        "Agent 会话已启动（{} · Claude Code CLI · {auth_detail} · MCP {url}）",
+        "Agent session started ({} · Claude Code CLI · {auth_detail} · MCP {url})",
         launch.agent_name
     )));
     if let Some(events) = &context.events {
@@ -830,7 +840,9 @@ fn run_cli_session(context: &CliWorkerContext, rx: &Receiver<WorkerCommand>) -> 
                         if !saw_result {
                             record(
                                 &turn,
-                                TranscriptEntry::system("本轮结束（CLI 未输出 result 事件）"),
+                                TranscriptEntry::system(
+                                    "turn finished (CLI emitted no result event)",
+                                ),
                             );
                         }
                         context.view.try_transition_if(
@@ -839,7 +851,7 @@ fn run_cli_session(context: &CliWorkerContext, rx: &Receiver<WorkerCommand>) -> 
                         );
                     }
                     Ok(TurnOutcome::Cancelled) => {
-                        record(&turn, TranscriptEntry::system("本轮已取消"));
+                        record(&turn, TranscriptEntry::system("turn cancelled"));
                         context.view.try_transition_if(
                             |status| !status.is_terminal() && *status != SessionStatus::Stopping,
                             SessionStatus::Ready,
@@ -850,7 +862,7 @@ fn run_cli_session(context: &CliWorkerContext, rx: &Receiver<WorkerCommand>) -> 
                         record(
                             &turn,
                             TranscriptEntry::error(format!(
-                                "本轮失败（会话保持可用，可重试）: {error}"
+                                "turn failed (session stays available for retry): {error}"
                             )),
                         );
                         context.view.try_transition_if(
@@ -928,7 +940,7 @@ fn run_cli_turn(
         .collect();
     env.push((MCP_TOKEN_ENV.to_owned(), turn.mcp_token.to_owned()));
     let process = CliProcess::spawn(&plan, &turn.sandbox.cell, &turn.sandbox.policy, &env)
-        .map_err(|error| format!("CLI 进程启动失败: {error}"))?;
+        .map_err(|error| format!("failed to start the CLI process: {error}"))?;
     turn.context.view.set_stderr_tail(process.stderr_tail());
 
     let mut saw_result = false;
@@ -956,7 +968,9 @@ fn run_cli_turn(
                 // arriving mid-turn means a caller bypassed the status gate.
                 Ok(WorkerCommand::Prompt(_)) => record(
                     turn,
-                    TranscriptEntry::system("上一轮尚未结束时收到的 prompt 已忽略"),
+                    TranscriptEntry::system(
+                        "prompt received before the previous turn finished; ignored",
+                    ),
                 ),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -980,7 +994,7 @@ fn run_cli_turn(
             Ok(CliLine::Overflow) => record(
                 turn,
                 TranscriptEntry::system(format!(
-                    "CLI stdout 单行超过 {MAX_STDOUT_LINE} 字节，已丢弃"
+                    "CLI stdout line exceeded {MAX_STDOUT_LINE} bytes; dropped"
                 )),
             ),
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
@@ -1005,12 +1019,14 @@ fn run_cli_turn(
         {
             process.kill();
             turn.context.view.set_stderr_tail(process.stderr_tail());
-            return Err("CLI 一轮超过 10 分钟无任何输出，已终止本轮".to_owned());
+            return Err(
+                "CLI turn produced no output for over 10 minutes; terminated the turn".to_owned(),
+            );
         }
 
         if let Some(status) = process
             .try_wait()
-            .map_err(|error| format!("等待 CLI 进程失败: {error}"))?
+            .map_err(|error| format!("failed to wait for the CLI process: {error}"))?
         {
             // The child may exit before the stdout reader has forwarded the
             // last pipe buffer; wait (bounded) for EOF instead of reading
@@ -1024,7 +1040,7 @@ fn run_cli_turn(
                     }
                     Ok(CliLine::Overflow) => record(
                         turn,
-                        TranscriptEntry::system("CLI stdout 单行超过上限，已丢弃"),
+                        TranscriptEntry::system("CLI stdout line exceeded the size limit; dropped"),
                     ),
                     Err(RecvTimeoutError::Timeout) => {
                         if Instant::now() >= drain_deadline {
@@ -1040,7 +1056,7 @@ fn run_cli_turn(
                 record(
                     turn,
                     TranscriptEntry::error(format!(
-                        "{} 进程退出（code {}）",
+                        "{} process exited (code {})",
                         turn.launch.agent_name,
                         code_text(code)
                     )),
@@ -1063,9 +1079,9 @@ fn handle_cli_line(turn: &TurnContext<'_>, line: &str) -> bool {
                     .get("type")
                     .and_then(Value::as_str)
                     .unwrap_or("<untyped>");
-                TranscriptEntry::system(format!("未处理的 CLI 事件: {kind}"))
+                TranscriptEntry::system(format!("unhandled CLI event: {kind}"))
             }
-            Err(_) => TranscriptEntry::system(format!("忽略非 NDJSON stdout: {preview}")),
+            Err(_) => TranscriptEntry::system(format!("ignoring non-NDJSON stdout: {preview}")),
         };
         record(turn, entry);
         return false;
@@ -1085,7 +1101,7 @@ fn handle_cli_line(turn: &TurnContext<'_>, line: &str) -> bool {
             for error in mcp_errors {
                 record(
                     turn,
-                    TranscriptEntry::error(format!("MCP 连接错误：{error}")),
+                    TranscriptEntry::error(format!("MCP connection error: {error}")),
                 );
             }
             false
@@ -1104,9 +1120,9 @@ fn handle_cli_line(turn: &TurnContext<'_>, line: &str) -> bool {
             if tool_result {
                 let text = truncate_chars(text.trim(), TOOL_RESULT_PREVIEW);
                 let entry = if is_error {
-                    TranscriptEntry::error(format!("工具结果失败：{text}"))
+                    TranscriptEntry::error(format!("tool result failed: {text}"))
                 } else {
-                    TranscriptEntry::new(TranscriptKind::Tool, format!("工具结果：{text}"))
+                    TranscriptEntry::new(TranscriptKind::Tool, format!("tool result: {text}"))
                 };
                 record(turn, entry);
             }
@@ -1128,7 +1144,8 @@ fn handle_cli_line(turn: &TurnContext<'_>, line: &str) -> bool {
                         record(
                             turn,
                             TranscriptEntry::system(format!(
-                                "写入 resume.json 失败（下次启动将新建会话）: {error}"
+                                "failed to write resume.json (the next start creates a \
+                                 new session): {error}"
                             )),
                         );
                     }
@@ -1136,7 +1153,7 @@ fn handle_cli_line(turn: &TurnContext<'_>, line: &str) -> bool {
                     record(
                         turn,
                         TranscriptEntry::system(format!(
-                            "CLI 返回的 session id 不合法，已忽略: {session_id}"
+                            "invalid session id returned by the CLI; ignored: {session_id}"
                         )),
                     );
                 }
@@ -1144,14 +1161,14 @@ fn handle_cli_line(turn: &TurnContext<'_>, line: &str) -> bool {
             for denial in permission_denials {
                 record(
                     turn,
-                    TranscriptEntry::system(format!("权限拒绝（plan 模式）：{denial}")),
+                    TranscriptEntry::system(format!("permission denied (plan mode): {denial}")),
                 );
             }
             let label = subtype.unwrap_or_else(|| "result".to_owned());
             let entry = if is_error {
-                TranscriptEntry::error(format!("本轮失败（{label}）: {}", text.trim()))
+                TranscriptEntry::error(format!("turn failed ({label}): {}", text.trim()))
             } else {
-                TranscriptEntry::system(format!("本轮结束（{label}）"))
+                TranscriptEntry::system(format!("turn finished ({label})"))
             };
             record(turn, entry);
             true
@@ -1187,7 +1204,7 @@ fn resolve_cli_launch(agent: &AgentDefinition) -> Result<AgentLaunchSpec, String
     ensure_cli_launchable(agent)?;
     let raw = agent
         .program_path()
-        .ok_or_else(|| format!("Agent {} 缺少 program", agent.id))?;
+        .ok_or_else(|| format!("Agent {} is missing program", agent.id))?;
     let program = PathBuf::from(raw);
     verify_program_hash(&program, agent)?;
     let env =
@@ -1209,19 +1226,19 @@ fn resolve_cli_launch(agent: &AgentDefinition) -> Result<AgentLaunchSpec, String
 fn verify_program_hash(path: &Path, agent: &AgentDefinition) -> Result<(), String> {
     let raw = path.to_string_lossy();
     if !registry::is_absolute_program(&raw) {
-        return Err(format!("CLI 程序必须是绝对路径: {raw}"));
+        return Err(format!("CLI program must be an absolute path: {raw}"));
     }
     let metadata = std::fs::metadata(path)
-        .map_err(|error| format!("CLI 程序不可用（{}）: {error}", path.display()))?;
+        .map_err(|error| format!("CLI program is not usable ({}): {error}", path.display()))?;
     if !metadata.is_file() {
-        return Err(format!("CLI 程序不是文件: {}", path.display()));
+        return Err(format!("CLI program is not a file: {}", path.display()));
     }
     let expected = expected_sha256(agent)?;
     let actual = duthub_core::store::sha256_file(path)
-        .map_err(|error| format!("读取 CLI 程序哈希失败: {error}"))?;
+        .map_err(|error| format!("failed to hash the CLI program: {error}"))?;
     if !actual.eq_ignore_ascii_case(expected) {
         return Err(format!(
-            "CLI 程序哈希不匹配（{}）：期望 {expected}，实际 {actual}",
+            "CLI program hash mismatch ({}): expected {expected}, got {actual}",
             path.display()
         ));
     }
@@ -1236,13 +1253,14 @@ fn expected_sha256(agent: &AgentDefinition) -> Result<&str, String> {
         .filter(|hash| !hash.is_empty())
         .ok_or_else(|| {
             format!(
-                "Agent {} 配置了 CLI 程序但缺少 expectedSha256；请选择程序并保存哈希",
+                "agent {} configures a CLI program but expectedSha256 is missing; \
+                 select the program and save its hash",
                 agent.id
             )
         })?;
     if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(format!(
-            "Agent {} 的 expectedSha256 必须是 64 位十六进制",
+            "expectedSha256 for agent {} must be 64 hexadecimal characters",
             agent.id
         ));
     }
@@ -1307,10 +1325,10 @@ fn is_reserved_cli_arg(arg: &str) -> bool {
 fn validate_mcp_url(url: &str) -> Result<(), String> {
     let url = url.trim();
     if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err(format!("MCP URL 必须是 http(s) 绝对地址: {url}"));
+        return Err(format!("MCP URL must be an absolute http(s) URL: {url}"));
     }
     if url.chars().any(char::is_whitespace) || url.chars().any(char::is_control) {
-        return Err("MCP URL 不能包含空白或控制字符".into());
+        return Err("MCP URL must not contain whitespace or control characters".into());
     }
     Ok(())
 }
@@ -1329,8 +1347,12 @@ fn write_mcp_config(path: &Path, mcp_url: &str) -> Result<(), String> {
             }
         }
     });
-    duthub_core::store::save_json_atomic(path, &value)
-        .map_err(|error| format!("写入 MCP 配置失败（{}）: {error}", path.display()))
+    duthub_core::store::save_json_atomic(path, &value).map_err(|error| {
+        format!(
+            "failed to write the MCP config ({}): {error}",
+            path.display()
+        )
+    })
 }
 
 /// Read and validate the structured resume marker for this CLI Agent.
@@ -1344,7 +1366,7 @@ fn read_cli_resume(
         return Some(session_id);
     }
     context.view.push_entry(TranscriptEntry::system(format!(
-        "resume.json 中的 session id 不合法，已忽略并按新会话启动: {session_id}"
+        "invalid session id in resume.json; ignored, starting a new session: {session_id}"
     )));
     host::remove_resume_markers(paths, context.view.as_ref());
     None
@@ -1399,7 +1421,10 @@ impl CliProcess {
     ) -> Result<Self, String> {
         let cwd = cell.root();
         if !cwd.is_dir() {
-            return Err(format!("工作目录不存在: {}", cwd.display()));
+            return Err(format!(
+                "working directory does not exist: {}",
+                cwd.display()
+            ));
         }
         duthub_sandbox::prepare_cell(cell).map_err(|error| error.to_string())?;
         let local_app_data = cell.layout().home().join("AppData").join("Local");
@@ -1413,7 +1438,7 @@ impl CliProcess {
         }
         for (key, value) in env {
             if key.contains('\0') || value.contains('\0') {
-                return Err("环境变量包含 NUL 字符".into());
+                return Err("environment variable contains a NUL byte".into());
             }
             set_env_var(&mut environment, key, value.as_ref());
         }
@@ -1435,15 +1460,15 @@ impl CliProcess {
             environment,
         };
         let mut process = spawn_streaming(cell, policy, &request)
-            .map_err(|error| format!("沙箱启动失败: {error}"))?;
+            .map_err(|error| format!("failed to start the sandbox: {error}"))?;
         let Some(stdin) = process.take_stdin() else {
-            return Err("stdin 未创建".into());
+            return Err("stdin was not created".into());
         };
         let Some(stdout) = process.take_stdout() else {
-            return Err("stdout 未创建".into());
+            return Err("stdout was not created".into());
         };
         let Some(stderr) = process.take_stderr() else {
-            return Err("stderr 未创建".into());
+            return Err("stderr was not created".into());
         };
 
         let secrets = collect_secrets(env);
@@ -1457,7 +1482,7 @@ impl CliProcess {
         };
         if let Err(error) = stdout_thread {
             drop(process);
-            return Err(format!("stdout 线程启动失败: {error}"));
+            return Err(format!("failed to spawn the stdout thread: {error}"));
         }
         let stderr_thread = {
             let stderr_state = stderr_state.clone();
@@ -1467,7 +1492,7 @@ impl CliProcess {
         };
         if let Err(error) = stderr_thread {
             drop(process);
-            return Err(format!("stderr 线程启动失败: {error}"));
+            return Err(format!("failed to spawn the stderr thread: {error}"));
         }
         // The prompt can be large; writing it from a dedicated thread keeps the
         // turn loop responsive and avoids a pipe deadlock if the child writes
@@ -1478,7 +1503,7 @@ impl CliProcess {
             .spawn(move || write_prompt(stdin, &prompt));
         if let Err(error) = stdin_thread {
             drop(process);
-            return Err(format!("stdin 线程启动失败: {error}"));
+            return Err(format!("failed to spawn the stdin thread: {error}"));
         }
 
         Ok(Self {
@@ -1660,7 +1685,8 @@ fn resolve_sandboxed_argv(plan: &CliPlan) -> Result<(PathBuf, Vec<OsString>), St
             for arg in &plan.args {
                 if arg.contains('%') {
                     return Err(format!(
-                        "CLI .cmd 启动参数不能包含 %（cmd.exe 会展开环境变量）: {arg}"
+                        "CLI .cmd launch arguments must not contain % \
+                         (cmd.exe would expand environment variables): {arg}"
                     ));
                 }
             }
@@ -1731,7 +1757,7 @@ mod tests {
                 text, mcp_errors, ..
             } => {
                 assert!(text.contains("tools=3"), "{text}");
-                assert!(text.contains("duthub 工具 2 个"), "{text}");
+                assert!(text.contains("duthub tools 2"), "{text}");
                 assert!(text.contains("connection refused"), "{text}");
                 assert_eq!(mcp_errors.len(), 2, "{mcp_errors:?}");
                 assert!(
@@ -1893,7 +1919,7 @@ mod tests {
         let mut positional = agent.clone();
         positional.args = vec!["summarize the boot log".into()];
         let error = ensure_cli_launchable(&positional).unwrap_err();
-        assert!(error.contains("位置参数"), "{error}");
+        assert!(error.contains("positional argument"), "{error}");
 
         // Value-taking flags need a value and cannot swallow another flag.
         for missing in [

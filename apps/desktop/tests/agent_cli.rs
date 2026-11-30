@@ -162,7 +162,7 @@ fn cli_profile_streams_ndjson_and_persists_resume() {
         entries
             .iter()
             .any(|entry| entry.kind == TranscriptKind::System
-                && entry.text.contains("本轮结束（success）")),
+                && entry.text.contains("turn finished (success)")),
         "result event must record turn-finished system note: {entries:?}"
     );
 
@@ -208,7 +208,7 @@ fn cli_parses_user_tool_results_mcp_errors_and_plan_denials() {
         entries
             .iter()
             .any(|entry| entry.kind == TranscriptKind::Tool
-                && entry.text.contains("工具结果")
+                && entry.text.contains("tool result")
                 && entry.text.contains("boot log line")),
         "user/tool_result must enter transcript: {all}"
     );
@@ -216,24 +216,24 @@ fn cli_parses_user_tool_results_mcp_errors_and_plan_denials() {
         entries
             .iter()
             .any(|entry| entry.kind == TranscriptKind::Error
-                && entry.text.contains("MCP 连接错误")
+                && entry.text.contains("MCP connection error")
                 && entry.text.contains("connection refused")),
         "mcp_server_errors must be visible: {all}"
     );
     assert!(
-        all.contains("权限拒绝（plan 模式）") && all.contains("Bash"),
+        all.contains("permission denied (plan mode)") && all.contains("Bash"),
         "permission_denials must be visible: {all}"
     );
     assert!(
-        all.contains("duthub 工具 2 个"),
+        all.contains("duthub tools 2"),
         "init tools[] must report duthub tool surface: {all}"
     );
     assert!(
-        all.contains("未处理的 CLI 事件: rate_limit_event"),
+        all.contains("unhandled CLI event: rate_limit_event"),
         "valid unrendered event type should be noted as unhandled rather than protocol noise: {all}"
     );
     assert!(
-        !all.contains("忽略非 NDJSON stdout"),
+        !all.contains("ignoring non-NDJSON stdout"),
         "valid user/unknown events must not be logged as protocol noise: {all}"
     );
 
@@ -694,7 +694,7 @@ fn cli_live_claude_exposes_thirteen_plan_tools() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        system.contains("duthub 工具 13 个"),
+        system.contains("duthub tools 13"),
         "real init did not report 13 duthub Plan tools: {system}"
     );
     for tool in cli::PLAN_TOOLS {

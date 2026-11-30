@@ -259,6 +259,66 @@ pub fn list(work_dir: &Path, dut_id: &str, offset: usize, limit: usize) -> Vec<S
         .collect()
 }
 
+/// A snapshot entry paired with the on-disk path captured at snapshot time.
+///
+/// Export readers must use the captured path instead of re-resolving the id,
+/// so segments rotated, deleted, or locked after the snapshot are reported as
+/// skipped rather than mis-resolved or fatally missing.
+#[derive(Debug, Clone)]
+pub struct SnapshotSegment {
+    /// Serializes exactly like `list()` output minus the label.
+    pub segment: Segment,
+    /// Location captured when the snapshot was taken.
+    pub path: PathBuf,
+}
+
+fn snapshot_entries(
+    work_dir: &Path,
+    dut_id: &str,
+    since_segment_id: Option<&str>,
+    tail_segments: Option<usize>,
+) -> Vec<SnapshotSegment> {
+    let mut entries: Vec<SnapshotSegment> = segment_files(work_dir, dut_id)
+        .into_iter()
+        .map(|(id, path)| {
+            // Metadata only: exports must keep segments that cannot be opened
+            // right now (locked or raced with deletion) so the reader can
+            // disclose them as skipped instead of silently dropping them.
+            let metadata = fs::metadata(&path).ok();
+            let bytes = metadata.as_ref().map_or(0, std::fs::Metadata::len);
+            let mtime_unix_ms = metadata.and_then(|metadata| {
+                metadata.modified().ok().and_then(|ts| {
+                    ts.duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .and_then(|d| u64::try_from(d.as_millis()).ok())
+                })
+            });
+            SnapshotSegment {
+                segment: Segment {
+                    id,
+                    bytes,
+                    label: None,
+                    mtime_unix_ms,
+                },
+                path,
+            }
+        })
+        .collect();
+    // `segment_files` returns newest first; reverse to chronological order.
+    entries.reverse();
+    if let Some(since) = since_segment_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(pos) = entries.iter().position(|entry| entry.segment.id == since)
+    {
+        entries.drain(..=pos);
+    }
+    if let Some(tail) = tail_segments {
+        let keep = tail.min(entries.len());
+        let drop_n = entries.len().saturating_sub(keep);
+        entries.drain(..drop_n);
+    }
+    entries
+}
+
 /// Snapshot archived segments in chronological order (oldest -> newest) with fixed per-segment
 /// byte lengths captured at call time so growing active logs keep a deterministic export boundary.
 #[must_use]
@@ -268,20 +328,49 @@ pub fn snapshot_segments(
     since_segment_id: Option<&str>,
     tail_segments: Option<usize>,
 ) -> Vec<Segment> {
-    let mut segments = list(work_dir, dut_id, 0, usize::MAX);
-    // `list()` returns newest first; reverse to chronological order for concatenation.
-    segments.reverse();
-    if let Some(since) = since_segment_id.map(str::trim).filter(|s| !s.is_empty())
-        && let Some(pos) = segments.iter().position(|seg| seg.id == since)
-    {
-        segments.drain(..=pos);
-    }
-    if let Some(tail) = tail_segments {
-        let keep = tail.min(segments.len());
-        let drop_n = segments.len().saturating_sub(keep);
-        segments.drain(..drop_n);
-    }
-    segments
+    snapshot_entries(work_dir, dut_id, since_segment_id, tail_segments)
+        .into_iter()
+        .map(|entry| entry.segment)
+        .collect()
+}
+
+/// Snapshot archived segments for export, keeping the path captured at call
+/// time so reads neither re-enumerate the archive nor resolve to a different
+/// file after quota rotation or deletion. Chronological order, oldest first.
+#[must_use]
+pub fn snapshot_segments_with_paths(
+    work_dir: &Path,
+    dut_id: &str,
+    since_segment_id: Option<&str>,
+    tail_segments: Option<usize>,
+) -> Vec<SnapshotSegment> {
+    snapshot_entries(work_dir, dut_id, since_segment_id, tail_segments)
+}
+
+/// Open the captured segment through its owning DUT directory.
+pub fn open_snapshot_segment(
+    root: &Path,
+    dut_id: &str,
+    entry: &SnapshotSegment,
+) -> std::io::Result<File> {
+    open_segment(root, dut_id, &entry.segment.id, &entry.path)
+}
+
+/// Read up to `max_bytes` from a segment using the path captured with the
+/// snapshot, without re-enumerating the archive. Ownership is re-verified via
+/// [`open_segment`], so no path outside the DUT archive becomes readable.
+pub fn read_segment_at(
+    work_dir: &Path,
+    dut_id: &str,
+    segment_id: &str,
+    path: &Path,
+    max_bytes: u64,
+) -> std::io::Result<Vec<u8>> {
+    let file = open_segment(work_dir, dut_id, segment_id, path)?;
+    let cap = usize::try_from(max_bytes.min(64 * 1024 * 1024)).unwrap_or(64 * 1024 * 1024);
+    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
+    file.take(max_bytes).read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 /// Read up to `max_bytes` from a verified owned log segment starting at offset 0.
@@ -356,6 +445,95 @@ mod tests {
             read(&archive, "a", &legacy_id, 0).unwrap().text,
             "legacy evidence"
         );
+    }
+
+    #[test]
+    fn export_snapshot_captures_paths_and_read_segment_at_reuses_them() {
+        use super::{
+            archive_prefix, read_segment_at, read_segment_bounded, snapshot_segments,
+            snapshot_segments_with_paths,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("logs").join("Board One");
+        std::fs::create_dir_all(&folder).unwrap();
+        let prefix = archive_prefix("board-a");
+        let first_name = format!("{prefix}0001-0001.log");
+        let second_name = format!("{prefix}0002-0002.log");
+        let first_body = b"alpha evidence\n";
+        let second_body = b"beta evidence\n";
+        std::fs::write(folder.join(&first_name), first_body).unwrap();
+        std::fs::write(folder.join(&second_name), second_body).unwrap();
+
+        let entries = snapshot_segments_with_paths(root.path(), "board-a", None, None);
+        assert_eq!(
+            entries.len(),
+            2,
+            "both archived segments enter the snapshot"
+        );
+        assert_eq!(
+            entries[0].segment.id,
+            format!("Board One/{first_name}"),
+            "plain-layout ids stay folder-prefixed"
+        );
+        assert_eq!(entries[0].segment.label, None, "exports need no label");
+        assert_eq!(
+            entries[0].segment.bytes,
+            u64::try_from(first_body.len()).unwrap()
+        );
+        assert_eq!(
+            entries[0].path,
+            folder.join(&first_name),
+            "the snapshot carries the path captured at call time"
+        );
+        // Chronological order: oldest (0001) first.
+        assert_eq!(entries[1].segment.id, format!("Board One/{second_name}"));
+
+        // Reading through the captured path matches the re-enumerating reader
+        // without doing the enumeration.
+        let raw = read_segment_at(
+            root.path(),
+            "board-a",
+            &entries[0].segment.id,
+            &entries[0].path,
+            entries[0].segment.bytes,
+        )
+        .unwrap();
+        assert_eq!(raw, first_body.to_vec());
+        let bounded = read_segment_bounded(
+            root.path(),
+            "board-a",
+            &entries[0].segment.id,
+            entries[0].segment.bytes,
+        )
+        .unwrap();
+        assert_eq!(raw, bounded);
+
+        // The public snapshot shape is preserved for export callers.
+        let segments = snapshot_segments(root.path(), "board-a", None, None);
+        assert_eq!(
+            segments
+                .iter()
+                .map(|seg| seg.id.as_str())
+                .collect::<Vec<_>>(),
+            entries
+                .iter()
+                .map(|entry| entry.segment.id.as_str())
+                .collect::<Vec<_>>()
+        );
+
+        // since/tail semantics are unchanged.
+        let tailed = snapshot_segments_with_paths(root.path(), "board-a", None, Some(1));
+        assert_eq!(tailed.len(), 1);
+        assert_eq!(tailed[0].segment.id, format!("Board One/{second_name}"));
+        let since = snapshot_segments_with_paths(
+            root.path(),
+            "board-a",
+            Some(&entries[0].segment.id),
+            None,
+        );
+        assert_eq!(since.len(), 1);
+        assert_eq!(since[0].segment.id, format!("Board One/{second_name}"));
     }
 
     #[test]

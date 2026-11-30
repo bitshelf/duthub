@@ -376,7 +376,7 @@ where
                             Some(credential_id),
                             None,
                             AuditOutcome::Ok,
-                            Some("Bearer 认证通过"),
+                            Some("Bearer authentication ok"),
                         );
                     }
                     req.extensions_mut().insert(principal);
@@ -408,7 +408,7 @@ where
                                 None,
                                 AuditOutcome::Denied,
                                 Some(&format!(
-                                    "来源 {source_key} 认证失败 {total} 次/窗口，已限流 (rate_limited)"
+                                    "auth failed {total} times/window for source {source_key}; rate limited"
                                 )),
                             );
                         }
@@ -449,9 +449,9 @@ pub(crate) fn rate_limited_response() -> Response {
 
 fn auth_fail_detail(err: &AuthError) -> String {
     match err {
-        AuthError::Unauthorized => "Bearer 缺失/无效或凭据停用".into(),
-        AuthError::NotGranted { .. } => "授权不足".into(),
-        AuthError::InvalidListener(_) => "运行时监听器注册参数非法".into(),
+        AuthError::Unauthorized => "Bearer token missing/invalid or credential disabled".into(),
+        AuthError::NotGranted { .. } => "insufficient grants".into(),
+        AuthError::InvalidListener(_) => "invalid runtime listener registration".into(),
     }
 }
 
@@ -560,7 +560,9 @@ pub fn lease_error(err: &LeaseError) -> rmcp::ErrorData {
 pub fn unauthorized_error(dut_id: &str, action: &str) -> rmcp::ErrorData {
     rmcp::ErrorData::new(
         rmcp::model::ErrorCode(-32000),
-        format!("LeaseRequired/UNAUTHORIZED: 未授权：凭据未被授予 {dut_id} 的 {action} 动作"),
+        format!(
+            "LeaseRequired/UNAUTHORIZED: credential is not granted the {action} action on {dut_id}"
+        ),
         Some(serde_json::json!({ "kind": "authorization", "code": "UNAUTHORIZED" })),
     )
 }
@@ -705,9 +707,7 @@ mod tests {
         assert_eq!(lease_error_code(&LeaseError::UnknownLease), "LEASE_UNKNOWN");
         assert_eq!(lease_error_code(&LeaseError::NotHolder), "NOT_HOLDER");
         assert_eq!(
-            lease_error_code(&LeaseError::Protected {
-                op: "烧录".into()
-            }),
+            lease_error_code(&LeaseError::Protected { op: "flash".into() }),
             "DUT_PROTECTED"
         );
         assert_eq!(

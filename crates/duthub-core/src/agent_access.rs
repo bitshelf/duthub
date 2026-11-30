@@ -35,6 +35,27 @@ fn default_lease_ttl() -> u32 {
     120
 }
 
+/// Default whole-file `resources/read` size limit, matching the historical
+/// hard-coded 4 MiB cap so existing behavior is unchanged.
+pub const DEFAULT_MAX_BINARY_RESOURCE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Server-side hard cap for `maxBinaryResourceBytes`: whole-file resource reads
+/// accumulate the file in memory, so a misconfigured value cannot push the
+/// per-request working set beyond a bounded 64 MiB.
+pub const MAX_BINARY_RESOURCE_BYTES_CAP: u64 = 64 * 1024 * 1024;
+
+fn default_max_binary_resource_bytes() -> u64 {
+    DEFAULT_MAX_BINARY_RESOURCE_BYTES
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires a path to a fn taking &T"
+)]
+fn is_default_max_binary_resource_bytes(value: &u64) -> bool {
+    *value == DEFAULT_MAX_BINARY_RESOURCE_BYTES
+}
+
 fn default_true() -> bool {
     true
 }
@@ -69,6 +90,18 @@ pub struct AgentAccessSettings {
     pub agents: Vec<AgentCredential>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listeners: Vec<AgentListener>,
+    /// Whole-file `resources/read` size limit in bytes (clamped server-side to
+    /// [`MAX_BINARY_RESOURCE_BYTES_CAP`]). Large files should use the streaming
+    /// HTTP download `GET /dut/{dutId}/files/{fileId}` instead; raising this
+    /// value trades agent convenience for a bounded in-memory working set.
+    #[serde(
+        default = "default_max_binary_resource_bytes",
+        skip_serializing_if = "is_default_max_binary_resource_bytes"
+    )]
+    pub max_binary_resource_bytes: u64,
+    /// Allow negotiated file transfers on user-configured loopback listeners.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub experimental_file_uploads: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +146,8 @@ impl Default for AgentAccessSettings {
             lease_ttl_secs: default_lease_ttl(),
             agents: Vec::new(),
             listeners: Vec::new(),
+            max_binary_resource_bytes: default_max_binary_resource_bytes(),
+            experimental_file_uploads: false,
         }
     }
 }
@@ -1049,6 +1084,38 @@ mod tests {
         assert_eq!(
             value["allowedHosts"],
             serde_json::json!(["192.168.1.175:33612", "lab-win.local"])
+        );
+        let parsed: AgentAccessSettings = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, configured);
+    }
+
+    #[test]
+    fn max_binary_resource_bytes_defaults_to_4_mib_and_roundtrips_camel_case() {
+        let legacy: AgentAccessSettings = serde_json::from_value(serde_json::json!({
+            "enabled": true
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy.max_binary_resource_bytes,
+            crate::agent_access::DEFAULT_MAX_BINARY_RESOURCE_BYTES,
+            "old settings without the key keep the historical 4 MiB cap"
+        );
+
+        let default_json = serde_json::to_value(AgentAccessSettings::default()).unwrap();
+        assert!(
+            default_json.get("maxBinaryResourceBytes").is_none(),
+            "the default limit must be omitted from serialization: {default_json}"
+        );
+
+        let configured = AgentAccessSettings {
+            max_binary_resource_bytes: 8 * 1024 * 1024,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&configured).unwrap();
+        assert_eq!(
+            value["maxBinaryResourceBytes"],
+            serde_json::json!(8 * 1024 * 1024),
+            "{value}"
         );
         let parsed: AgentAccessSettings = serde_json::from_value(value).unwrap();
         assert_eq!(parsed, configured);

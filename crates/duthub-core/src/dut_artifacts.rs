@@ -507,6 +507,11 @@ pub struct Artifact {
     pub bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mtime_unix_ms: Option<u64>,
+    /// Persisted digest from the per-DUT hash manifest, present only when a
+    /// still-valid entry exists (recorded at upload commit or by a prior
+    /// streaming download). Omitted for legacy files never downloaded since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 /// Maximum directory recursion depth when enumerating DUT artifacts.
@@ -515,8 +520,11 @@ const MAX_LIST_DEPTH: usize = 16;
 const MAX_LIST_ENTRIES: usize = 10_000;
 
 /// List regular files in the owned directory without following junctions or symlinks.
+/// Each artifact carries its persisted SHA-256 when the per-DUT hash manifest
+/// still holds a valid entry for its current size and modification time.
 pub fn list_files(root: &Path, dut_id: &str, name: &str) -> io::Result<Vec<Artifact>> {
     let dir = open(root, dut_id, name, false)?;
+    let hashes = open_hash_manifest(&dir).unwrap_or_default();
     let mut files = Vec::new();
     let mut pending = vec![(String::new(), 0usize)];
     while let Some((prefix, depth)) = pending.pop() {
@@ -559,10 +567,15 @@ pub fn list_files(root: &Path, dut_id: &str, name: &str) -> io::Result<Vec<Artif
                             .ok()
                             .and_then(|d| u64::try_from(d.as_millis()).ok())
                     });
+                    let sha256 = hashes.get(&id).and_then(|entry| {
+                        (entry.bytes == metadata.len() && entry.mtime_unix_ms == mtime_unix_ms)
+                            .then(|| entry.sha256.clone())
+                    });
                     files.push(Artifact {
                         id,
                         bytes: metadata.len(),
                         mtime_unix_ms,
+                        sha256,
                     });
                 }
             }
@@ -605,6 +618,161 @@ pub fn read_file(
     file.take(16 * 1024).read_to_end(&mut bytes)?;
     let next = offset + bytes.len() as u64;
     Ok((bytes, next, next >= size))
+}
+
+/// Whole-artifact download visibility: every path segment must be a public
+/// filename (no dotfiles, traversal separators, reserved Windows names, or
+/// control characters), so an HTTP download sees exactly what `list_files`
+/// and `read_file` expose.
+#[must_use]
+pub fn is_public_file_id(file_id: &str) -> bool {
+    file_id.len() <= 4096 && !file_id.is_empty() && file_id.split('/').all(public_filename)
+}
+
+/// Open an owned DUT artifact for streaming reads with the same visibility and
+/// containment rules as [`read_file`]: every segment is a public filename,
+/// intermediate directories and the target are plain files/dirs (no reparse
+/// points), and the DUT folder ownership is re-verified. Returns the opened
+/// file, its byte size, and its modification time in Unix milliseconds so
+/// callers can emit exact `Content-Length` and validator headers without
+/// buffering the file.
+pub fn open_owned_file(
+    root: &Path,
+    dut_id: &str,
+    name: &str,
+    file_id: &str,
+) -> io::Result<(std::fs::File, u64, Option<u64>)> {
+    if file_id.len() > 4096 || !file_id.split('/').all(public_filename) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let dir = open(root, dut_id, name, false)?;
+    let mut parent = dir;
+    let mut parts = file_id.split('/');
+    let filename = parts.next_back().ok_or(ErrorKind::InvalidInput)?;
+    for directory in parts {
+        let metadata = parent.symlink_metadata(directory)?;
+        if !metadata.is_dir() || !plain(&metadata) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        parent = parent.open_dir(directory)?;
+    }
+    let metadata = parent.symlink_metadata(filename)?;
+    if !metadata.is_file() || !plain(&metadata) {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    let file = parent.open(filename)?;
+    let cap_metadata = file.metadata()?;
+    let size = cap_metadata.len();
+    let mtime_unix_ms = cap_metadata.modified().ok().and_then(|ts| {
+        ts.into_std()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+    });
+    Ok((file.into_std(), size, mtime_unix_ms))
+}
+
+const HASH_MANIFEST_FILE: &str = ".duthub-hashes.json";
+const HASH_MANIFEST_TMP: &str = ".duthub-hashes.tmp";
+
+/// Persisted SHA-256 digest for one artifact, invalidated by content length and
+/// modification time. Lives in the per-DUT hash manifest (a dot file that
+/// `public_filename` keeps out of every listing, read, and download path).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileHashEntry {
+    pub sha256: String,
+    pub bytes: u64,
+    pub mtime_unix_ms: Option<u64>,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileHashManifest {
+    files: std::collections::BTreeMap<String, FileHashEntry>,
+}
+
+fn open_hash_manifest(dir: &Dir) -> io::Result<std::collections::BTreeMap<String, FileHashEntry>> {
+    match dir.open(HASH_MANIFEST_FILE) {
+        Ok(mut file) => {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            let parsed: FileHashManifest = serde_json::from_slice(&bytes)
+                .map_err(|error| io::Error::new(ErrorKind::InvalidData, error.to_string()))?;
+            Ok(parsed.files)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(std::collections::BTreeMap::new()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Load the per-DUT artifact hash manifest. A missing manifest yields an empty
+/// map; a corrupt manifest also degrades to empty so downloads recompute and
+/// rewrite hashes instead of failing.
+pub fn load_file_hashes(
+    root: &Path,
+    dut_id: &str,
+    name: &str,
+) -> io::Result<std::collections::BTreeMap<String, FileHashEntry>> {
+    let dir = open(root, dut_id, name, false)?;
+    open_hash_manifest(&dir)
+}
+
+/// Persist the SHA-256 digest of one artifact into the per-DUT hash manifest.
+///
+/// Callers should pass the artifact's current byte size and modification time
+/// so later lookups can detect stale entries (overwritten or rewritten files).
+pub fn record_file_hash(
+    root: &Path,
+    dut_id: &str,
+    name: &str,
+    file_id: &str,
+    sha256: &str,
+    bytes: u64,
+    mtime_unix_ms: Option<u64>,
+) -> io::Result<()> {
+    if !is_public_file_id(file_id) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let dir = open(root, dut_id, name, false)?;
+    let mut manifest = FileHashManifest {
+        files: open_hash_manifest(&dir)?,
+    };
+    manifest.files.insert(
+        file_id.to_owned(),
+        FileHashEntry {
+            sha256: sha256.to_owned(),
+            bytes,
+            mtime_unix_ms,
+        },
+    );
+    let payload = serde_json::to_vec(&manifest)
+        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error.to_string()))?;
+    {
+        let mut tmp = dir.create(HASH_MANIFEST_TMP)?;
+        tmp.write_all(&payload)?;
+        tmp.flush()?;
+    }
+    dir.rename(HASH_MANIFEST_TMP, &dir, HASH_MANIFEST_FILE)?;
+    Ok(())
+}
+
+/// Look up a still-valid persisted SHA-256 for an artifact: the manifest entry
+/// must match the artifact's current byte size and modification time, so an
+/// overwritten or rewritten file recomputes its digest instead of reusing one.
+#[must_use]
+pub fn lookup_file_hash(
+    root: &Path,
+    dut_id: &str,
+    name: &str,
+    file_id: &str,
+    bytes: u64,
+    mtime_unix_ms: Option<u64>,
+) -> Option<String> {
+    let dir = open(root, dut_id, name, false).ok()?;
+    let manifest = open_hash_manifest(&dir).ok()?;
+    let entry = manifest.get(file_id)?;
+    (entry.bytes == bytes && entry.mtime_unix_ms == mtime_unix_ms).then(|| entry.sha256.clone())
 }
 
 fn public_filename(filename: &str) -> bool {

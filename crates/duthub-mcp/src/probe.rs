@@ -31,11 +31,19 @@ pub enum ProbeError {
 impl std::fmt::Display for ProbeError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ProbeError::Invalid(reason) => write!(formatter, "MCP 探测参数无效: {reason}"),
-            ProbeError::Timeout(timeout) => {
-                write!(formatter, "MCP 工具面探测超时（{}s）", timeout.as_secs())
+            ProbeError::Invalid(reason) => {
+                write!(formatter, "invalid MCP probe parameters: {reason}")
             }
-            ProbeError::Failed(reason) => write!(formatter, "MCP 工具面探测失败: {reason}"),
+            ProbeError::Timeout(timeout) => {
+                write!(
+                    formatter,
+                    "MCP tool-surface probe timed out ({}s)",
+                    timeout.as_secs()
+                )
+            }
+            ProbeError::Failed(reason) => {
+                write!(formatter, "MCP tool-surface probe failed: {reason}")
+            }
         }
     }
 }
@@ -54,15 +62,15 @@ pub fn list_tool_names(
     let url = url.trim();
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(ProbeError::Invalid(format!(
-            "MCP 端点必须是 http(s) URL: {url}"
+            "MCP endpoint must be an http(s) URL: {url}"
         )));
     }
     let token = token.trim();
     if token.is_empty() {
-        return Err(ProbeError::Invalid("缺少 Bearer Token".into()));
+        return Err(ProbeError::Invalid("missing Bearer token".into()));
     }
     if timeout.is_zero() {
-        return Err(ProbeError::Invalid("超时必须大于 0".into()));
+        return Err(ProbeError::Invalid("timeout must be greater than 0".into()));
     }
 
     // Plain HTTP loopback does not need TLS, but installing the provider keeps
@@ -71,14 +79,16 @@ pub fn list_tool_names(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|error| ProbeError::Failed(format!("无法创建探测运行时: {error}")))?;
+        .map_err(|error| ProbeError::Failed(format!("failed to create probe runtime: {error}")))?;
     runtime.block_on(async {
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(timeout)
             .build()
-            .map_err(|error| ProbeError::Failed(format!("无法创建 HTTP 客户端: {error}")))?;
+            .map_err(|error| {
+                ProbeError::Failed(format!("failed to create HTTP client: {error}"))
+            })?;
         let transport = StreamableHttpClientTransport::with_client(
             client,
             StreamableHttpClientTransportConfig::with_uri(url).auth_header(token.to_owned()),

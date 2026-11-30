@@ -47,6 +47,7 @@ Zed 式单画布：左侧功能 rail（49px）+ 串口编辑器 + 可选 Agent �
 - 正则高亮：表达式 + 颜色 + 实时预览
 - 自定义命令：列表管理（拖拽排序）
 - 烧录预设：预设库 CRUD（独立弹窗编辑）（**注记（2026-11-23）**：现存 HTML 中烧录预设已移至配置浮层 `data-page="flash"` 页（HTML:713 实测），不在设置页内）
+- **工具下载**（**注记（2026-11-28）**：现行桌面应用已有独立「工具下载」导航页——设置页壳承载、独立导航入口（`apps/desktop/src/pages/settings.rs:48-50` `render_tool_downloads`）：逐工具安装行（tooldown 内置注册表 adb/ffmpeg/goose）、下载进度/取消、下载后内核校验与下载代理策略；原型 HTML 无此页）
 - 配置文件：settings/duts 导出/JSON 编辑器（校验后保存）
 
 ## 5. 配置浮层（config shell）
@@ -59,7 +60,7 @@ Zed 式大浮层（左导航 + 搜索 + 右内容）：承载连接管理/设置
 - 确认弹窗（危险操作）
 - 上下文菜单系统（tab/终端/命令三类，键盘可达、边界翻转）
 - 左侧 rail：品牌入口（workspace 菜单：连接管理/设置/Agent 面板开关）、页面图标导航
-- i18n：全部 UI 文案 zh/en 双语（见 `i18n.md`——**注记（2026-11-23）**：原「93 键」为 V35 内嵌 i18n 表数值，现存 HTML 无内嵌 i18n（grep 0 命中）；应用 locales `apps/desktop/locales/zh-CN.json` 与 `en-US.json` 现各 **683 键**（2026-11-23 实测））；主题 token（见 `theme.md`）
+- i18n：全部 UI 文案 zh/en 双语（见 `i18n.md`——**注记（2026-11-23）**：原「93 键」为 V35 内嵌 i18n 表数值，现存 HTML 无内嵌 i18n（grep 0 命中）；应用 locales `apps/desktop/locales/zh-CN.json` 与 `en-US.json` 现各 **979 键**，键集一致（2026-11-28 实测））；主题 token（见 `theme.md`）
 - 快捷键：Enter 发送、Shift+Enter 换行、Ctrl+F 查找、Esc 关闭浮层/菜单
 
 ## GPUI 移植优先级（对应里程碑）

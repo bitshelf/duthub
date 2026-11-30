@@ -151,6 +151,7 @@
   "agentStatusStopping": "停止中…",
   "agentStatusStopped": "已停止",
   "agentStatusFailed": "失败",
+  "mcpExperimentalFiles": "实验性 MCP 文件传输（本机回环）",
   "mcpLanAccess": "允许局域网访问",
   "mcpLanPlaintextWarning": "⚠ 局域网为明文 HTTP：Token 和读取到的 DUT 数据会在网络中传输。请仅在可信局域网开启，并用防火墙限制端口。",
   "mcpLanAddress": "局域网地址",

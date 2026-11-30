@@ -103,18 +103,18 @@ impl Drop for ActiveUploadGuard {
     }
 }
 
-struct StreamWriteConfig {
-    start_offset: u64,
-    max_total_bytes: u64,
-    overflow_status: StatusCode,
-    overflow_payload: serde_json::Value,
-    truncate_to_written: bool,
+pub(crate) struct StreamWriteConfig {
+    pub(crate) start_offset: u64,
+    pub(crate) max_total_bytes: u64,
+    pub(crate) overflow_status: StatusCode,
+    pub(crate) overflow_payload: serde_json::Value,
+    pub(crate) truncate_to_written: bool,
 }
 
 /// Stream an HTTP body into a dedicated blocking buffered file writer while updating SHA-256
 /// incrementally on the writer thread. Keeps memory bounded (O(1)) and overlaps network I/O
 /// with disk writes and hashing.
-async fn stream_body_to_file(
+pub(crate) async fn stream_body_to_file(
     mut body: Body,
     file: std::fs::File,
     cfg: StreamWriteConfig,
@@ -507,11 +507,63 @@ impl HttpTransferState {
             );
         }
     }
+
+    /// Record one file download attempt (grants, denials, and bytes served)
+    /// under the `file.download` audit event; never logs tokens or contents.
+    fn audit_download(
+        &self,
+        principal: &Principal,
+        dut_id: &str,
+        outcome: AuditOutcome,
+        detail: &str,
+    ) {
+        if let Some(ctx) = self.access.as_ref() {
+            let (agent, cred) = principal
+                .audit_identity()
+                .map_or((None, None), |(a, c)| (Some(a), Some(c)));
+            ctx.audit.record(
+                "file.download",
+                agent,
+                cred,
+                Some(dut_id),
+                outcome,
+                Some(detail),
+            );
+        }
+    }
+}
+
+/// Best-effort persistence of an upload's SHA-256 into the per-DUT hash
+/// manifest so later downloads and `dut_files` listings can serve the
+/// digest without re-hashing multi-gigabyte artifacts.
+fn record_upload_hash(
+    root: &std::path::Path,
+    dut_id: &str,
+    dut_name: &str,
+    file_id: &str,
+    sha256: &str,
+) {
+    let recorded = duthub_core::dut_artifacts::open_owned_file(root, dut_id, dut_name, file_id)
+        .and_then(|(_, size, mtime_unix_ms)| {
+            duthub_core::dut_artifacts::record_file_hash(
+                root,
+                dut_id,
+                dut_name,
+                file_id,
+                sha256,
+                size,
+                mtime_unix_ms,
+            )
+        });
+    if let Err(err) = recorded {
+        eprintln!("[mcp] upload hash cache failed for {dut_id}/{file_id}: {err}");
+    }
 }
 
 pub(crate) fn mount_transfer_routes(
     router: axum::Router,
     transfer: HttpTransferState,
+    workflows: Arc<crate::server::workflows::Workflows>,
 ) -> axum::Router {
     let sub = axum::Router::new()
         .route("/dut/{dut_id}/image/{filename}", put(handle_put_image))
@@ -527,8 +579,78 @@ pub(crate) fn mount_transfer_routes(
                 .delete(handle_tus_delete),
         )
         .route("/dut/{dut_id}/logs/export", get(handle_logs_export))
-        .with_state(transfer);
-    router.merge(sub)
+        .route("/dut/{dut_id}/files/{*file_id}", get(handle_file_download))
+        .with_state(transfer.clone());
+    let files = axum::Router::new()
+        .route(
+            "/mcp/files/{id}",
+            put(workflow_upload).get(workflow_download),
+        )
+        .with_state((transfer, workflows));
+    router.merge(sub).merge(files)
+}
+
+type FileState = (HttpTransferState, Arc<crate::server::workflows::Workflows>);
+fn file_principal(
+    ctx: &HttpTransferState,
+    uri: &Uri,
+    headers: &HeaderMap,
+    extensions: &Extensions,
+) -> Result<Principal, Box<Response>> {
+    ctx.validate_host_and_origin(uri, headers)?;
+    if !ctx
+        .access
+        .as_ref()
+        .is_some_and(|ctx| ctx.auth.settings().experimental_file_uploads)
+    {
+        return Err(Box::new(StatusCode::NOT_FOUND.into_response()));
+    }
+    ctx.authenticate_request(headers, extensions.get())
+}
+async fn workflow_upload(
+    State((ctx, store)): State<FileState>,
+    Path(id): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
+    extensions: Extensions,
+    body: Body,
+) -> Response {
+    let principal = match file_principal(&ctx, &uri, &headers, &extensions) {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    store.receive(&id, &principal, body).await.into_response()
+}
+async fn workflow_download(
+    State((ctx, store)): State<FileState>,
+    Path(id): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
+    extensions: Extensions,
+) -> Response {
+    let principal = match file_principal(&ctx, &uri, &headers, &extensions) {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let Some(export) = store.export(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if export.grant.verify(&principal).is_err() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match export.file.reopen() {
+        Ok(file) => (
+            [
+                ("content-type", "application/octet-stream".to_owned()),
+                ("content-length", export.size.to_string()),
+            ],
+            Body::from_stream(tokio_util::io::ReaderStream::new(
+                tokio::fs::File::from_std(file),
+            )),
+        )
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -698,6 +820,7 @@ async fn handle_put_image(
                 AuditOutcome::Ok,
                 &format!("PUT {file_id} bytes={received} sha256={actual_sha256}"),
             );
+            record_upload_hash(&root, &dut_id, &dut_name, &file_id, &actual_sha256);
             json_response(
                 StatusCode::CREATED,
                 serde_json::json!({
@@ -1220,6 +1343,13 @@ async fn handle_tus_patch(
                     session.total_length
                 ),
             );
+            record_upload_hash(
+                &session.root,
+                &dut_id,
+                &session.dut_name,
+                &file_id,
+                &actual_sha256,
+            );
             let mut response = StatusCode::NO_CONTENT.into_response();
             let hdrs = response.headers_mut();
             hdrs.insert("tus-resumable", HeaderValue::from_static(TUS_VERSION));
@@ -1350,6 +1480,9 @@ async fn handle_logs_export(
     let since = query.since_segment_id;
     let tail = query.tail_segments;
     let dut_for_job = dut_id.clone();
+    // Kept outside the worker closure so failure reasons can be scrubbed
+    // against the archive root before they reach the client.
+    let reason_dir = log_dir.clone();
     let exported = tokio::task::spawn_blocking(move || {
         build_snapshot_log_export(
             &log_dir,
@@ -1361,11 +1494,30 @@ async fn handle_logs_export(
         )
     })
     .await;
-    let Ok(Ok(bundle)) = exported else {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            serde_json::json!({ "error": "log_export_failed" }),
-        );
+    let bundle = match exported {
+        Ok(Ok(bundle)) => bundle,
+        Ok(Err(err)) => {
+            eprintln!("[mcp] log export failed for {dut_id}: {err}");
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({
+                    "error": "log_export_failed",
+                    "reason": sanitize_export_reason(&reason_dir, &err.to_string()),
+                }),
+            );
+        }
+        Err(join) => {
+            eprintln!("[mcp] log export worker failed for {dut_id}: {join}");
+            // The panic payload is intentionally not included: it is free-form
+            // text that could name local paths.
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({
+                    "error": "log_export_failed",
+                    "reason": if join.is_panic() { "export worker panicked" } else { "export worker was cancelled" },
+                }),
+            );
+        }
     };
     let content_type = if gzip {
         "application/gzip"
@@ -1387,14 +1539,489 @@ async fn handle_logs_export(
     if let Ok(val) = HeaderValue::from_str(&bundle.sha256) {
         hdrs.insert("x-duthub-sha256", val);
     }
+    if !bundle.skipped.is_empty() {
+        if let Ok(val) = HeaderValue::from_str(&bundle.skipped.len().to_string()) {
+            hdrs.insert("x-duthub-skipped-segments", val);
+        }
+        let first = &bundle.skipped[0];
+        let summary = format!("{}: {}", first.segment_id, first.reason);
+        let ascii = header_ascii(&summary);
+        if let Ok(val) = HeaderValue::from_str(&ascii) {
+            hdrs.insert("x-duthub-skipped-reason", val);
+        }
+    }
     response
 }
 
+/// One archived segment that could not be included in an export.
+pub(crate) struct ExportSkip {
+    pub(crate) segment_id: String,
+    /// Sanitized failure summary: never contains local filesystem paths.
+    pub(crate) reason: String,
+}
+
+impl std::fmt::Debug for ExportSkip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExportSkip")
+            .field("segment_id", &self.segment_id)
+            .field("reason", &self.reason)
+            .finish_non_exhaustive()
+    }
+}
+
 pub(crate) struct ExportedLogBundle {
+    /// Segments actually included in `payload`.
     pub(crate) segment_count: usize,
+    /// Segments requested by the snapshot but skipped with a disclosed reason.
+    pub(crate) skipped: Vec<ExportSkip>,
     pub(crate) total_raw_bytes: u64,
     pub(crate) sha256: String,
     pub(crate) payload: Vec<u8>,
+}
+
+impl std::fmt::Debug for ExportedLogBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExportedLogBundle")
+            .field("segment_count", &self.segment_count)
+            .field("skipped", &self.skipped)
+            .field("total_raw_bytes", &self.total_raw_bytes)
+            .field("sha256", &self.sha256)
+            .field("payload_bytes", &self.payload.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Replace local filesystem locations in a failure summary so export
+/// diagnostics never disclose the host's directory layout to clients.
+fn sanitize_export_reason(log_dir: &std::path::Path, reason: &str) -> String {
+    let mut text = reason.to_owned();
+    for root in [
+        log_dir.to_path_buf(),
+        log_dir
+            .canonicalize()
+            .unwrap_or_else(|_| log_dir.to_path_buf()),
+    ] {
+        if let Some(marker) = root.to_str()
+            && !marker.is_empty()
+        {
+            text = text.replace(marker, "<duthub-data>");
+        }
+    }
+    scrub_windows_paths(&mut text);
+    text
+}
+
+/// Remove Windows absolute path runs (`C:\...`, `\\server\share\...`,
+/// `\\?\C:\...`) from free-form diagnostic text.
+fn scrub_windows_paths(text: &mut String) {
+    let bytes = text.as_bytes();
+    let mut cleaned = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let rest = &bytes[index..];
+        let start_len = if rest.starts_with(b"\\\\?\\") {
+            Some(4usize)
+        } else if rest.len() >= 3
+            && rest[0].is_ascii_alphabetic()
+            && rest[1] == b':'
+            && (rest[2] == b'\\' || rest[2] == b'/')
+        {
+            Some(3usize)
+        } else if rest.len() >= 3
+            && rest[0] == b'\\'
+            && rest[1] == b'\\'
+            && rest[2] != b'?'
+            && rest[2] != b'.'
+        {
+            Some(2usize)
+        } else {
+            None
+        };
+        if let Some(skip) = start_len {
+            // A UNC prefix must keep consuming until the share separator.
+            let mut cursor = skip;
+            if skip == 2 {
+                while cursor < rest.len() && rest[cursor] != b'\\' && rest[cursor] != b'/' {
+                    cursor += 1;
+                }
+                if cursor >= rest.len() || cursor == skip {
+                    // Not a UNC path run after all; fall through as normal text.
+                    cleaned.push(rest[0]);
+                    index += 1;
+                    continue;
+                }
+            }
+            while cursor < rest.len()
+                && !rest[cursor].is_ascii_whitespace()
+                && rest[cursor] != b'"'
+                && rest[cursor] != b'\''
+            {
+                cursor += 1;
+            }
+            cleaned.extend_from_slice(b"<path>");
+            index += cursor;
+        } else {
+            cleaned.push(rest[0]);
+            index += 1;
+        }
+    }
+    *text = String::from_utf8_lossy(&cleaned).into_owned();
+}
+
+/// Header values must be visible ASCII; non-ASCII segment labels degrade to
+/// placeholders instead of dropping the disclosure.
+fn header_ascii(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch.is_ascii() && !ch.is_control() {
+                ch
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
+/// Chunk size for streaming file downloads (256 KiB): O(1) memory for
+/// multi-gigabyte images while keeping per-chunk overhead low.
+const DOWNLOAD_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Outcome of parsing a `Range` header for one file.
+enum RangeOutcome {
+    /// No or syntactically invalid header: serve the whole file per RFC 9110.
+    Full,
+    /// `start`..=end (clamped to the file) served as 206.
+    Satisfiable { start: u64, length: u64 },
+    /// Well-formed but outside the file: 416 with `Content-Range: bytes */size`.
+    Unsatisfiable,
+}
+
+/// Parse a single-range `Range: bytes=...` header. Multiple ranges keep only
+/// the first (documented behavior); anything not matching `bytes=start-end`,
+/// `bytes=start-`, or `bytes=-suffix` falls back to a full 200 response.
+fn parse_byte_range(header: Option<&HeaderValue>, size: u64) -> RangeOutcome {
+    use RangeOutcome::{Full, Satisfiable, Unsatisfiable};
+    let Some(raw) = header else {
+        return Full;
+    };
+    let Ok(text) = raw.to_str() else {
+        return Full;
+    };
+    let Some(spec) = text.trim().strip_prefix("bytes=") else {
+        return Full;
+    };
+    let Some(part) = spec.split(',').next() else {
+        return Full;
+    };
+    let part = part.trim();
+    if let Some((start_text, end_text)) = part.split_once('-') {
+        if start_text.is_empty() {
+            // Suffix form `bytes=-N`: the final N bytes.
+            let Ok(suffix) = end_text.trim().parse::<u64>() else {
+                return Full;
+            };
+            if suffix == 0 || size == 0 {
+                return Unsatisfiable;
+            }
+            let start = size.saturating_sub(suffix);
+            Satisfiable {
+                start,
+                length: size - start,
+            }
+        } else {
+            let Ok(start) = start_text.trim().parse::<u64>() else {
+                return Full;
+            };
+            if start >= size {
+                return Unsatisfiable;
+            }
+            let end = end_text
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(size.saturating_sub(1))
+                .min(size.saturating_sub(1));
+            if end < start {
+                return Full;
+            }
+            Satisfiable {
+                start,
+                length: end - start + 1,
+            }
+        }
+    } else {
+        Full
+    }
+}
+
+/// `attachment; filename="..."` with an RFC 5987 `filename*` for non-ASCII
+/// segment names (Chinese category/file names are common in DUT artifacts).
+fn content_disposition(file_id: &str) -> String {
+    let name = file_id.rsplit('/').next().unwrap_or("download");
+    let ascii: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | '(' | ')' | ' ') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded: String = name
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'~') {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect();
+    format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+}
+
+/// Stream a DUT artifact with the same auth chain as the transfer routes:
+/// Host/Origin validation, forced Bearer, per-source failure limiting, DUT
+/// `read` authorization, and the `read_file` visibility rules (public
+/// filenames, plain dirs, ownership marker excluded). The body is streamed
+/// with O(1) memory; `Range` requests get single-segment 206 semantics with
+/// 416 for unsatisfiable ranges. Every response carries `X-Content-SHA256`
+/// (from the per-DUT hash manifest, computed and cached on first download)
+/// plus `Content-Length`, `Accept-Ranges`, and validators.
+async fn handle_file_download(
+    State(ctx): State<HttpTransferState>,
+    Path((dut_id, file_id)): Path<(String, String)>,
+    uri: Uri,
+    headers: HeaderMap,
+    extensions: Extensions,
+) -> Response {
+    if let Err(resp) = ctx.validate_host_and_origin(&uri, &headers) {
+        return *resp;
+    }
+    let principal =
+        match ctx.authenticate_request(&headers, extensions.get::<ConnectInfo<SocketAddr>>()) {
+            Ok(p) => p,
+            Err(resp) => return *resp,
+        };
+    if let Err(resp) = ctx.authorize_dut_action(&principal, &dut_id, DutAction::Read) {
+        ctx.audit_download(
+            &principal,
+            &dut_id,
+            AuditOutcome::Denied,
+            &format!("GET {file_id} denied by authorization"),
+        );
+        return *resp;
+    }
+    let (root, dut_name) = match ctx.resolve_dut_target(&dut_id) {
+        Ok(pair) => pair,
+        Err(resp) => return *resp,
+    };
+    if !duthub_core::dut_artifacts::is_public_file_id(&file_id) {
+        ctx.audit_download(
+            &principal,
+            &dut_id,
+            AuditOutcome::Denied,
+            &format!("GET {file_id} rejected: not a public file id"),
+        );
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "error": "invalid_file_id",
+                "hint": "fileId must come from dut_files; dot files and traversal segments are rejected."
+            }),
+        );
+    }
+    let opened = duthub_core::dut_artifacts::open_owned_file(&root, &dut_id, &dut_name, &file_id);
+    let (std_file, size, mtime_unix_ms) = match opened {
+        Ok(tuple) => tuple,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            ctx.audit_download(
+                &principal,
+                &dut_id,
+                AuditOutcome::Denied,
+                &format!("GET {file_id} not found"),
+            );
+            return json_error(
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "error": "file_not_found", "fileId": file_id }),
+            );
+        }
+        Err(err) => {
+            ctx.audit_download(
+                &principal,
+                &dut_id,
+                AuditOutcome::Denied,
+                &format!("GET {file_id} rejected: {}", err.kind()),
+            );
+            return json_error(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({ "error": "file_forbidden", "fileId": file_id }),
+            );
+        }
+    };
+
+    // Headers precede the streamed body, so the whole-file digest must be
+    // known before responding: manifest hits are free, everything else hashes
+    // once (streaming, O(1) memory) and is persisted for later requests.
+    let known_sha = duthub_core::dut_artifacts::lookup_file_hash(
+        &root,
+        &dut_id,
+        &dut_name,
+        &file_id,
+        size,
+        mtime_unix_ms,
+    );
+    let (std_file, sha256) = if let Some(sha) = known_sha {
+        (std_file, sha)
+    } else {
+        let hashed =
+            tokio::task::spawn_blocking(move || -> std::io::Result<(std::fs::File, String)> {
+                use std::io::{Read as _, Seek as _};
+                let mut file = std_file;
+                let mut hasher = Sha256::new();
+                let mut buffer = vec![0u8; DOWNLOAD_CHUNK_BYTES];
+                loop {
+                    let read = file.read(&mut buffer)?;
+                    if read == 0 {
+                        break;
+                    }
+                    hasher.update(&buffer[..read]);
+                }
+                let sha = duthub_core::util::hex_lower(&hasher.finalize());
+                file.seek(std::io::SeekFrom::Start(0))?;
+                Ok((file, sha))
+            })
+            .await;
+        match hashed {
+            Ok(Ok((file, sha))) => {
+                let recorded = duthub_core::dut_artifacts::record_file_hash(
+                    &root,
+                    &dut_id,
+                    &dut_name,
+                    &file_id,
+                    &sha,
+                    size,
+                    mtime_unix_ms,
+                );
+                if let Err(err) = recorded {
+                    eprintln!(
+                        "[mcp] file download hash cache failed for {dut_id}/{file_id}: {err}"
+                    );
+                }
+                (file, sha)
+            }
+            Ok(Err(err)) => {
+                ctx.audit_download(
+                    &principal,
+                    &dut_id,
+                    AuditOutcome::Denied,
+                    &format!("GET {file_id} unreadable while hashing"),
+                );
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "error": "file_unreadable", "detail": err.to_string() }),
+                );
+            }
+            Err(join) => {
+                eprintln!("[mcp] file download hash worker failed for {dut_id}: {join}");
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({
+                        "error": "download_failed",
+                        "reason": if join.is_panic() { "hash worker panicked" } else { "hash worker was cancelled" },
+                    }),
+                );
+            }
+        }
+    };
+
+    let range = headers.get(axum::http::header::RANGE);
+    let parsed_range = match parse_byte_range(range, size) {
+        RangeOutcome::Full => None,
+        RangeOutcome::Satisfiable { start, length } => Some((start, length)),
+        RangeOutcome::Unsatisfiable => {
+            ctx.audit_download(
+                &principal,
+                &dut_id,
+                AuditOutcome::Ok,
+                &format!("GET {file_id} range unsatisfiable (bytes={size})"),
+            );
+            let mut response = json_error(
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                serde_json::json!({
+                    "error": "range_not_satisfiable",
+                    "hint": format!("Valid ranges are bytes=0..={}", size.saturating_sub(1))
+                }),
+            );
+            if let Ok(val) = HeaderValue::from_str(&format!("bytes */{size}")) {
+                response.headers_mut().insert("content-range", val);
+            }
+            return response;
+        }
+    };
+    let (start, length) = parsed_range.unwrap_or((0, size));
+    let partial = parsed_range.is_some();
+    let mut response_body = std_file;
+    let _ = std::io::Seek::seek(&mut response_body, std::io::SeekFrom::Start(start));
+    let tokio_file = tokio::fs::File::from_std(response_body);
+    let limited = tokio::io::AsyncReadExt::take(tokio_file, length);
+    let stream = tokio_util::io::ReaderStream::with_capacity(limited, DOWNLOAD_CHUNK_BYTES);
+    let status = if partial {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    let mut response = (status, Body::from_stream(stream)).into_response();
+    let hdrs = response.headers_mut();
+    hdrs.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static(crate::server::mime_for_filename(&file_id)),
+    );
+    if let Ok(val) = HeaderValue::from_str(&length.to_string()) {
+        hdrs.insert(axum::http::header::CONTENT_LENGTH, val);
+    }
+    hdrs.insert(
+        axum::http::header::ACCEPT_RANGES,
+        HeaderValue::from_static("bytes"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&content_disposition(&file_id)) {
+        hdrs.insert(axum::http::header::CONTENT_DISPOSITION, val);
+    }
+    hdrs.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&sha256) {
+        hdrs.insert("x-content-sha256", val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&format!("\"{sha256}\"")) {
+        hdrs.insert(axum::http::header::ETAG, val);
+    }
+    if let Some(mtime_unix_ms) = mtime_unix_ms
+        && let Some(modified) =
+            std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(mtime_unix_ms))
+    {
+        let formatted = httpdate::fmt_http_date(modified);
+        if let Ok(val) = HeaderValue::from_str(&formatted) {
+            hdrs.insert(axum::http::header::LAST_MODIFIED, val);
+        }
+    }
+    if partial {
+        let end = start.saturating_add(length.saturating_sub(1));
+        if let Ok(val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{size}")) {
+            hdrs.insert(axum::http::header::CONTENT_RANGE, val);
+        }
+    }
+    ctx.audit_download(
+        &principal,
+        &dut_id,
+        AuditOutcome::Ok,
+        &format!(
+            "GET {file_id} bytes={length}/{size} sha256={sha256}{}",
+            if partial { " (range)" } else { "" }
+        ),
+    );
+    response
 }
 
 pub(crate) fn build_snapshot_log_export(
@@ -1405,30 +2032,70 @@ pub(crate) fn build_snapshot_log_export(
     strip_ansi: bool,
     gzip: bool,
 ) -> std::io::Result<ExportedLogBundle> {
-    let segments = duthub_core::log_archive::snapshot_segments(
+    let snapshot = duthub_core::log_archive::snapshot_segments_with_paths(
         log_dir,
         dut_id,
         since_segment_id,
         tail_segments,
     );
+    assemble_export(log_dir, &snapshot, strip_ansi, gzip, |entry| {
+        duthub_core::log_archive::read_segment_at(
+            log_dir,
+            dut_id,
+            &entry.segment.id,
+            &entry.path,
+            entry.segment.bytes,
+        )
+    })
+}
+
+/// Assemble the export payload from a fixed snapshot, skipping unreadable
+/// segments with a sanitized reason instead of failing the whole export.
+/// Fatal only when the snapshot is non-empty and every segment failed.
+fn assemble_export(
+    log_dir: &std::path::Path,
+    snapshot: &[duthub_core::log_archive::SnapshotSegment],
+    strip_ansi: bool,
+    gzip: bool,
+    read_one: impl Fn(&duthub_core::log_archive::SnapshotSegment) -> std::io::Result<Vec<u8>>,
+) -> std::io::Result<ExportedLogBundle> {
     let mut combined = Vec::new();
     let mut total_raw_bytes: u64 = 0;
-    for seg in &segments {
-        let raw =
-            duthub_core::log_archive::read_segment_bounded(log_dir, dut_id, &seg.id, seg.bytes)?;
-        total_raw_bytes = total_raw_bytes.saturating_add(u64::try_from(raw.len()).unwrap_or(0));
-        let header = format!("=== segment: {} ({} bytes) ===\n", seg.id, raw.len());
-        combined.extend_from_slice(header.as_bytes());
-        if strip_ansi {
-            let text = String::from_utf8_lossy(&raw);
-            let clean = crate::keys::strip_ansi_codes(&text);
-            combined.extend_from_slice(clean.as_bytes());
-        } else {
-            combined.extend_from_slice(&raw);
+    let mut skipped = Vec::new();
+    for entry in snapshot {
+        match read_one(entry) {
+            Ok(raw) => {
+                total_raw_bytes =
+                    total_raw_bytes.saturating_add(u64::try_from(raw.len()).unwrap_or(0));
+                let header = format!(
+                    "=== segment: {} ({} bytes) ===\n",
+                    entry.segment.id,
+                    raw.len()
+                );
+                combined.extend_from_slice(header.as_bytes());
+                if strip_ansi {
+                    let text = String::from_utf8_lossy(&raw);
+                    let clean = crate::keys::strip_ansi_codes(&text);
+                    combined.extend_from_slice(clean.as_bytes());
+                } else {
+                    combined.extend_from_slice(&raw);
+                }
+                if !combined.ends_with(b"\n") {
+                    combined.push(b'\n');
+                }
+            }
+            Err(err) => skipped.push(ExportSkip {
+                segment_id: entry.segment.id.clone(),
+                reason: sanitize_export_reason(log_dir, &err.to_string()),
+            }),
         }
-        if !combined.ends_with(b"\n") {
-            combined.push(b'\n');
-        }
+    }
+    if !snapshot.is_empty() && skipped.len() == snapshot.len() {
+        return Err(std::io::Error::other(format!(
+            "all {} segment(s) failed to read; first failure: {}",
+            snapshot.len(),
+            skipped[0].reason
+        )));
     }
     let payload = if gzip {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -1439,7 +2106,8 @@ pub(crate) fn build_snapshot_log_export(
     };
     let sha256 = duthub_core::util::hex_lower(&Sha256::digest(&payload));
     Ok(ExportedLogBundle {
-        segment_count: segments.len(),
+        segment_count: snapshot.len() - skipped.len(),
+        skipped,
         total_raw_bytes,
         sha256,
         payload,
@@ -1550,4 +2218,122 @@ fn json_response(status: StatusCode, body: serde_json::Value) -> Response {
 
 fn json_error(status: StatusCode, body: serde_json::Value) -> Response {
     json_response(status, body)
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+    use duthub_core::log_archive::{Segment, SnapshotSegment};
+
+    fn snapshot_entry(id: &str, bytes: u64) -> SnapshotSegment {
+        SnapshotSegment {
+            segment: Segment {
+                id: id.to_owned(),
+                bytes,
+                label: None,
+                mtime_unix_ms: None,
+            },
+            path: std::path::PathBuf::from(format!("/archive/{id}")),
+        }
+    }
+
+    fn reader_for<'a>(
+        failing: &'a [&'a str],
+        error: &'static str,
+    ) -> impl Fn(&SnapshotSegment) -> std::io::Result<Vec<u8>> + 'a {
+        move |entry: &SnapshotSegment| {
+            if failing.contains(&entry.segment.id.as_str()) {
+                return Err(std::io::Error::other(error));
+            }
+            Ok(format!("content of {}", entry.segment.id).into_bytes())
+        }
+    }
+
+    #[test]
+    fn unreadable_segments_are_skipped_with_a_reason_not_fatal() {
+        let log_dir = std::path::Path::new("/archive");
+        let snapshot = vec![snapshot_entry("a", 32), snapshot_entry("b", 32)];
+        let bundle = assemble_export(
+            log_dir,
+            &snapshot,
+            true,
+            false,
+            reader_for(&["b"], "os error 32"),
+        )
+        .expect("partial skips must not fail the export");
+        assert_eq!(
+            bundle.segment_count, 1,
+            "only the readable segment is included"
+        );
+        assert_eq!(bundle.skipped.len(), 1);
+        assert_eq!(bundle.skipped[0].segment_id, "b");
+        assert_eq!(bundle.skipped[0].reason, "os error 32");
+        let payload = String::from_utf8(bundle.payload).expect("payload is utf-8");
+        assert!(payload.contains("content of a"), "{payload}");
+        assert!(!payload.contains("content of b"), "{payload}");
+    }
+
+    #[test]
+    fn all_segments_failing_is_fatal_with_an_aggregated_reason() {
+        let log_dir = std::path::Path::new("/archive");
+        let snapshot = vec![snapshot_entry("a", 8), snapshot_entry("b", 8)];
+        let err = assemble_export(
+            log_dir,
+            &snapshot,
+            true,
+            false,
+            reader_for(&["a", "b"], "os error 5"),
+        )
+        .expect_err("every segment failing must surface an error");
+        assert!(
+            err.to_string().contains("all 2 segment(s) failed to read"),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("first failure: os error 5"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn empty_snapshot_exports_an_empty_payload() {
+        let log_dir = std::path::Path::new("/archive");
+        let bundle = assemble_export(log_dir, &[], true, false, reader_for(&[], "unused"))
+            .expect("empty archive is a valid empty export");
+        assert_eq!(bundle.segment_count, 0);
+        assert_eq!(bundle.skipped.len(), 0);
+        assert_eq!(bundle.payload.len(), 0);
+    }
+
+    #[test]
+    fn failure_reasons_never_disclose_local_paths() {
+        let work = tempfile::tempdir().expect("tempdir");
+        let log_dir = work.path().join("duthub-data");
+        let archive_reason = format!(
+            "open failed: {}\\logs\\Io Fixture\\dut-1.log and os error 2",
+            log_dir.display()
+        );
+        let cleaned = sanitize_export_reason(&log_dir, &archive_reason);
+        assert!(
+            !cleaned.contains(&work.path().display().to_string()),
+            "{cleaned}"
+        );
+        assert!(cleaned.contains("<duthub-data>"), "{cleaned}");
+
+        let drive = sanitize_export_reason(&log_dir, "reading C:\\Users\\secret\\evidence failed");
+        assert!(!drive.contains("C:\\Users"), "{drive}");
+        assert!(drive.contains("<path>"), "{drive}");
+
+        let unc = sanitize_export_reason(&log_dir, "reading \\\\nas\\share\\image.img failed");
+        assert!(!unc.contains("nas"), "{unc}");
+        assert!(unc.contains("<path>"), "{unc}");
+    }
+
+    #[test]
+    fn header_disclosure_degrades_non_ascii_to_placeholders() {
+        assert_eq!(
+            header_ascii("seg/中文-001.log: os error 32"),
+            "seg/??-001.log: os error 32"
+        );
+    }
 }

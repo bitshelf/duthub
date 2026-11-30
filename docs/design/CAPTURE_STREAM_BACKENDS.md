@@ -651,6 +651,8 @@ pub enum MediaOpArgs {
 | 审批 | 不进 `approval_request` 白名单（`server.rs:1244`），不需要控制租约 |
 | 审计 | `call_tool` 只记截断后的 `dutId`（`server.rs:1491-1497`）；`note` 不进审计 |
 
+> **实现注记（2026-11-28）**：同步点 ③ 已超额落地——`GRANT_ACTIONS` 现为 8 项（Read/Capture/SerialWrite/Reset/Power/Relay/Adb/Flash，`apps/desktop/src/pages/settings.rs:1065-1074`），远多于本文「当前是 `[(Read, "读")]`」的设计时快照；`DutAction::Capture` + `Unknown` 变体（`agent_access.rs:169`、`:174`）与加载期过滤（`agent_access.rs:135`、`:150`）均按本文落地。
+
 - `DutAction` 是 `#[serde(rename_all = "camelCase")]` 的 `Copy/Eq` 枚举（`agent_access.rs:124-134`），新增 `Capture` + `Unknown` 对既有配置向后兼容（旧文件不含这两个值），对 `tests/*` 的显式 `vec![DutAction::Read]` 无影响。
 - **签字状态：已签字（2026-11-24 用户指示 Agent 可控制截图与录屏）**——见 §8.3。代码按 grant 正常裁决，**不**加任何「代码里一律 UNAUTHORIZED」的屏蔽；默认 deny 仍保证未授予凭据无此能力。
 
@@ -965,6 +967,8 @@ fn sweep_recording_stops(&mut self) {
 | `docs/API_CONTRACT.md` + `docs/SECURITY.md` | **改** | 文档 |
 | `plan_badges.rs` / locale 的「13 个 Plan 工具」文案 | **不改** | `plan_badges.rs:82`/`:97` 钉住 |
 
+> **实现注记（2026-11-28）**：`McpState::media_op` 的落地签名为三参 `(dut_id, source, op) -> Option<OpReceiver>`（`crates/duthub-mcp/src/state.rs:322-329`），请求与接收端经 `MediaOpRequest::channel` 成对构造（`crates/duthub-core/src/media_op.rs:53-64`），与本表按整个 `MediaOpRequest` 传参的草案形状不同，以实现为准；默认实现仍为 `None` → `MEDIA_CAPTURE_UNAVAILABLE`，语义一致。
+
 ---
 
 ## 6. HDMI 浮窗与还原
@@ -1104,6 +1108,8 @@ impl FramePump {
 | 错误码 | 同上 | `MEDIA_*` 全集唯一、与 §5.7 表一致 |
 | 浮窗状态机 | `apps/desktop/tests/capture_ui_logic.rs`（新） | §6.2 转移表逐行；`Floating + SidePanelClosed/PanelSwitched` 不产生 `StopPreview`；`Floating + MainWindowClosing` 必须先 `CloseFloatWindow`；`Closing` 下无动作 |
 | 工具入参 | `crates/duthub-mcp/tests/media_ops.rs`（新） | `{"dutId":"d"}` → `op=None`；未知 `kind` → invalid；`recordStop` 缺 `recordingId` → invalid；`recordStart` 带 `seconds` → invalid（`deny_unknown_fields`）；`deny_unknown_fields` 拒其它未知键；无 `op` 的响应形状与今天一致 |
+
+> **实现注记（2026-11-28）**：本表「配置契约」行的测试落地文件名为 `crates/duthub-core/tests/capture_settings_roundtrip.rs`（非本文所写 `capture_idle_roundtrip.rs`）；`capture_backend_logic.rs`、`capture_ui_logic.rs` 与 `crates/duthub-mcp/tests/media_ops.rs` 均已按本表落地。
 
 > `effective_idle(Some(0))` 的期望值写死为 `DEFAULT_EPHEMERAL_IDLE_SECS`：`0` 是非法输入（非「1 秒」），钳制到默认比钳制到 1 秒更符合「手改配置后行为可预期」，测试按此断言。
 

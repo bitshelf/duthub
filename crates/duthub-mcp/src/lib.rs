@@ -23,6 +23,7 @@ pub mod probe;
 pub mod server;
 pub mod skill;
 pub mod snapshot;
+pub mod sse_event_store;
 pub mod state;
 pub mod transport;
 

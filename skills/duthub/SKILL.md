@@ -44,6 +44,7 @@ Never try to pass local Linux paths to `flash_update` or send multi-GB images ov
 
 - **Single-command streaming upload (`curl`)**: `PUT http://<HOST>:<PORT>/dut/<dutId>/image/<filename>` (supports `.img`, `.bin`, `.iso`, optional `X-Content-SHA256: <64-hex>`, optional `?overwrite=true`).
 - **Resumable high-speed upload (`ztus` or `curl` tus 1.0.0 — recommended for multi-GB images)**: `POST`/`HEAD`/`PATCH`/`DELETE http://<HOST>:<PORT>/dut/<dutId>/transfer` (supports `ztus` HTTP/2 `h2c` with large tuned flow-control windows and `Upload-Checksum: sha256 <hex>`).
+- **Streaming file download (`curl` — mirrored artifacts, screenshots, logs, anything `dut_files` lists)**: `GET http://<HOST>:<PORT>/dut/<dutId>/files/<fileId>` (requires `capabilities.read`; `<fileId>` is the `dut_files` id, e.g. `image/<name>.img`, percent-encode Chinese category segments). Supports single-range `Range: bytes=start-end|start-|-suffix` (206 + `Content-Range`, unsatisfiable → 416), streams with O(1) memory, and always returns `X-Content-SHA256` / `ETag` so multi-range reassembly can be verified.
 - **Concurrent upload & flashing**: You MAY upload a **different** image filename while another image is flashing (`dutState == "flashing"`). Uploading/overwriting the **same** `activeFlashFile` fails closed with `409 FILE_IN_USE`, and flashing a file whose upload is still in progress fails closed with `UPLOAD_IN_PROGRESS`.
 
 Always execute the full 8-step flash flow (exact copy-paste commands in [`references/recipes.md`](references/recipes.md)):
@@ -81,7 +82,7 @@ Always execute the full 8-step flash flow (exact copy-paste commands in [`refere
 | `serial_read` | `read` | ANSI-free cursor stream (`sinceSeq`, `limit`), newest chunks (`tail=1..=400`), VT100 screen (`mode="screen"`), or read-only wait (`waitFor`, `waitRegex`, `timeoutMs`). |
 | `log_export` | `read` | Snapshot-bounded bulk export of all/filtered archived log segments with SHA-256 (inline ≤256 KiB or single HTTP GET `downloadUrl` / `gzipDownloadUrl`). |
 | `log_segments` / `log_segment_read` | `read` | List and paginate individual persisted serial log segments. |
-| `dut_files` / `dut_file_read` | `read` | Browse and Base64-read DUT folder files; `category`: `image` (includes `image/`, `images/data/`, and root `.img`/`.bin`/`.iso`), `TEST`, `压力&老化`, `串口日志`, `misc`, `feedback`. |
+| `dut_files` / `dut_file_read` | `read` | Browse and Base64-read DUT folder files; `category`: `image` (includes `image/`, `images/data/`, and root `.img`/`.bin`/`.iso`), `TEST`, `压力&老化`, `串口日志`, `misc`, `feedback`. Each listing entry carries `sha256` once known (upload or first download) plus `mtimeUnixMs`; large files download via `GET /dut/<dutId>/files/<fileId>` (Bearer, Range-capable streaming). |
 | `adb_list_devices` | `read` | List online ADB devices bound to authorized DUTs. |
 | `media_streams` | `read` / `capture` | Query HDMI/camera streams; `op`: `snapshot` (PNG), `recordStart`, `recordStop`. |
 | `skill_export` | `read` | Return this `SKILL.md` text with live endpoint and actual credential permissions. |

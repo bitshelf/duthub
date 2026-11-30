@@ -313,7 +313,7 @@ impl Workbench {
 
     /// First, save the configuration in the atomic format. Then, configure the runtime parameters.
     /// If writing to disk fails, the submitted configuration will be restored.
-    pub(super) fn sync_agent_access(&mut self) -> bool {
+    pub(crate) fn sync_agent_access(&mut self) -> bool {
         if let Err(err) = store::save_settings_secured(&self.data_dir, &self.settings) {
             self.settings.agent_access = self.access_runtime.settings();
             self.notify_toast(i18n::message(

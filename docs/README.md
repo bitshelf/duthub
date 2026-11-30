@@ -3,6 +3,7 @@
 ## 当前行为
 
 - [架构](ARCHITECTURE.md)、[数据模型](DATA_MODEL.md)、[MCP 与 A2A 契约](API_CONTRACT.md)、[安全边界](SECURITY.md)
+- [Renovate 双周 crate 升级与跨版本编译](RENOVATE.md)
 - [工程参考](reference/PROJECT_REFERENCES.md)
 - [配置示例](examples/)、[界面对照规格](ui-spec/)
 

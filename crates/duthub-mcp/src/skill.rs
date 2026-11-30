@@ -61,6 +61,49 @@ pub fn skill_for_endpoint_localized(
     }
 }
 
+pub(crate) const ENTRY_URI: &str = "skill://duthub/SKILL.md";
+
+pub(crate) fn published_files(
+    endpoint: Option<SocketAddr>,
+    locale: crate::i18n::McpLocale,
+) -> Vec<(String, String)> {
+    let mut files = vec![(
+        ENTRY_URI.to_owned(),
+        skill_for_endpoint_localized(endpoint, locale),
+    )];
+    files.extend(SKILL_REFERENCES.iter().map(|(name, content)| {
+        (
+            format!("skill://duthub/references/{name}"),
+            content.replace("\r\n", "\n"),
+        )
+    }));
+    files
+}
+
+pub(crate) fn manifest(files: &[(String, String)]) -> Result<rmcp::model::Skill, rmcp::ErrorData> {
+    use rmcp::model::{Skill, SkillResource, SkillResources};
+    let frontmatter = files
+        .first()
+        .and_then(|(_, text)| text.strip_prefix("---\n"))
+        .and_then(|text| text.split_once("\n---\n"))
+        .map(|(header, _)| header)
+        .ok_or_else(|| {
+            rmcp::ErrorData::internal_error("Missing embedded skill frontmatter", None)
+        })?;
+    let frontmatter = yaml_serde::from_str(frontmatter)
+        .map_err(|_| rmcp::ErrorData::internal_error("Invalid embedded skill frontmatter", None))?;
+    Ok(Skill::new(
+        ENTRY_URI,
+        frontmatter,
+        SkillResources::Files(
+            files
+                .iter()
+                .map(|(uri, text)| SkillResource::from_bytes(uri, text.as_bytes()))
+                .collect(),
+        ),
+    ))
+}
+
 fn generate_for_endpoint(http_endpoint: &str) -> String {
     SKILL_MD_TEMPLATE
         .replace("\r\n", "\n")

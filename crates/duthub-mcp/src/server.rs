@@ -11,6 +11,8 @@
 //!
 //! Return authorization, lease, and approval failures as coded tool errors.
 
+pub(crate) mod workflows;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -376,6 +378,13 @@ const MAX_LEASE_WAIT_MS: u64 = 120_000;
 const DEFAULT_SCOPED_LEASE_WAIT_MS: u64 = 5_000;
 const MAX_SCOPED_LEASE_WAIT_MS: u64 = 60_000;
 const MAX_CONCURRENT_LEASE_WAITS: usize = 16;
+/// Default whole-file `resources/read` limit, matching the historical
+/// hard-coded 4 MiB cap (`agentAccess.maxBinaryResourceBytes` overrides it).
+const DEFAULT_MAX_BINARY_RESOURCE_BYTES: u64 =
+    duthub_core::agent_access::DEFAULT_MAX_BINARY_RESOURCE_BYTES;
+/// Server-side hard cap for the configurable limit (whole-file reads are
+/// buffered in memory; see `with_max_binary_resource_bytes`).
+const MAX_BINARY_RESOURCE_BYTES_CAP: u64 = duthub_core::agent_access::MAX_BINARY_RESOURCE_BYTES_CAP;
 
 /// Client-side ceilings for one `media_streams` op. Each is a bound on a
 /// single tool call, never on a recording: `recordStart` and `recordStop` are
@@ -638,6 +647,7 @@ fn media_recording_json(recording: RecordingHandle) -> serde_json::Value {
 /// Its snapshot implementation rejects writes.
 #[derive(Clone)]
 pub struct McpServerCore {
+    pub(crate) workflows: Arc<workflows::Workflows>,
     state: Arc<dyn McpState>,
     access: Option<Arc<AccessContext>>,
     /// Address advertised in the generated skill for this listener.
@@ -652,6 +662,10 @@ pub struct McpServerCore {
     /// `tools/list` and keeps it out of the dispatch table, so the visible
     /// surface equals the usable surface.
     notifier: Option<Arc<dyn UserNotifier>>,
+    /// Whole-file `resources/read` size limit in bytes (default 4 MiB,
+    /// configurable via `agentAccess.maxBinaryResourceBytes`, hard-capped
+    /// server-side). Large files should use the streaming HTTP download route.
+    max_binary_resource_bytes: u64,
     adb_discovery: Arc<tokio::sync::Semaphore>,
     lease_waits: Arc<tokio::sync::Semaphore>,
     write_receipts: Arc<Mutex<HashMap<WriteReceiptKey, WriteReceipt>>>,
@@ -674,10 +688,12 @@ impl McpServerCore {
         Self {
             state,
             access,
+            workflows: Arc::default(),
             listener_endpoint: None,
             listener_dut: None,
             evidence_scope: false,
             notifier: None,
+            max_binary_resource_bytes: DEFAULT_MAX_BINARY_RESOURCE_BYTES,
             adb_discovery: Arc::new(tokio::sync::Semaphore::new(1)),
             lease_waits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_LEASE_WAITS)),
             write_receipts: Arc::default(),
@@ -711,6 +727,19 @@ impl McpServerCore {
     #[must_use]
     pub fn with_user_notifier(mut self, notifier: Option<Arc<dyn UserNotifier>>) -> Self {
         self.notifier = notifier;
+        self
+    }
+
+    /// Configure the whole-file `resources/read` size limit. `0` restores the
+    /// default; values beyond [`MAX_BINARY_RESOURCE_BYTES_CAP`] are clamped
+    /// because whole-file reads accumulate the file in memory.
+    #[must_use]
+    pub fn with_max_binary_resource_bytes(mut self, limit: u64) -> Self {
+        self.max_binary_resource_bytes = if limit == 0 {
+            DEFAULT_MAX_BINARY_RESOURCE_BYTES
+        } else {
+            limit.min(MAX_BINARY_RESOURCE_BYTES_CAP)
+        };
         self
     }
 
@@ -1726,9 +1755,11 @@ impl McpServerCore {
             "protocols": ["http-put-stream", "tus-1.0.0"],
             "putUrlTemplate": format!("{base_url}/dut/{dut_id_ref}/image/<filename>"),
             "tusEndpoint": format!("{base_url}/dut/{dut_id_ref}/transfer"),
+            "downloadUrlTemplate": format!("{base_url}/dut/{dut_id_ref}/files/<fileId>"),
             "allowedExtensions": [".img", ".bin", ".iso"],
             "maxBytes": crate::http_transfer::MAX_IMAGE_UPLOAD_BYTES,
             "canUpload": can_flash,
+            "canDownload": can_action(DutAction::Read),
             "concurrentWithFlash": true,
             "clients": ["curl", "ztus"],
         });
@@ -2015,13 +2046,9 @@ impl McpServerCore {
 
     #[tool(
         name = "log_export",
-        description = "一次性导出 DUT 全部或指定范围的归档串口日志快照（固定各段快照边界、默认剥离 ANSI 高亮、返回 SHA-256 与 HTTP 单次下载链接，免去逐段分页 RPC）。小日志（<=256 KiB）直接内联返回，大日志通过 downloadUrl / gzipDownloadUrl 一步拉取。"
+        description = "一次性导出 DUT 全部或指定范围的归档串口日志快照（固定各段快照边界、默认剥离 ANSI 高亮、返回 SHA-256 与 HTTP 单次下载链接，免去逐段分页 RPC）。小日志（<=256 KiB）直接内联返回，大日志通过 downloadUrl / gzipDownloadUrl 一步拉取。无法读取的段会被跳过并在 skippedSegments 中披露原因。"
     )]
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "required by rmcp #[tool] extractor signature"
-    )]
-    fn log_export(
+    async fn log_export(
         &self,
         Parameters(args): Parameters<LogExportArgs>,
         principal: CurrentPrincipal,
@@ -2034,14 +2061,23 @@ impl McpServerCore {
             .log_archive_dir()
             .ok_or_else(|| state_err("Log archive unavailable"))?;
         let strip_ansi = args.strip_ansi.unwrap_or(true);
-        let bundle = crate::http_transfer::build_snapshot_log_export(
-            &dir,
-            &args.dut_id,
-            args.since_segment_id.as_deref(),
-            args.tail_segments,
-            strip_ansi,
-            false,
-        )
+        let dut_id = args.dut_id.clone();
+        let since = args.since_segment_id.clone();
+        let tail = args.tail_segments;
+        // Export walks the whole archive tree with blocking file I/O; keep it
+        // off the async workers per the workspace concurrency convention.
+        let bundle = tokio::task::spawn_blocking(move || {
+            crate::http_transfer::build_snapshot_log_export(
+                &dir,
+                &dut_id,
+                since.as_deref(),
+                tail,
+                strip_ansi,
+                false,
+            )
+        })
+        .await
+        .map_err(|join| state_err(&format!("log export worker failed: {join}")))?
         .map_err(|err| state_err(&err.to_string()))?;
         let base_url = self.listener_endpoint.map_or_else(
             || "http://127.0.0.1:8797".into(),
@@ -2089,6 +2125,22 @@ impl McpServerCore {
             "downloadUrl": download_url,
             "gzipDownloadUrl": gzip_url,
         });
+        if !bundle.skipped.is_empty() {
+            // Disclose segments that were requested but could not be read so a
+            // partial export is never mistaken for a complete one.
+            payload["skippedSegments"] = serde_json::json!(bundle.skipped.len());
+            payload["skippedSegmentsDetail"] = serde_json::json!(
+                bundle
+                    .skipped
+                    .iter()
+                    .take(10)
+                    .map(|skip| serde_json::json!({
+                        "segmentId": skip.segment_id,
+                        "reason": skip.reason,
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        }
         if include_inline {
             payload["inlineText"] = serde_json::json!(String::from_utf8_lossy(&bundle.payload));
         } else {
@@ -4355,6 +4407,82 @@ static PLAN_ROUTER_WITH_NOTIFY: LazyLock<ToolRouter<McpServerCore>> = LazyLock::
 
 #[tool_handler(router = PLAN_ROUTER)]
 impl ServerHandler for McpServerCore {
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "required by rmcp ServerHandler trait signature"
+    )]
+    async fn get_task(
+        &self,
+        request: rmcp::model::GetTaskParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::GetTaskResult, rmcp::ErrorData> {
+        let manager = self.manager(&request.task_id, &context)?;
+        Ok(rmcp::model::GetTaskResult::new(
+            manager.get_task(&request.task_id)?,
+        ))
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "required by rmcp ServerHandler trait signature"
+    )]
+    async fn update_task(
+        &self,
+        request: rmcp::model::UpdateTaskParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<(), rmcp::ErrorData> {
+        let manager = self.manager(&request.task_id, &context)?;
+        manager.update_task(&request.task_id, request.input_responses)
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "required by rmcp ServerHandler trait signature"
+    )]
+    async fn cancel_task(
+        &self,
+        request: rmcp::model::CancelTaskParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<(), rmcp::ErrorData> {
+        let manager = self.manager(&request.task_id, &context)?;
+        manager.cancel_task(&request.task_id)
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "required by rmcp ServerHandler trait signature"
+    )]
+    async fn list_skills(
+        &self,
+        _: Option<rmcp::model::PaginatedRequestParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListSkillsResult, rmcp::ErrorData> {
+        self.authorize_any_read(&self.resolve_principal(&context)?)?;
+        let files = crate::skill::published_files(self.listener_endpoint, self.state.locale());
+        Ok(rmcp::model::ListSkillsResult::with_all_items(vec![
+            crate::skill::manifest(&files)?,
+        ]))
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "required by rmcp ServerHandler trait signature"
+    )]
+    async fn get_skill(
+        &self,
+        request: rmcp::model::GetSkillRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::GetSkillResult, rmcp::ErrorData> {
+        self.authorize_any_read(&self.resolve_principal(&context)?)?;
+        if request.uri != crate::skill::ENTRY_URI {
+            return Err(rmcp::ErrorData::invalid_params("Unknown skill", None));
+        }
+        let files = crate::skill::published_files(self.listener_endpoint, self.state.locale());
+        Ok(rmcp::model::GetSkillResult::new(crate::skill::manifest(
+            &files,
+        )?))
+    }
+
     /// Static route table for this instance: `PLAN_ROUTER_WITH_NOTIFY` when a
     /// notifier is attached, `PLAN_ROUTER` otherwise.
     #[expect(
@@ -4369,7 +4497,7 @@ impl ServerHandler for McpServerCore {
         let supports_cache_hints = context
             .protocol_version()
             .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
-        let tools = if self.evidence_scope {
+        let mut tools: Vec<_> = if self.evidence_scope {
             self.routes()
                 .list_all()
                 .into_iter()
@@ -4378,6 +4506,11 @@ impl ServerHandler for McpServerCore {
         } else {
             self.routes().list_all()
         };
+        tools.extend(
+            [workflows::LOG, workflows::FIRMWARE]
+                .into_iter()
+                .filter_map(|name| self.negotiated_tool(name, &context)),
+        );
         let mut result = rmcp::model::ListToolsResult::with_all_items(tools);
         result.ttl_ms = supports_cache_hints.then_some(0);
         result.cache_scope = supports_cache_hints.then_some(rmcp::model::CacheScope::Public);
@@ -4388,7 +4521,8 @@ impl ServerHandler for McpServerCore {
         if self.evidence_scope && !EVIDENCE_TOOL_NAMES.contains(&name) {
             return None;
         }
-        self.routes().get(name).cloned()
+        self.workflow_tool(name)
+            .or_else(|| self.routes().get(name).cloned())
     }
 
     async fn call_tool(
@@ -4409,6 +4543,8 @@ impl ServerHandler for McpServerCore {
         let router = self.routes();
         let result = if self.evidence_scope && !EVIDENCE_TOOL_NAMES.contains(&tool_name.as_str()) {
             Err(evidence_scope_error(&tool_name))
+        } else if self.workflow_enabled(&tool_name) {
+            self.prepare_workflow(request, &context).await
         } else if router.has_route(&tool_name) {
             router
                 .call(ToolCallContext::new(self, request, context))
@@ -4457,7 +4593,10 @@ impl ServerHandler for McpServerCore {
     ) -> Result<rmcp::model::ListResourcesResult, rmcp::ErrorData> {
         let principal = self.resolve_principal(&context)?;
         self.authorize_any_read(&principal)?;
-        let mut resources = Vec::new();
+        let mut resources = vec![
+            rmcp::model::Resource::new(crate::skill::ENTRY_URI, "duthub")
+                .with_mime_type("text/markdown"),
+        ];
         for dut in self.authorized_duts(&principal) {
             resources.push(
                 rmcp::model::Resource::new(
@@ -4536,20 +4675,34 @@ impl ServerHandler for McpServerCore {
         ))
     }
 
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "required by rmcp ServerHandler trait signature"
-    )]
     async fn read_resource(
         &self,
         request: rmcp::model::ReadResourceRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ReadResourceResponse, rmcp::ErrorData> {
+        // Whole-file binary reads use the configurable `max_binary_resource_bytes`
+        // field (default 4 MiB); text resources keep their fixed 256 KiB budget.
         const MAX_TEXT_RESOURCE_BYTES: usize = 256 * 1024;
-        const MAX_BINARY_RESOURCE_BYTES: usize = 4 * 1024 * 1024;
 
         let principal = self.resolve_principal(&context)?;
         let uri = request.uri;
+        if uri.starts_with("duthub://evidence/") {
+            return self.read_export(&uri, &principal).await;
+        }
+        if uri.starts_with("skill://") {
+            self.authorize_any_read(&principal)?;
+            let (_, text) =
+                crate::skill::published_files(self.listener_endpoint, self.state.locale())
+                    .into_iter()
+                    .find(|(name, _)| name == &uri)
+                    .ok_or_else(|| {
+                        rmcp::ErrorData::resource_not_found("Unknown skill resource", None)
+                    })?;
+            return Ok(rmcp::model::ReadResourceResult::new(vec![
+                rmcp::model::ResourceContents::text(text, uri).with_mime_type("text/markdown"),
+            ])
+            .into());
+        }
         let Some(rest) = uri.strip_prefix("duthub://dut/") else {
             return Err(rmcp::ErrorData::invalid_params(
                 "URI must start with duthub://dut/{dutId}/...",
@@ -4660,6 +4813,7 @@ impl ServerHandler for McpServerCore {
                 .ok_or_else(|| state_err("DUT not found"))?;
             let mut all = Vec::new();
             let mut offset = 0u64;
+            let limit_bytes = usize::try_from(self.max_binary_resource_bytes).unwrap_or(usize::MAX);
             loop {
                 let (chunk, next, eof) = duthub_core::dut_artifacts::read_file(
                     &root,
@@ -4669,9 +4823,11 @@ impl ServerHandler for McpServerCore {
                     offset,
                 )
                 .map_err(|err| state_err(&err.to_string()))?;
-                if all.len() + chunk.len() > MAX_BINARY_RESOURCE_BYTES {
+                if all.len() + chunk.len() > limit_bytes {
                     return Err(rmcp::ErrorData::invalid_params(
-                        "File exceeds 4 MiB resource limit; use dut_file_read with offset pagination",
+                        format!(
+                            "File exceeds {limit_bytes}-byte resource limit; use dut_file_read                              with offset pagination or GET /dut/{{dutId}}/files/{{fileId}}                              for streaming download"
+                        ),
                         Some(serde_json::json!({ "code": "RESOURCE_TOO_LARGE" })),
                     ));
                 }
@@ -4823,13 +4979,21 @@ Never attempt to access host paths outside duthub's DUT directory or execute Win
 
     fn get_info(&self) -> InitializeResult {
         let notify_scope = crate::i18n::notify_user_scope_note(self.state.locale());
-        InitializeResult::new(
-            rmcp::model::ServerCapabilities::builder()
-                .enable_tools()
-                .enable_resources()
-                .enable_prompts()
-                .build(),
-        )
+        let mut capabilities = rmcp::model::ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .enable_prompts()
+            .enable_tasks()
+            .enable_skills()
+            .build();
+        let extensions = capabilities.extensions.get_or_insert_with(Default::default);
+        if self.files_enabled() {
+            extensions.insert(
+                workflows::FILES.into(),
+                serde_json::Map::from_iter([("upload".into(), serde_json::json!({}))]),
+            );
+        }
+        InitializeResult::new(capabilities)
         .with_server_info(Implementation::new("duthub", env!("CARGO_PKG_VERSION")))
         .with_instructions(format!(
             "duthub MCP for remote Linux & local Agents (all JSON arguments use camelCase: dutId, sinceSeq, markLabel, triggerReset, fileId, remotePath). Do NOT assume local filesystem access to the Windows host — read all logs, screenshots, recordings, and DUT files strictly via MCP Tools or duthub:// Resources.\n\
@@ -4852,7 +5016,7 @@ SECURITY: File access is strictly confined inside duthub's work directory; host 
     }
 }
 
-fn mime_for_filename(name: &str) -> &'static str {
+pub(crate) fn mime_for_filename(name: &str) -> &'static str {
     let ext = std::path::Path::new(name)
         .extension()
         .and_then(std::ffi::OsStr::to_str)

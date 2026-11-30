@@ -751,6 +751,7 @@ pub(crate) fn agent_access_panel(
     let access = w.settings.agent_access.clone();
     let auth_on = w.access_runtime.enabled();
     let lan_access = access.lan_access;
+    let file_uploads = access.experimental_file_uploads;
     let lan_ip = detected_lan_ip(w);
     let port_value = w.input_value(In::AgentAccessPort);
     let ttl_value = w.input_value(In::AgentAccessTtl);
@@ -844,6 +845,19 @@ pub(crate) fn agent_access_panel(
             this.toggle_agent_lan_access();
             cx.notify();
         })),
+        p,
+    ));
+    body = body.child(setting_row(
+        crate::i18n::label("mcpExperimentalFiles"),
+        "",
+        toggle("aa-experimental-files", file_uploads, p).on_click(cx.listener(
+            |this, _ev, _win, cx| {
+                this.settings.agent_access.experimental_file_uploads =
+                    !this.settings.agent_access.experimental_file_uploads;
+                this.sync_agent_access();
+                cx.notify();
+            },
+        )),
         p,
     ));
     if lan_access {

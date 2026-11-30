@@ -151,6 +151,7 @@
   "agentStatusStopping": "Stopping…",
   "agentStatusStopped": "Stopped",
   "agentStatusFailed": "Failed",
+  "mcpExperimentalFiles": "Experimental MCP file transfers (loopback)",
   "mcpLanAccess": "Allow LAN access",
   "mcpLanPlaintextWarning": "⚠ LAN access uses plain HTTP: bearer tokens and DUT data travel over the network. Enable only on a trusted LAN and restrict the port with a firewall.",
   "mcpLanAddress": "LAN address",

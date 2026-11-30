@@ -142,8 +142,12 @@ async fn limit_mcp_request_body(
                     .headers
                     .insert(axum::http::header::CONTENT_LENGTH, length);
             }
-            next.run(axum::http::Request::from_parts(parts, Body::from(bytes)))
-                .await
+            let reply = crate::server::workflows::UploadReply::for_headers(&parts.headers);
+            parts.extensions.insert(reply.clone());
+            let response = next
+                .run(axum::http::Request::from_parts(parts, Body::from(bytes)))
+                .await;
+            reply.finish(response).await
         }
         Err(_) => (
             axum::http::StatusCode::PAYLOAD_TOO_LARGE,
@@ -217,10 +221,15 @@ fn http_router_for_listener(
     let core = McpServerCore::new(state.clone(), access.clone())
         .with_listener_endpoint(endpoint)
         .with_listener_dut_arc(listener_dut.clone())
-        .with_user_notifier(notifier);
+        .with_user_notifier(notifier)
+        .with_max_binary_resource_bytes(access.as_ref().map_or(
+            duthub_core::agent_access::DEFAULT_MAX_BINARY_RESOURCE_BYTES,
+            |ctx| ctx.auth.settings().max_binary_resource_bytes,
+        ));
+    let workflows = core.workflows.clone();
     let service = StreamableHttpService::new(
         move || Ok(core.clone()),
-        Arc::new(LocalSessionManager::default()),
+        Arc::new(http_session_manager()),
         StreamableHttpServerConfig::default()
             .with_allowed_hosts(allowed_hosts.clone())
             .enforce_origin_validation()
@@ -245,7 +254,27 @@ fn http_router_for_listener(
         listener_dut,
         allowed_hosts,
     );
-    crate::http_transfer::mount_transfer_routes(mcp_router, transfer_state)
+    crate::http_transfer::mount_transfer_routes(mcp_router, transfer_state, workflows)
+}
+
+/// Retention window for SSE events a client can replay after reconnecting
+/// with `Last-Event-ID` (SEP-1699). Covers a client that abandons a POST
+/// stream mid-response and resumes well after its own request timeout.
+const SSE_EVENT_RETENTION: Duration = Duration::from_secs(600);
+
+/// Total retained SSE event bytes per HTTP listener (16 MiB), sized so dozens
+/// of large (~100 KiB) IO-tool responses stay replayable simultaneously.
+const SSE_EVENT_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Build the Streamable HTTP session manager for one listener.
+///
+/// Every listener gets its own bounded SSE event store so a client whose POST
+/// connection dropped mid-response can recover the generated response via
+/// `Last-Event-ID` resume instead of hanging until its own timeout.
+pub(crate) fn http_session_manager() -> LocalSessionManager {
+    LocalSessionManager::default().with_event_store(Arc::new(
+        crate::sse_event_store::BoundedSseEventStore::new(SSE_EVENT_RETENTION, SSE_EVENT_MAX_BYTES),
+    ))
 }
 
 /// Own a live HTTP listener.
@@ -365,8 +394,16 @@ pub fn spawn_http_listener_loopback(
 }
 
 fn build_http_runtime() -> Result<tokio::runtime::Runtime, String> {
+    // SSE streaming plus per-request handler tasks share one runtime per
+    // listener; scale workers with the CPU instead of a fixed small pool so
+    // concurrent bursts cannot starve response delivery.
+    const MIN_HTTP_WORKER_THREADS: usize = 4;
+    const MAX_HTTP_WORKER_THREADS: usize = 8;
+    let workers = std::thread::available_parallelism()
+        .map_or(MIN_HTTP_WORKER_THREADS, std::num::NonZero::get)
+        .clamp(MIN_HTTP_WORKER_THREADS, MAX_HTTP_WORKER_THREADS);
     tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
+        .worker_threads(workers)
         .enable_all()
         .build()
         .map_err(|e| format!("MCP runtime 启动失败: {e}"))
@@ -668,6 +705,21 @@ pub fn allowed_hosts_for_listener(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_session_manager_attaches_resume_event_store() {
+        use rmcp::transport::streamable_http_server::SessionManager as _;
+        assert!(
+            http_session_manager().event_store().is_some(),
+            "every HTTP listener must let a client recover a missed POST \
+             response via Last-Event-ID resume"
+        );
+        assert!(
+            SSE_EVENT_RETENTION >= Duration::from_secs(300),
+            "the resume window must outlast a client request timeout plus a \
+             retry, not just rmcp's short completed-channel cache TTL"
+        );
+    }
 
     #[test]
     fn non_loopback_binding_requires_auth() {
