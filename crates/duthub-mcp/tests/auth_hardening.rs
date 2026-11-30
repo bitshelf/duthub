@@ -253,7 +253,7 @@ fn repeated_bad_tokens_trip_429_and_aggregate_auth_fail_audit() {
             event
                 .detail
                 .as_deref()
-                .is_some_and(|detail| detail.contains("rate_limited"))
+                .is_some_and(|detail| detail.contains("rate limited"))
         }),
         "the trip must be audited with an aggregated marker"
     );

@@ -311,10 +311,11 @@ async fn agent_card_is_minimal_public_discovery() {
         card["securitySchemes"]["duthub-bearer"]["httpAuthSecurityScheme"]["scheme"],
         json!("bearer")
     );
-    // Wire format is protojson-flavoured: [{"schemes": {"duthub-bearer": {"list": []}}}].
+    // Wire format is protojson-flavoured: an empty scope list omits "list"
+    // (a2a-lf >= 0.4.3), so the scheme object serializes as {}.
     assert_eq!(
-        card["securityRequirements"][0]["schemes"]["duthub-bearer"]["list"],
-        json!([])
+        card["securityRequirements"][0]["schemes"]["duthub-bearer"],
+        json!({})
     );
     assert_eq!(card["skills"].as_array().map(Vec::len), Some(5));
 

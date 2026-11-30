@@ -117,6 +117,7 @@ impl Workbench {
         let p = self.p;
         let options = gpui_kit::WindowOptions {
             window_bounds: Some(gpui_kit::WindowBounds::centered(
+                None,
                 gpui_kit::size(gpui_kit::px(960.), gpui_kit::px(600.)),
                 cx,
             )),

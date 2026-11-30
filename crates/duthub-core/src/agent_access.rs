@@ -357,7 +357,7 @@ pub fn token_fingerprint(token: &str) -> String {
 #[must_use]
 pub fn generate_token() -> String {
     let mut bytes = [0u8; 32];
-    getrandom::getrandom(&mut bytes).expect("OS CSPRNG is available");
+    getrandom::fill(&mut bytes).expect("OS CSPRNG is available");
     format!("dth-{}", B64.encode(bytes))
 }
 

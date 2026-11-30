@@ -66,7 +66,10 @@ impl Provider {
 pub fn model_provider_credential_id(id: &str, provider: Provider, base_url: &str) -> String {
     let destination = format!("{}\n{base_url}", provider.label());
     let fingerprint = Sha256::digest(destination.as_bytes());
-    format!("provider/{id}/{fingerprint:x}")
+    format!(
+        "provider/{id}/{}",
+        crate::util::hex_lower(fingerprint.as_slice())
+    )
 }
 
 #[cfg(test)]

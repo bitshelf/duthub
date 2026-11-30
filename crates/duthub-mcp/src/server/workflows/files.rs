@@ -180,8 +180,8 @@ impl Commit {
             // cannot smuggle different bytes past the declared digest.
             let mut file = std::fs::File::open(&temp_path).map_err(io_error)?;
             let mut hasher = Sha256::new();
-            let copied = std::io::copy(&mut file, &mut hasher).map_err(io_error)?;
-            let actual = format!("{:x}", hasher.finalize());
+            let copied = super::hash_file(&mut file, &mut hasher).map_err(io_error)?;
+            let actual = duthub_core::util::hex_lower(hasher.finalize().as_slice());
             if copied != bytes || actual != digest {
                 return Err(invalid("Staged upload changed before commit"));
             }
@@ -296,7 +296,7 @@ impl Workflows {
                 return (status, axum::Json(payload)).into_response();
             }
         };
-        let sha256 = format!("{:x}", hasher.finalize());
+        let sha256 = duthub_core::util::hex_lower(hasher.finalize().as_slice());
         let mismatch = if bytes == 0 {
             Some("Upload body must not be empty")
         } else if upload

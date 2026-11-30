@@ -10,7 +10,7 @@ description = "Tool download kernel: pinned-sha256 HTTP downloads, zip-safe extr
 workspace = true
 
 [dependencies]
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 reqwest = { workspace = true, features = ["rustls", "socks"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -19,7 +19,7 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
 tracing.workspace = true
-zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros", "net"] }

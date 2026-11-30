@@ -1,7 +1,10 @@
 //! Listener-owned MCP workflows and immutable evidence exports.
 mod files;
 use super::{AccessContext, DutAction, McpServerCore, Principal};
-use duthub_core::{dut_artifacts, log_archive, util::lock_unpoisoned};
+use duthub_core::{
+    dut_artifacts, log_archive,
+    util::{hex_lower, lock_unpoisoned},
+};
 pub(crate) use files::{FILES, UploadReply};
 use rmcp::{
     ErrorData, RoleServer,
@@ -43,6 +46,20 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|_| ErrorData::internal_error("Workflow worker stopped", None))?
+}
+
+/// Feed a whole file into a SHA-256 hasher without materializing it in memory.
+fn hash_file(file: &mut std::fs::File, hasher: &mut Sha256) -> std::io::Result<u64> {
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(total);
+        }
+        hasher.update(&buffer[..read]);
+        total = total.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+    }
 }
 
 #[derive(Clone)]
@@ -332,8 +349,8 @@ async fn run(
             dut_artifacts::validate_image_filename(&args.filename).map_err(io_error)?;
             let (mut file,size,_)=dut_artifacts::open_owned_file(&root,&args.dut_id,&name,&format!("image/{}",args.filename)).map_err(io_error)?;
             let mut hash=Sha256::new();
-            let bytes=std::io::copy(&mut file,&mut hash).map_err(io_error)?;
-            let sha256=format!("{:x}",hash.finalize());
+            let bytes=hash_file(&mut file,&mut hash).map_err(io_error)?;
+            let sha256=hex_lower(hash.finalize().as_slice());
             if bytes!=size || args.sha256.is_some_and(|v|!v.eq_ignore_ascii_case(&sha256)){
                 return Err(invalid("Image size or SHA-256 mismatch"));
             }
@@ -438,7 +455,7 @@ async fn logs(
         if exports.len()>=128{return Err(invalid("Export capacity reached"));}
         exports.insert(id.clone(),Arc::new(Export{file,size,grant}));
         store.schedule_cleanup(id.clone());
-        Ok(json!({"dutId":args.dut_id,"startSegment":selected.first().map(|s|&s.segment.id),"endSegment":selected.last().map(|s|&s.segment.id),"segmentCount":selected.len(),"bytes":size,"sha256":format!("{:x}",hash.finalize()),"preview":String::from_utf8_lossy(&preview),"resourceUri":format!("duthub://evidence/{id}"),"chunkBytes":262_144}))
+        Ok(json!({"dutId":args.dut_id,"startSegment":selected.first().map(|s|&s.segment.id),"endSegment":selected.last().map(|s|&s.segment.id),"segmentCount":selected.len(),"bytes":size,"sha256":hex_lower(hash.finalize().as_slice()),"preview":String::from_utf8_lossy(&preview),"resourceUri":format!("duthub://evidence/{id}"),"chunkBytes":262_144}))
     }).await?;
     Ok(result)
 }

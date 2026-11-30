@@ -36,17 +36,17 @@ duthub-flash = { path = "../../crates/duthub-flash" }
 duthub-mcp = { path = "../../crates/duthub-mcp" }
 duthub-sandbox = { path = "../../crates/duthub-sandbox" }
 duthub-tooldown = { path = "../../crates/duthub-tooldown" }
-futures-util = "0.3"
+futures-util = "0.3.34"
 gpui-kit.workspace = true
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 nucleo-matcher = "0.3.1"
 portable-pty = "0.9"
-raw-window-handle = "0.6"
+raw-window-handle = "0.6.2"
 fancy-regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-smallvec = "1"
-sys-locale = "0.3"
+smallvec = "1.16.6"
+sys-locale = "0.3.2"
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 tracing.workspace = true
 tracing-chrome.workspace = true
@@ -67,4 +67,4 @@ windows = { version = "0.62.2", features = [
 ] }
 
 [build-dependencies]
-winresource = "0.1"
+winresource = "0.1.34"
