@@ -1,0 +1,16 @@
+[package]
+name = "duthub-proto"
+description = "Pure transport-free IPC wire protocol types, DTOs, and NDJSON codec for duthubd clients"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+duthub-core = { path = "../duthub-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

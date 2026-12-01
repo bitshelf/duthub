@@ -1,0 +1,532 @@
+//! Pure transport-free wire protocol (`IPC_PROTO_VERSION = 1`) for `duthubd`
+//! and its thin clients (`apps/desktop`, `apps/duthub-tui`, `duthub-remote`).
+//!
+//! Strictly `#![forbid(unsafe_code)]`, zero `tokio`, and zero `gpui`.
+
+#![forbid(unsafe_code)]
+
+pub mod dto;
+
+use std::fmt;
+
+use duthub_core::alerts::{AlertItem, AlertSource};
+use duthub_core::ipc::EventEnvelope;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+
+/// Current NDJSON wire protocol version negotiated during `hello`.
+pub const IPC_PROTO_VERSION: u32 = 1;
+
+/// Maximum serialized UTF-8 byte length of a single NDJSON frame (1 MiB).
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Stable English wire error codes returned in [`IpcError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
+pub enum ErrorCode {
+    Unauthorized,
+    ProtoMismatch,
+    Conflict,
+    HoldBusy,
+    NotFound,
+    Denied,
+    Io,
+    Busy,
+    FrameTooLarge,
+    Unsupported,
+    InvalidParams,
+    Internal,
+}
+
+impl ErrorCode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unauthorized => "UNAUTHORIZED",
+            Self::ProtoMismatch => "PROTO_MISMATCH",
+            Self::Conflict => "CONFLICT",
+            Self::HoldBusy => "HOLD_BUSY",
+            Self::NotFound => "NOT_FOUND",
+            Self::Denied => "DENIED",
+            Self::Io => "IO",
+            Self::Busy => "BUSY",
+            Self::FrameTooLarge => "FRAME_TOO_LARGE",
+            Self::Unsupported => "UNSUPPORTED",
+            Self::InvalidParams => "INVALID_PARAMS",
+            Self::Internal => "INTERNAL",
+        }
+    }
+}
+
+/// Structured wire error returned by `duthubd` or codec validation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
+#[error("{code:?}: {message}")]
+#[serde(rename_all = "camelCase")]
+pub struct IpcError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl IpcError {
+    #[must_use]
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Unauthorized, message)
+    }
+
+    #[must_use]
+    pub fn proto_mismatch(got: u32) -> Self {
+        Self::new(
+            ErrorCode::ProtoMismatch,
+            format!("unsupported IPC protocol version {got} (expected {IPC_PROTO_VERSION})"),
+        )
+    }
+
+    #[must_use]
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Conflict, message)
+    }
+
+    #[must_use]
+    pub fn invalid_params(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidParams, message)
+    }
+
+    #[must_use]
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::NotFound, message)
+    }
+
+    #[must_use]
+    pub fn frame_too_large(bytes: usize) -> Self {
+        Self::new(
+            ErrorCode::FrameTooLarge,
+            format!("frame size {bytes} bytes exceeds limit of {MAX_FRAME_BYTES} bytes"),
+        )
+    }
+}
+
+/// Strongly-typed RPC method names supported by `duthubd`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum Method {
+    // Sessions & serial ports
+    #[serde(rename = "session.list")]
+    SessionList,
+    #[serde(rename = "session.open")]
+    SessionOpen,
+    #[serde(rename = "session.close")]
+    SessionClose,
+    #[serde(rename = "session.write")]
+    SessionWrite,
+    #[serde(rename = "session.resize")]
+    SessionResize,
+    #[serde(rename = "session.screen")]
+    SessionScreen,
+    #[serde(rename = "session.log_read")]
+    SessionLogRead,
+    #[serde(rename = "ports.list")]
+    PortsList,
+
+    // Configuration (single-writer with base_revision)
+    #[serde(rename = "config.get")]
+    ConfigGet,
+    #[serde(rename = "config.save_settings")]
+    ConfigSaveSettings,
+    #[serde(rename = "config.save_duts")]
+    ConfigSaveDuts,
+    #[serde(rename = "config.upsert_dut")]
+    ConfigUpsertDut,
+    #[serde(rename = "config.remove_dut")]
+    ConfigRemoveDut,
+    #[serde(rename = "config.set_dut_alerts")]
+    ConfigSetDutAlerts,
+    #[serde(rename = "config.save_agents")]
+    ConfigSaveAgents,
+    #[serde(rename = "config.save_bindings")]
+    ConfigSaveBindings,
+
+    // Hardware control & relay hold-to-test
+    #[serde(rename = "control.power")]
+    ControlPower,
+    #[serde(rename = "control.reset")]
+    ControlReset,
+    #[serde(rename = "control.power_key")]
+    ControlPowerKey,
+    #[serde(rename = "control.power_cycle")]
+    ControlPowerCycle,
+    #[serde(rename = "control.enter_maskrom")]
+    ControlEnterMaskrom,
+    #[serde(rename = "control.enter_loader")]
+    ControlEnterLoader,
+    #[serde(rename = "relay.status")]
+    RelayStatus,
+    #[serde(rename = "relay.test")]
+    RelayTest,
+    #[serde(rename = "relay.hold_start")]
+    RelayHoldStart,
+    #[serde(rename = "relay.hold_stop")]
+    RelayHoldStop,
+
+    // DutNode, OpenOCD, HID
+    #[serde(rename = "node.describe")]
+    NodeDescribe,
+    #[serde(rename = "node.run_recipe")]
+    NodeRunRecipe,
+    #[serde(rename = "openocd.exec")]
+    OpenOcdExec,
+    #[serde(rename = "hid.exec")]
+    HidExec,
+
+    // Agent host
+    #[serde(rename = "agent.session_list")]
+    AgentSessionList,
+    #[serde(rename = "agent.session_start")]
+    AgentSessionStart,
+    #[serde(rename = "agent.session_stop")]
+    AgentSessionStop,
+    #[serde(rename = "agent.prompt")]
+    AgentPrompt,
+    #[serde(rename = "agent.transcript")]
+    AgentTranscript,
+
+    // MCP & A2A
+    #[serde(rename = "mcp.status")]
+    McpStatus,
+    #[serde(rename = "mcp.export_config")]
+    McpExportConfig,
+    #[serde(rename = "a2a.status")]
+    A2aStatus,
+
+    // Leases, Media, ADB, Tools, Alerts
+    #[serde(rename = "lease.release_gui")]
+    LeaseReleaseGui,
+    #[serde(rename = "lease.resolve_inspection")]
+    LeaseResolveInspection,
+    #[serde(rename = "media.urls")]
+    MediaUrls,
+    #[serde(rename = "adb.list_devices")]
+    AdbListDevices,
+    #[serde(rename = "alert.pending")]
+    AlertPending,
+    #[serde(rename = "alert.ack")]
+    AlertAck,
+    #[serde(rename = "alert.suppress")]
+    AlertSuppress,
+    #[serde(rename = "alert.unsuppress")]
+    AlertUnsuppress,
+
+    // Daemon lifecycle
+    #[serde(rename = "daemon.ping")]
+    DaemonPing,
+    #[serde(rename = "daemon.status")]
+    DaemonStatus,
+    #[serde(rename = "daemon.shutdown")]
+    DaemonShutdown,
+}
+
+/// Frames sent from a thin client (or SSH bridge) to `duthubd`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ClientFrame {
+    /// Initial handshake frame authenticating the connection.
+    Hello {
+        v: u32,
+        client: String,
+        token: String,
+        #[serde(default)]
+        locale: String,
+        #[serde(default)]
+        features: Vec<String>,
+    },
+    /// RPC request frame correlated by client-chosen `id`.
+    #[serde(rename = "req")]
+    Request {
+        v: u32,
+        id: u64,
+        method: Method,
+        #[serde(default)]
+        params: Value,
+    },
+    /// Lightweight keepalive frame.
+    Ping { v: u32, id: u64 },
+}
+
+impl fmt::Debug for ClientFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hello {
+                v,
+                client,
+                token: _,
+                locale,
+                features,
+            } => f
+                .debug_struct("ClientFrame::Hello")
+                .field("v", v)
+                .field("client", client)
+                .field("token", &"[REDACTED]")
+                .field("locale", locale)
+                .field("features", features)
+                .finish(),
+            Self::Request {
+                v,
+                id,
+                method,
+                params,
+            } => f
+                .debug_struct("ClientFrame::Request")
+                .field("v", v)
+                .field("id", id)
+                .field("method", method)
+                .field("params_is_object", &params.is_object())
+                .finish(),
+            Self::Ping { v, id } => f
+                .debug_struct("ClientFrame::Ping")
+                .field("v", v)
+                .field("id", id)
+                .finish(),
+        }
+    }
+}
+
+/// Asynchronous server-pushed events carried in [`ServerFrame::Event`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", content = "data", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ServerEvent {
+    Serial(EventEnvelope),
+    ConfigChanged {
+        config_kind: String,
+        revision: u64,
+    },
+    Alert {
+        item: AlertItem,
+    },
+    AlertResolved {
+        dut_id: String,
+        source: AlertSource,
+    },
+    Agent {
+        dut_id: String,
+        status: String,
+        detail: String,
+    },
+    ToolProgress {
+        tool_id: String,
+        ok: bool,
+        message: String,
+    },
+    Lagged {
+        count: u64,
+    },
+    DaemonStopping,
+}
+
+/// Frames sent from `duthubd` to connected clients.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ServerFrame {
+    /// Handshake response carrying daemon identity, epoch, and capabilities.
+    Hello {
+        v: u32,
+        daemon: String,
+        epoch: u64,
+        proto: u32,
+        revision: u64,
+        #[serde(default)]
+        features: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<dto::HostRuntimeInfoDto>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending_alerts: Vec<AlertItem>,
+    },
+    /// Correlated RPC reply for a [`ClientFrame::Request`].
+    #[serde(rename = "res")]
+    Response {
+        v: u32,
+        id: u64,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<IpcError>,
+    },
+    /// Server-pushed asynchronous event with monotonic per-connection sequence.
+    Event {
+        v: u32,
+        seq: u64,
+        #[serde(flatten)]
+        event: ServerEvent,
+    },
+    /// Reply to [`ClientFrame::Ping`].
+    Pong { v: u32, id: u64, epoch: u64 },
+}
+
+impl ServerFrame {
+    /// Convenience constructor for a successful RPC response.
+    #[must_use]
+    pub fn ok(id: u64, result: Value) -> Self {
+        Self::Response {
+            v: IPC_PROTO_VERSION,
+            id,
+            ok: true,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    /// Convenience constructor for a failed RPC response.
+    #[must_use]
+    pub fn err(id: u64, error: IpcError) -> Self {
+        Self::Response {
+            v: IPC_PROTO_VERSION,
+            id,
+            ok: false,
+            result: None,
+            error: Some(error),
+        }
+    }
+}
+
+/// Encode one [`ClientFrame`] into a single NDJSON line (terminated by `\n`).
+pub fn encode_client_frame(frame: &ClientFrame) -> Result<String, IpcError> {
+    let mut line = serde_json::to_string(frame)
+        .map_err(|err| IpcError::new(ErrorCode::Internal, format!("encode failed: {err}")))?;
+    if line.len() + 1 > MAX_FRAME_BYTES {
+        return Err(IpcError::frame_too_large(line.len() + 1));
+    }
+    line.push('\n');
+    Ok(line)
+}
+
+/// Decode one NDJSON line into a validated [`ClientFrame`].
+pub fn decode_client_frame(line: &str) -> Result<ClientFrame, IpcError> {
+    if line.len() > MAX_FRAME_BYTES {
+        return Err(IpcError::frame_too_large(line.len()));
+    }
+    let frame: ClientFrame = serde_json::from_str(line.trim_end_matches(['\r', '\n']))
+        .map_err(|err| IpcError::invalid_params(format!("invalid client frame: {err}")))?;
+    let version = match &frame {
+        ClientFrame::Hello { v, .. }
+        | ClientFrame::Request { v, .. }
+        | ClientFrame::Ping { v, .. } => *v,
+    };
+    if version != IPC_PROTO_VERSION {
+        return Err(IpcError::proto_mismatch(version));
+    }
+    Ok(frame)
+}
+
+/// Encode one [`ServerFrame`] into a single NDJSON line (terminated by `\n`).
+pub fn encode_server_frame(frame: &ServerFrame) -> Result<String, IpcError> {
+    let mut line = serde_json::to_string(frame)
+        .map_err(|err| IpcError::new(ErrorCode::Internal, format!("encode failed: {err}")))?;
+    if line.len() + 1 > MAX_FRAME_BYTES {
+        return Err(IpcError::frame_too_large(line.len() + 1));
+    }
+    line.push('\n');
+    Ok(line)
+}
+
+/// Decode one NDJSON line into a validated [`ServerFrame`].
+pub fn decode_server_frame(line: &str) -> Result<ServerFrame, IpcError> {
+    if line.len() > MAX_FRAME_BYTES {
+        return Err(IpcError::frame_too_large(line.len()));
+    }
+    let frame: ServerFrame = serde_json::from_str(line.trim_end_matches(['\r', '\n']))
+        .map_err(|err| IpcError::invalid_params(format!("invalid server frame: {err}")))?;
+    let version = match &frame {
+        ServerFrame::Hello { v, .. }
+        | ServerFrame::Response { v, .. }
+        | ServerFrame::Event { v, .. }
+        | ServerFrame::Pong { v, .. } => *v,
+    };
+    if version != IPC_PROTO_VERSION {
+        return Err(IpcError::proto_mismatch(version));
+    }
+    Ok(frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn client_and_server_frames_roundtrip_ndjson() {
+        let hello = ClientFrame::Hello {
+            v: IPC_PROTO_VERSION,
+            client: "duthub-desktop/0.2.0".into(),
+            token: "secret-ipc-token-123".into(),
+            locale: "en-US".into(),
+            features: vec!["media_v1".into()],
+        };
+        let dbg = format!("{hello:?}");
+        assert!(
+            !dbg.contains("secret-ipc-token-123"),
+            "Debug output must redact IPC token: {dbg}"
+        );
+        let wire = encode_client_frame(&hello).expect("encode hello");
+        assert!(wire.ends_with('\n'));
+        assert_eq!(decode_client_frame(&wire).expect("decode hello"), hello);
+
+        let req = ClientFrame::Request {
+            v: IPC_PROTO_VERSION,
+            id: 42,
+            method: Method::NodeDescribe,
+            params: serde_json::json!({"dutId": "board-a"}),
+        };
+        let req_wire = encode_client_frame(&req).expect("encode req");
+        assert_eq!(decode_client_frame(&req_wire).expect("decode req"), req);
+
+        let reply = ServerFrame::ok(42, serde_json::json!({"ok": true}));
+        let reply_wire = encode_server_frame(&reply).expect("encode reply");
+        assert_eq!(
+            decode_server_frame(&reply_wire).expect("decode reply"),
+            reply
+        );
+    }
+
+    #[test]
+    fn rejects_protocol_mismatch_and_oversized_frames() {
+        let bad_ver = r#"{"v":99,"type":"ping","id":1}"#;
+        let err = decode_client_frame(bad_ver).expect_err("must reject v=99");
+        assert_eq!(err.code, ErrorCode::ProtoMismatch);
+
+        let huge = "a".repeat(MAX_FRAME_BYTES + 16);
+        let err = decode_client_frame(&huge).expect_err("must reject > 1 MiB");
+        assert_eq!(err.code, ErrorCode::FrameTooLarge);
+    }
+
+    #[test]
+    fn mcp_client_url_prefers_lan_ip_over_loopback() {
+        let lan = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 127));
+        assert_eq!(
+            dto::mcp_client_url(8798, Some(lan)),
+            "http://192.168.1.127:8798/mcp"
+        );
+        // Loopback/unspecified candidates fall back cleanly to 127.0.0.1.
+        assert_eq!(
+            dto::mcp_client_url(8798, Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED))),
+            "http://127.0.0.1:8798/mcp"
+        );
+        assert_eq!(dto::mcp_client_url(8798, None), "http://127.0.0.1:8798/mcp");
+
+        let snippet =
+            dto::mcp_client_config("duthub-board-a", "http://192.168.1.127:8798/mcp", "dth-tok");
+        assert!(snippet.contains("http://192.168.1.127:8798/mcp"));
+        assert!(snippet.contains("Bearer dth-tok"));
+    }
+}
