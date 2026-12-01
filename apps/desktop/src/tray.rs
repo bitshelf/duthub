@@ -6,7 +6,10 @@
 //! of the app talks to the small [`TrayBackend`] port (or the concrete
 //! [`TrayHandle`]) and never calls Win32 itself, which keeps the platform
 //! details (hidden top-level host window, `NOTIFYICON_VERSION_4` callbacks,
-//! `TrackPopupMenuEx` modal loop, `HICON` ownership) in one place.
+//! `TrackPopupMenuEx` modal loop, `HICON` ownership) in one place. The same
+//! port owns the one runtime window-level call, [`set_window_topmost`], which
+//! flips `WS_EX_TOPMOST` for the HDMI float window without changing its frame,
+//! resize behavior or taskbar entry.
 //!
 //! Two implementations sit behind the port:
 //!
@@ -150,6 +153,7 @@ pub trait TrayBackend {
     fn remove(&self);
 }
 
+pub use platform::set_window_topmost;
 #[cfg(windows)]
 pub use platform::{
     MENU_QUIT_ID, MENU_SHOW_ID, install_with_hwnd, menu_command_event, self_test_requested,
@@ -185,13 +189,14 @@ mod platform {
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
         DestroyWindow, DispatchMessageW, FLASHW_ALL, FLASHW_STOP, FLASHW_TIMERNOFG, FLASHWINFO,
         FlashWindowEx, GetCursorPos, GetMenuItemCount, GetMenuItemID, GetMessageW, HCURSOR, HICON,
-        HMENU, IsIconic, IsWindow, IsWindowVisible, KillTimer, MF_SEPARATOR, MF_STRING, MSG,
-        PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW,
-        SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-        SetForegroundWindow, SetTimer, ShowWindowAsync, SystemParametersInfoW, TPM_BOTTOMALIGN,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CONTEXTMENU,
-        WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
-        WNDCLASS_STYLES, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+        HMENU, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, KillTimer,
+        MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, PostThreadMessageW,
+        RegisterClassW, RegisterWindowMessageW, SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOW,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        SetForegroundWindow, SetTimer, SetWindowPos, ShowWindowAsync, SystemParametersInfoW,
+        TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage,
+        WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_QUIT, WM_RBUTTONUP,
+        WM_SETTINGCHANGE, WM_TIMER, WNDCLASS_STYLES, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::{BOOL, GUID, PCWSTR};
 
@@ -449,6 +454,41 @@ mod platform {
                 "unsupported raw window handle: {other:?}"
             ))),
         }
+    }
+
+    /// Apply or clear `WS_EX_TOPMOST` on a GPUI window without moving,
+    /// resizing or activating it. This is the runtime topmost path for the HDMI
+    /// float window; `WindowKind::PopUp` would force a tool window with no
+    /// resizable frame and could not be turned off again.
+    pub fn set_window_topmost(window: &mut gpui_kit::Window, topmost: bool) -> anyhow::Result<()> {
+        let hwnd = main_hwnd_from_window(window)
+            .map_err(|error| anyhow::anyhow!("float window has no Win32 handle: {error}"))?;
+        apply_window_topmost(HWND(hwnd as *mut c_void), topmost)
+    }
+
+    fn apply_window_topmost(hwnd: HWND, topmost: bool) -> anyhow::Result<()> {
+        let insert_after = if topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        // SAFETY: `hwnd` came from the live GPUI window (or the test window)
+        // and remains valid for the call. Both insert-after values are valid
+        // pseudo-handles; the flags keep the bounds and focus and change only
+        // the topmost flag and Z order.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(insert_after),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .map_err(|error| anyhow::anyhow!("SetWindowPos failed: {error}"))?;
+        }
+        Ok(())
     }
 
     fn guid_from_bytes(bytes: [u8; 16]) -> GUID {
@@ -1783,6 +1823,97 @@ mod platform {
         }
         Some(ids)
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, WINDOW_EX_STYLE, WS_EX_TOPMOST,
+        };
+
+        /// Test window procedure that forwards every message to `DefWindowProcW`.
+        ///
+        /// # Safety
+        ///
+        /// `hwnd` must be a live window handle, as guaranteed by the Windows
+        /// message dispatcher for the test window.
+        unsafe extern "system" fn test_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            // SAFETY: forwarding the live window's message to the default handler.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        #[test]
+        fn topmost_flag_round_trips() {
+            // SAFETY: PCWSTR::null() queries the current executable module handle.
+            let hmodule = unsafe { GetModuleHandleW(PCWSTR::null()) }.expect("module handle");
+            let hinst = HINSTANCE(hmodule.0);
+            let class_name = windows::core::w!("DuthubTopmostTest");
+            let wnd_class = WNDCLASSW {
+                style: WNDCLASS_STYLES(0),
+                lpfnWndProc: Some(test_wndproc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: HICON::default(),
+                hCursor: HCURSOR::default(),
+                hbrBackground: HBRUSH::default(),
+                lpszMenuName: PCWSTR::null(),
+                lpszClassName: class_name,
+            };
+            // SAFETY: `wnd_class` holds a valid static class name, the current
+            // module instance and the `DefWindowProcW` callback with the system ABI.
+            let atom = unsafe { RegisterClassW(&raw const wnd_class) };
+            assert_ne!(atom, 0, "RegisterClassW failed");
+            // SAFETY: valid class name and instance; creates a hidden popup.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class_name,
+                    windows::core::w!("duthub topmost test"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    100,
+                    100,
+                    None,
+                    None,
+                    Some(hinst),
+                    None,
+                )
+            }
+            .expect("CreateWindowExW failed");
+            // SAFETY: `hwnd` is the test window; showing it mirrors the real
+            // float window, which is visible before the topmost flag is applied.
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::SW_SHOWNA,
+                );
+            }
+
+            apply_window_topmost(hwnd, true).expect("set topmost");
+            let topmost_bit =
+                isize::try_from(WS_EX_TOPMOST.0).expect("WS_EX_TOPMOST fits in isize");
+            // SAFETY: `hwnd` is live; read its extended style.
+            let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+            assert_ne!(ex & topmost_bit, 0, "WS_EX_TOPMOST must be set");
+
+            apply_window_topmost(hwnd, false).expect("clear topmost");
+            // SAFETY: `hwnd` is live; read its extended style.
+            let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+            assert_eq!(ex & topmost_bit, 0, "WS_EX_TOPMOST must be cleared");
+
+            // SAFETY: destroys the window created above.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1925,6 +2056,15 @@ mod platform {
     /// queued; there is no hidden state to present it in anyway).
     pub fn notification_gate() -> crate::tray_ui::NotificationGate {
         crate::tray_ui::NotificationGate::Blocked
+    }
+
+    /// No Win32 surface on this platform; the float window stays a normal
+    /// window and the topmost toggle is a no-op.
+    pub fn set_window_topmost(
+        _window: &mut gpui_kit::Window,
+        _topmost: bool,
+    ) -> anyhow::Result<()> {
+        Ok(())
     }
 
     /// Single-instance guard: nothing to fight over without a tray identity,

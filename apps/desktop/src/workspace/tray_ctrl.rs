@@ -106,7 +106,9 @@ impl Workbench {
     /// `OpenFloatWindow`: one normal window, `focus: false`, sharing the pump's
     /// frames (§6.4). The system titlebar is hidden (`appears_transparent`) and
     /// the video fills the client area; the title still feeds the taskbar and
-    /// Alt-Tab. The 16:9 initial bounds match the padded preview frames.
+    /// Alt-Tab. The 16:9 initial bounds match the padded preview frames. The
+    /// window opens with the session's last topmost choice (default on), applied
+    /// through `window_topmost` while normal resizing and the taskbar stay intact.
     pub(super) fn open_float_window(&mut self, cx: &mut Context<Self>) {
         if self.float_window.is_some() {
             return;
@@ -115,6 +117,7 @@ impl Workbench {
         let title = self.float_title();
         let workbench = cx.weak_entity();
         let p = self.p;
+        let topmost = self.monitor_topmost;
         let options = gpui_kit::WindowOptions {
             window_bounds: Some(gpui_kit::WindowBounds::centered(
                 None,
@@ -133,10 +136,23 @@ impl Workbench {
             ..Default::default()
         };
         let opened = gpui_kit::open_window(options, cx, move |_window, cx| {
-            cx.new(|_cx| crate::monitor_window::FloatMonitor::new(frame, p, workbench.clone()))
+            cx.new(|_cx| {
+                crate::monitor_window::FloatMonitor::new(frame, p, topmost, workbench.clone())
+            })
         });
         match opened {
             Ok((handle, view)) => {
+                // The build closure runs before the window is shown; Win32 only
+                // records `WS_EX_TOPMOST` once the window is visible, so apply it
+                // after `open_window` returns.
+                if let Err(error) = handle
+                    .update(cx, |_, window, _| {
+                        duthub_desktop::tray::set_window_topmost(window, topmost)
+                    })
+                    .and_then(|applied| applied)
+                {
+                    eprintln!("[capture] failed to apply HDMI float window topmost: {error}");
+                }
                 self.frame_pump.set_float(Some(view.downgrade()));
                 self.float_window = Some(crate::monitor_window::FloatWindow { handle });
                 // Collapse the docked Monitor side panel once the preview moves

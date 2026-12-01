@@ -16,10 +16,12 @@
 //! because `PopUp` is always-on-top and borderless and `Floating` has no
 //! Windows-specific behavior (§6.4). The system titlebar is hidden
 //! (`appears_transparent`), and `title` still feeds the taskbar and Alt-Tab.
-//! The video fills the client area; the three icon controls float over its
+//! The video fills the client area; the four icon controls float over its
 //! top-right corner and are revealed while the pointer is inside the window
 //! (`group_hover`). Buttons are hand-drawn divs (pit #2: kit buttons inside
-//! floating layers render as blank blocks).
+//! floating layers render as blank blocks). The pin toggles the Win32 topmost
+//! bit at runtime (`duthub_desktop::tray::set_window_topmost`), so the window
+//! stays above the terminal without switching to `WindowKind::PopUp`.
 //!
 //! Dragging is split into two transparent bands: a top band that stops short
 //! of the control pill and a body band inset from the left/right/bottom frame.
@@ -195,6 +197,8 @@ pub(crate) struct FloatWindow {
 pub(crate) struct FloatMonitor {
     frame: Option<Arc<RenderImage>>,
     p: &'static Palette,
+    /// Current Win32 topmost state; mirrors `Workbench::monitor_topmost`.
+    topmost: bool,
     /// Redock / fullscreen / close are routed back to the `Workbench`; weak so
     /// the window can outlive a panic-free teardown.
     workbench: WeakEntity<Workbench>,
@@ -204,17 +208,35 @@ impl FloatMonitor {
     pub(crate) fn new(
         frame: Option<Arc<RenderImage>>,
         p: &'static Palette,
+        topmost: bool,
         workbench: WeakEntity<Workbench>,
     ) -> Self {
         Self {
             frame,
             p,
+            topmost,
             workbench,
         }
     }
 
     fn set_frame(&mut self, frame: Arc<RenderImage>) {
         self.frame = Some(frame);
+    }
+
+    /// Toggle the Win32 topmost bit and remember the choice for the next float
+    /// window in this run. A failed native call leaves both the window and the
+    /// button state unchanged.
+    fn toggle_topmost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.topmost;
+        if let Err(error) = duthub_desktop::tray::set_window_topmost(window, next) {
+            eprintln!("[capture] failed to toggle HDMI float window topmost: {error}");
+            return;
+        }
+        self.topmost = next;
+        if let Some(workbench) = self.workbench.upgrade() {
+            workbench.update(cx, |workbench, _| workbench.monitor_topmost = next);
+        }
+        cx.notify();
     }
 
     /// Redock the preview in the right side panel and focus the main window.
@@ -242,12 +264,25 @@ const CONTROL_MARGIN: f32 = 10.;
 const CONTROL_PAD: f32 = 3.;
 const CONTROL_BUTTON: f32 = 26.;
 const CONTROL_GAP: f32 = 2.;
+/// Pin, redock, fullscreen and close.
+const CONTROL_COUNT: f32 = 4.;
 
 /// Hand-drawn icon button for the float controls (pit #2: kit buttons inside
 /// floating layers render as blank blocks). The buttons sit outside every
 /// drag band, so they are clickable without `.occlude()`; the fixed white
-/// foreground stays readable on the translucent pill over bright video.
-fn float_icon_button(id: &'static str, icon_name: &'static str) -> Stateful<Div> {
+/// foreground stays readable on the translucent pill over bright video. The
+/// pin uses the teal accent while the window is topmost.
+fn float_icon_button(id: &'static str, icon_name: &'static str, active: bool) -> Stateful<Div> {
+    let icon_color = if active {
+        rgba(0x56_CB_B9)
+    } else {
+        rgba(0xFF_FF_FF)
+    };
+    let active_bg = if active {
+        rgba(0x56_CB_B9_26)
+    } else {
+        rgba(0x00_00_00_00)
+    };
     div()
         .id(id)
         .flex()
@@ -256,12 +291,13 @@ fn float_icon_button(id: &'static str, icon_name: &'static str) -> Stateful<Div>
         .w(px(CONTROL_BUTTON))
         .h(px(CONTROL_BUTTON))
         .rounded(px(6.))
+        .bg(active_bg)
         .cursor_pointer()
         .hover(|style| style.bg(rgba(0xFF_FF_FF_2E)))
         .child(
             crate::icons::icon(icon_name)
                 .size(px(15.))
-                .text_color(rgba(0xFF_FF_FF)),
+                .text_color(icon_color),
         )
 }
 
@@ -277,7 +313,8 @@ impl Render for FloatMonitor {
         };
         // The pill footprint is reserved by the top drag band below, so the
         // buttons need no occlusion and the root group keeps receiving hover.
-        let pill_width = CONTROL_PAD * 2. + CONTROL_BUTTON * 3. + CONTROL_GAP * 2.;
+        let pill_width =
+            CONTROL_PAD * 2. + CONTROL_BUTTON * CONTROL_COUNT + CONTROL_GAP * (CONTROL_COUNT - 1.);
         let pill_height = CONTROL_PAD * 2. + CONTROL_BUTTON;
         let top_band_height = CONTROL_MARGIN + pill_height + DRAG_EDGE;
         let top_band_right = CONTROL_MARGIN + pill_width + DRAG_EDGE;
@@ -294,19 +331,23 @@ impl Render for FloatMonitor {
             .opacity(0.0)
             .group_hover("float-monitor", |style| style.opacity(1.0))
             .child(
-                float_icon_button("float-redock", "panel-right")
+                float_icon_button("float-topmost", "pin", self.topmost)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_topmost(window, cx))),
+            )
+            .child(
+                float_icon_button("float-redock", "panel-right", false)
                     .on_click(cx.listener(|this, _, window, cx| this.redock(window, cx))),
             )
             .child(
-                float_icon_button("float-fullscreen", fullscreen_icon).on_click(cx.listener(
-                    |_, _, window, cx| {
+                float_icon_button("float-fullscreen", fullscreen_icon, false).on_click(
+                    cx.listener(|_, _, window, cx| {
                         window.toggle_fullscreen();
                         cx.notify();
-                    },
-                )),
+                    }),
+                ),
             )
             .child(
-                float_icon_button("float-close", "x")
+                float_icon_button("float-close", "x", false)
                     .on_click(cx.listener(|_this, _, window, _cx| Self::close(window))),
             );
         let content = if let Some(frame) = &self.frame {

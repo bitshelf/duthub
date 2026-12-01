@@ -313,6 +313,30 @@ fn float_window_is_borderless_with_hover_controls() {
         !monitor.contains("let toolbar =") && !monitor.contains("h(px(30.))"),
         "the float window must not regress to a fixed top toolbar"
     );
+    assert!(
+        monitor.contains("float-topmost") && monitor.contains("set_window_topmost"),
+        "the float controls must expose the always-on-top toggle"
+    );
+    assert!(
+        workspace.contains("monitor_topmost: true"),
+        "the float window defaults to always-on-top"
+    );
+    let float = fn_block(&workspace, "pub(super) fn open_float_window(");
+    assert!(
+        float.contains("WindowKind::Normal") && !float.contains("WindowKind::PopUp"),
+        "topmost is a runtime toggle on a normal window, not a PopUp window"
+    );
+    assert!(
+        float.contains(".update(cx,") && float.contains("set_window_topmost"),
+        "topmost must be applied after the window is shown, not in the build closure"
+    );
+    let topmost = source_of("tray.rs");
+    assert!(
+        topmost.contains("pub fn set_window_topmost("),
+        "the tray Win32 port must own the runtime topmost call"
+    );
+    assert!(topmost.contains("HWND_TOPMOST") && topmost.contains("HWND_NOTOPMOST"));
+    assert!(topmost.contains("SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE"));
 }
 
 #[test]

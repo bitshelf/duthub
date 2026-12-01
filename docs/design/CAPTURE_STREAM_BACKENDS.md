@@ -1072,10 +1072,11 @@ impl FramePump {
    - `focus: false` → Windows `SW_SHOWNOACTIVATE`，不抢主窗焦点；浮窗内一律不 `track_focus`。
    - **不用 `PopUp`**（`WS_EX_TOPMOST` + 无原生边框 + 只有顶边缩放热区），**不用 `Floating`**（Windows 无特判 = 普通窗）。要「总在最前」见 §8.8。
    - **无系统标题栏**：`appears_transparent: true` 隐藏系统标题栏，窗口成为无边框窗；`title` 仍设置（只用于任务栏 / Alt-Tab）。不要改用 `WindowDecorations::Client`：gpui-pre 0.3.14 在 Windows 上是空实现。
-   - **内容 = 全幅视频 + 右上角悬停控制浮层**。根容器 `relative + size_full + group("float-monitor")`；视频/占位层 `absolute + inset_0`；三个手绘图标按钮放进 `absolute top(10) right(10)` 的半透明黑胶囊（`rgba(0x00000099)`），默认 `opacity(0)`，`group_hover` 时才显示，鼠标移出即恢复纯视频。
+   - **内容 = 全幅视频 + 右上角悬停控制浮层**。根容器 `relative + size_full + group("float-monitor")`；视频/占位层 `absolute + inset_0`；四个手绘图标按钮放进 `absolute top(10) right(10)` 的半透明黑胶囊（`rgba(0x00000099)`），默认 `opacity(0)`，`group_hover` 时才显示，鼠标移出即恢复纯视频。
    - **两条透明拖拽带**（均 `window_control_area(WindowControlArea::Drag)`）：顶部带（左留 8px、右侧避开按钮胶囊、高约 50px）与主体带（左/右/下各留 8px）。按钮区不与任何拖拽命中区重叠，因此**不要**给按钮加 `.occlude()`：`occlude` 会连带挡住祖先 group 命中，按钮一被悬停就消失；左右下留 8px 也让原生边框缩放命中区仍可达（顶部边框由 gpui-pre 手工 `HTTOP*` 判定）。整窗拖动改为视频区拖动。
-   - **图标按钮**：手绘 div（坑 #2：浮层内 kit `Button` 渲染成空色块），26×26、`rounded(6)`、`cursor_pointer`、hover 白色 18% 底色，内部 `icons::icon(name).size(15).text_color(white)`（视频上固定白字，不随主题）。
-   - **三个按钮（左→右）**：还原到右侧 `panel-right`（`prepare_redock` + `remove_window`）；全屏切换按 `window.is_fullscreen()` 取 `shrink`（退出全屏）/ `maximize-2`（进入全屏）并调 `window.toggle_fullscreen()`（点击后 `cx.notify()` 刷新图标）；关闭 `x`（与平台关闭钮同路径：`remove_window` → `UserClosedWindow`）。
+   - **置顶默认开启、会话记住**：`Workbench.monitor_topmost` 默认 `true`，pin 开关成功后写回该字段（不落 settings.json），本次运行内重开浮窗沿用最后选择。开窗后（`gpui_kit::open_window` 返回、窗口已显示）通过 `AnyWindowHandle::update` 调 `duthub_desktop::tray::set_window_topmost(window, topmost)`（`tray.rs` 是唯一 Win32 端口，复用其 `main_hwnd_from_window` 取 HWND），再 `SetWindowPos(HWND_TOPMOST/HWND_NOTOPMOST, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)`。**不要在 build 闭包里调**：窗口尚未显示时 Win32 不会记录 `WS_EX_TOPMOST`（tray 的原生测试 `topmost_flag_round_trips` 钉住这一点）。**不要改用 `WindowKind::PopUp`**：它强制 `WS_EX_TOOLWINDOW | WS_EX_TOPMOST` + `style=0`，会丢任务栏/Alt-Tab、四边缩放和移动，且无法关闭置顶。
+   - **图标按钮**：手绘 div（坑 #2：浮层内 kit `Button` 渲染成空色块），26×26、`rounded(6)`、`cursor_pointer`、hover 白色 18% 底色，内部 `icons::icon(name).size(15).text_color(white)`（视频上固定白字，不随主题）；置顶激活时用青色 `rgba(0x56CBB9)` 图标 + 淡青底。
+   - **四个按钮（左→右）**：置顶 `pin`（默认开启并高亮，切换 `monitor_topmost` 与 Win32 topmost）；还原到右侧 `panel-right`（`prepare_redock` + `remove_window`）；全屏切换按 `window.is_fullscreen()` 取 `shrink`（退出全屏）/ `maximize-2`（进入全屏）并调 `window.toggle_fullscreen()`（点击后 `cx.notify()` 刷新图标）；关闭 `x`（与平台关闭钮同路径：`remove_window` → `UserClosedWindow`）。
 2. **关窗路径统一**：`on_window_closed` 比对保存的 `WindowId` → `next(Floating, UserClosedWindow)`；主窗 `on_window_should_close` → `next(Floating, MainWindowClosing)` 并 `remove_window()` 后返回 `true`（否则「最后窗口关闭才退出」会让进程悬着）。
 3. **还原**：翻 `Docked` → `remove_window()` → `AnyWindowHandle::update(cx, |_, w, _| w.activate_window())`。
 4. **非活动窗节流**：默认 `inactive_frame_interval` ≈ 33 ms，10 fps 预览无影响。
@@ -1134,7 +1135,7 @@ impl FramePump {
 | `recording_runs_until_record_stop` | 同上 | `recordStart` → 等 10s（**不调用任何停止接口，也不设任何上限**）→ `recordStop`；`durationSecs ∈ [9, 12]`（实测墙钟；测试可用 ffprobe 复测，工具只回实测值）；`rotated == false` 且 `firstPath == path`；`path` 与 `poll_recording` 末段一致；10s 期间 `is_recording()` 恒为 true |
 | `recording_pins_ephemeral_capture` | 同上 | 只做 `recordStart`（无 Manual 租约），把 `idleSecs` 设 1 → 远超 1s 后仍 `ready()`、`sessions` 有该 key；`recordStop` 收尾后再过 `idleSecs` → 会话被回收、`recordings`/`demand` 均清空 |
 | `record_stop_after_binding_change_returns_ended` | 同上 | 录屏中 `reconcile_bindings` 停采 → 之后的 `recordStop` 在 1s 内以 `Err(MEDIA_RECORDING_ENDED)` 到达（**不是**客户端超时）；响应里**没有** artifact 字段 |
-| 浮窗 | **无自动化**（真实窗口与 DPI） | 手工清单：① 浮窗不夺焦（终端仍能键入）；② 主窗最小化帧继续更新；③ 主窗关闭进程退出；④ 关侧栏/切 Shell 浮窗继续出帧；⑤ X 关浮窗后右侧栏恢复；⑥ 连续 5 次浮窗内存平稳（图集无泄漏）；⑦ 无顶部条、视频铺满客户区；⑧ 鼠标移入才显示右上角按钮，移出隐藏；⑨ 视频区拖动移动窗口、四边可缩放；⑩ 全屏下按钮仍可点击 |
+| 浮窗 | **无自动化**（真实窗口与 DPI） | 手工清单：① 浮窗不夺焦（终端仍能键入）；② 主窗最小化帧继续更新；③ 主窗关闭进程退出；④ 关侧栏/切 Shell 浮窗继续出帧；⑤ X 关浮窗后右侧栏恢复；⑥ 连续 5 次浮窗内存平稳（图集无泄漏）；⑦ 无顶部条、视频铺满客户区；⑧ 鼠标移入才显示右上角按钮，移出隐藏；⑨ 视频区拖动移动窗口、四边可缩放；⑩ 全屏下按钮仍可点击；⑪ 默认置顶且 pin 高亮；⑫ 点 pin 关闭后点主窗，浮窗被主窗盖住；再开启后切主窗/其他应用仍在上层；⑬ 重开浮窗保持本次运行的最后选择；⑭ 全屏下 pin 可切换 |
 
 ### 7.4 门禁
 
@@ -1187,7 +1188,7 @@ impl FramePump {
 
 ### 8.8 「总在最前」的浮窗
 
-Windows 只有 `WindowKind::PopUp` 能置顶（`WS_EX_TOPMOST`），代价是无原生边框、只有顶边缩放热区、运行期无改置顶 API。v1 用 `Normal`；要置顶需接受自绘标题条与自定义 `NCHITTEST`（四边缩放自补）。
+gpui-pre 0.3.14 的 API 范围内只有 `WindowKind::PopUp` 能在创建时置顶（`WS_EX_TOPMOST`），代价是 `WS_EX_TOOLWINDOW` + `style=0`：无任务栏/Alt-Tab、无四边缩放，且无法在运行期关闭置顶。本实现继续用 `WindowKind::Normal`，通过 tray Win32 端口的 `main_hwnd_from_window`（`raw_window_handle::HasWindowHandle`）取 HWND，再调 `SetWindowPos(HWND_TOPMOST/HWND_NOTOPMOST, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)` 运行期切换，保留原边框、四边缩放、任务栏和 Alt-Tab。置顶默认开启，状态存在 `Workbench.monitor_topmost`（会话级，不写 settings.json），重开浮窗沿用本次运行的最后选择。
 
 ### 8.10 `media_streams` 查询分支的授权口径
 

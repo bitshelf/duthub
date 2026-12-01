@@ -25,6 +25,10 @@ const EXTRA_ICONS: &[(&str, &str)] = &[
         "chevron-right",
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>"##,
     ),
+    (
+        "pin",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1z"/></svg>"##,
+    ),
 ];
 
 /// `icon("menu")` → gpui svg element (color controlled by `.text_color()`, size controlled by
@@ -111,6 +115,7 @@ mod tests {
         assert!(lookup("shrink").is_some());
         assert!(lookup("chevron-down").is_some());
         assert!(lookup("chevron-right").is_some());
+        assert!(lookup("pin").is_some());
         assert!(lookup("not-exist").is_none());
         // Every SVG carries a root stroke so GPUI can tint it via text_color.
         for (name, doc) in ICONS.iter().chain(EXTRA_ICONS.iter()) {

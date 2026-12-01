@@ -1271,6 +1271,9 @@ pub struct Workbench {
     pub(crate) frame_pump: crate::monitor_window::FramePump,
     /// The at-most-one HDMI float window (§6.2 invariant/§6.4).
     pub(crate) float_window: Option<crate::monitor_window::FloatWindow>,
+    /// Last chosen always-on-top state for the float window. Session-only:
+    /// defaults on and survives closing/reopening the float in this run.
+    pub(crate) monitor_topmost: bool,
     /// Main window handle (observed at first render; `FocusMainWindow` target).
     pub(crate) main_window: Option<gpui_kit::AnyWindowHandle>,
     /// `on_window_should_close` is installed once, on the first render.
@@ -2230,6 +2233,7 @@ impl Workbench {
             media,
             frame_pump: crate::monitor_window::FramePump::new(),
             float_window: None,
+            monitor_topmost: true,
             main_window: None,
             main_close_hook_installed: false,
             tray: None,
