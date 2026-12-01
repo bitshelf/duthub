@@ -295,6 +295,27 @@ fn window_closed_observer_runs_deferred() {
 }
 
 #[test]
+fn float_window_is_borderless_with_hover_controls() {
+    let workspace = source_of("workspace.rs");
+    assert!(
+        workspace.contains("appears_transparent: true"),
+        "the float window hides the system titlebar instead of drawing one"
+    );
+    let monitor = source_of("monitor_window.rs");
+    assert_eq!(
+        monitor
+            .matches(".window_control_area(WindowControlArea::Drag)")
+            .count(),
+        2,
+        "top and body drag bands keep the borderless window movable"
+    );
+    assert!(
+        !monitor.contains("let toolbar =") && !monitor.contains("h(px(30.))"),
+        "the float window must not regress to a fixed top toolbar"
+    );
+}
+
+#[test]
 fn non_dut_suppression_persists_without_a_settings_panel() {
     let workspace = source_of("workspace.rs");
     let helper = fn_block(&workspace, "fn is_saved_dut_id(");

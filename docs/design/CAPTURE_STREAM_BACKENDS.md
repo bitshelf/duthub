@@ -1068,13 +1068,14 @@ impl FramePump {
 
 ### 6.4 窗口生命周期（bin，`monitor_window.rs`）
 
-1. **开窗**：`WindowOptions { window_bounds: Windowed(centered), titlebar: Some(TitlebarOptions { title, appears_transparent: true }), focus: false, show: true, kind: WindowKind::Normal, is_resizable: true, ..Default::default() }`；`gpui_kit::open_window(...)` 存 `(AnyWindowHandle, Entity<FloatMonitor>)` 到 `Workbench`。
+1. **开窗**：`WindowOptions { window_bounds: Windowed(centered 960×540), titlebar: Some(TitlebarOptions { title, appears_transparent: true }), focus: false, show: true, kind: WindowKind::Normal, is_resizable: true, ..Default::default() }`；`gpui_kit::open_window(...)` 存 `(AnyWindowHandle, Entity<FloatMonitor>)` 到 `Workbench`。初始 960×540 与预览固定 16:9（`pad=640:360`）一致，去掉工具条后无黑边。
    - `focus: false` → Windows `SW_SHOWNOACTIVATE`，不抢主窗焦点；浮窗内一律不 `track_focus`。
    - **不用 `PopUp`**（`WS_EX_TOPMOST` + 无原生边框 + 只有顶边缩放热区），**不用 `Floating`**（Windows 无特判 = 普通窗）。要「总在最前」见 §8.8。
-   - **无系统标题栏**：`appears_transparent: true` 隐藏系统标题栏，窗口成为深色无边框窗；`title` 仍设置（只用于任务栏 / Alt-Tab，浮窗内容区不再重复显示标题）。
-   - **内容 = 窄图标工具条 + 帧区**。工具条高 30px、底色 `Palette::surface`、图标水平居中、`gap(6)`、不随窗口缩放（`flex_shrink_0`）；整条设 `window_control_area(WindowControlArea::Drag)`（拖动窗口，双击由平台最大化）；**每个图标按钮必须 `.occlude()`**，否则拖拽命中区会吞掉点击（坑 #1）。
-   - **图标按钮**：手绘 div（坑 #2：浮层内 kit `Button` 渲染成空色块），26×26、`rounded(6)`、`cursor_pointer`、hover 才出 `Palette::hover` 底色，内部 `icons::icon(name).size(15).text_color(Palette::muted)`。
-   - **三个按钮（左→右）**：还原到右侧 `panel-right`（`prepare_redock` + `remove_window`）；全屏切换按 `window.is_fullscreen()` 取 `minimize-2`（退出全屏）/ `maximize`（进入全屏）并调 `window.toggle_fullscreen()`（点击后 `cx.notify()` 刷新图标）；关闭 `x`（与平台关闭钮同路径：`remove_window` → `UserClosedWindow`）。
+   - **无系统标题栏**：`appears_transparent: true` 隐藏系统标题栏，窗口成为无边框窗；`title` 仍设置（只用于任务栏 / Alt-Tab）。不要改用 `WindowDecorations::Client`：gpui-pre 0.3.14 在 Windows 上是空实现。
+   - **内容 = 全幅视频 + 右上角悬停控制浮层**。根容器 `relative + size_full + group("float-monitor")`；视频/占位层 `absolute + inset_0`；三个手绘图标按钮放进 `absolute top(10) right(10)` 的半透明黑胶囊（`rgba(0x00000099)`），默认 `opacity(0)`，`group_hover` 时才显示，鼠标移出即恢复纯视频。
+   - **两条透明拖拽带**（均 `window_control_area(WindowControlArea::Drag)`）：顶部带（左留 8px、右侧避开按钮胶囊、高约 50px）与主体带（左/右/下各留 8px）。按钮区不与任何拖拽命中区重叠，因此**不要**给按钮加 `.occlude()`：`occlude` 会连带挡住祖先 group 命中，按钮一被悬停就消失；左右下留 8px 也让原生边框缩放命中区仍可达（顶部边框由 gpui-pre 手工 `HTTOP*` 判定）。整窗拖动改为视频区拖动。
+   - **图标按钮**：手绘 div（坑 #2：浮层内 kit `Button` 渲染成空色块），26×26、`rounded(6)`、`cursor_pointer`、hover 白色 18% 底色，内部 `icons::icon(name).size(15).text_color(white)`（视频上固定白字，不随主题）。
+   - **三个按钮（左→右）**：还原到右侧 `panel-right`（`prepare_redock` + `remove_window`）；全屏切换按 `window.is_fullscreen()` 取 `shrink`（退出全屏）/ `maximize-2`（进入全屏）并调 `window.toggle_fullscreen()`（点击后 `cx.notify()` 刷新图标）；关闭 `x`（与平台关闭钮同路径：`remove_window` → `UserClosedWindow`）。
 2. **关窗路径统一**：`on_window_closed` 比对保存的 `WindowId` → `next(Floating, UserClosedWindow)`；主窗 `on_window_should_close` → `next(Floating, MainWindowClosing)` 并 `remove_window()` 后返回 `true`（否则「最后窗口关闭才退出」会让进程悬着）。
 3. **还原**：翻 `Docked` → `remove_window()` → `AnyWindowHandle::update(cx, |_, w, _| w.activate_window())`。
 4. **非活动窗节流**：默认 `inactive_frame_interval` ≈ 33 ms，10 fps 预览无影响。
@@ -1133,7 +1134,7 @@ impl FramePump {
 | `recording_runs_until_record_stop` | 同上 | `recordStart` → 等 10s（**不调用任何停止接口，也不设任何上限**）→ `recordStop`；`durationSecs ∈ [9, 12]`（实测墙钟；测试可用 ffprobe 复测，工具只回实测值）；`rotated == false` 且 `firstPath == path`；`path` 与 `poll_recording` 末段一致；10s 期间 `is_recording()` 恒为 true |
 | `recording_pins_ephemeral_capture` | 同上 | 只做 `recordStart`（无 Manual 租约），把 `idleSecs` 设 1 → 远超 1s 后仍 `ready()`、`sessions` 有该 key；`recordStop` 收尾后再过 `idleSecs` → 会话被回收、`recordings`/`demand` 均清空 |
 | `record_stop_after_binding_change_returns_ended` | 同上 | 录屏中 `reconcile_bindings` 停采 → 之后的 `recordStop` 在 1s 内以 `Err(MEDIA_RECORDING_ENDED)` 到达（**不是**客户端超时）；响应里**没有** artifact 字段 |
-| 浮窗 | **无自动化**（真实窗口与 DPI） | 手工清单：① 浮窗不夺焦（终端仍能键入）；② 主窗最小化帧继续更新；③ 主窗关闭进程退出；④ 关侧栏/切 Shell 浮窗继续出帧；⑤ X 关浮窗后右侧栏恢复；⑥ 连续 5 次浮窗内存平稳（图集无泄漏） |
+| 浮窗 | **无自动化**（真实窗口与 DPI） | 手工清单：① 浮窗不夺焦（终端仍能键入）；② 主窗最小化帧继续更新；③ 主窗关闭进程退出；④ 关侧栏/切 Shell 浮窗继续出帧；⑤ X 关浮窗后右侧栏恢复；⑥ 连续 5 次浮窗内存平稳（图集无泄漏）；⑦ 无顶部条、视频铺满客户区；⑧ 鼠标移入才显示右上角按钮，移出隐藏；⑨ 视频区拖动移动窗口、四边可缩放；⑩ 全屏下按钮仍可点击 |
 
 ### 7.4 门禁
 

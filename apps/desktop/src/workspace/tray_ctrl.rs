@@ -104,9 +104,9 @@ impl Workbench {
     }
 
     /// `OpenFloatWindow`: one normal window, `focus: false`, sharing the pump's
-    /// frames (§6.4). The system titlebar is hidden (`appears_transparent`) so
-    /// the window draws its own icon strip; the title still feeds the taskbar
-    /// and Alt-Tab.
+    /// frames (§6.4). The system titlebar is hidden (`appears_transparent`) and
+    /// the video fills the client area; the title still feeds the taskbar and
+    /// Alt-Tab. The 16:9 initial bounds match the padded preview frames.
     pub(super) fn open_float_window(&mut self, cx: &mut Context<Self>) {
         if self.float_window.is_some() {
             return;
@@ -118,7 +118,7 @@ impl Workbench {
         let options = gpui_kit::WindowOptions {
             window_bounds: Some(gpui_kit::WindowBounds::centered(
                 None,
-                gpui_kit::size(gpui_kit::px(960.), gpui_kit::px(600.)),
+                gpui_kit::size(gpui_kit::px(960.), gpui_kit::px(540.)),
                 cx,
             )),
             titlebar: Some(gpui_kit::TitlebarOptions {

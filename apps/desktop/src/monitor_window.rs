@@ -15,18 +15,26 @@
 //! The float window is a normal window (`WindowKind::Normal`, `focus: false`)
 //! because `PopUp` is always-on-top and borderless and `Floating` has no
 //! Windows-specific behavior (§6.4). The system titlebar is hidden
-//! (`appears_transparent`), so the window carries its own narrow icon strip:
-//! the whole strip is a `WindowControlArea::Drag` region (drag + double-click
-//! maximize) and each icon button is `.occlude()`d (pit #1: the drag area
-//! would otherwise swallow the click). Buttons are hand-drawn divs (pit #2:
-//! kit buttons inside floating layers render as blank blocks).
+//! (`appears_transparent`), and `title` still feeds the taskbar and Alt-Tab.
+//! The video fills the client area; the three icon controls float over its
+//! top-right corner and are revealed while the pointer is inside the window
+//! (`group_hover`). Buttons are hand-drawn divs (pit #2: kit buttons inside
+//! floating layers render as blank blocks).
+//!
+//! Dragging is split into two transparent bands: a top band that stops short
+//! of the control pill and a body band inset from the left/right/bottom frame.
+//! The controls therefore never sit under a `WindowControlArea::Drag` hitbox,
+//! so they need no `.occlude()` — occlusion would also block the ancestor
+//! group hitbox and hide the controls as soon as they are hovered. The 8px
+//! body inset keeps the native resize borders reachable; the top frame edge is
+//! handled by gpui-pre's own `HTTOP*` hit test.
 
 use std::sync::Arc;
 
 use gpui_kit::{
     AnyWindowHandle, Context, Div, InteractiveElement, IntoElement, ObjectFit, ParentElement,
     Render, RenderImage, Stateful, StatefulInteractiveElement, Styled, StyledImage, WeakEntity,
-    Window, WindowControlArea, div, img, px,
+    Window, WindowControlArea, div, img, px, rgba,
 };
 
 use crate::media::{InlinePreview, Source};
@@ -226,29 +234,34 @@ impl FloatMonitor {
     }
 }
 
-/// Hand-drawn 26×26 icon button for the float toolbar (pit #2: kit buttons
-/// inside floating layers render as blank blocks). The interactive cluster is
-/// occluded so the surrounding drag area does not swallow the click (pit #1).
-fn float_icon_button(
-    id: &'static str,
-    icon_name: &'static str,
-    p: &'static Palette,
-) -> Stateful<Div> {
+/// Inset of the drag bands from the left/right/bottom resize borders.
+const DRAG_EDGE: f32 = 8.;
+/// Control pill geometry. The top drag band reserves this area so no native
+/// drag hitbox ever sits under a button.
+const CONTROL_MARGIN: f32 = 10.;
+const CONTROL_PAD: f32 = 3.;
+const CONTROL_BUTTON: f32 = 26.;
+const CONTROL_GAP: f32 = 2.;
+
+/// Hand-drawn icon button for the float controls (pit #2: kit buttons inside
+/// floating layers render as blank blocks). The buttons sit outside every
+/// drag band, so they are clickable without `.occlude()`; the fixed white
+/// foreground stays readable on the translucent pill over bright video.
+fn float_icon_button(id: &'static str, icon_name: &'static str) -> Stateful<Div> {
     div()
         .id(id)
-        .occlude()
         .flex()
         .items_center()
         .justify_center()
-        .w(px(26.))
-        .h(px(26.))
+        .w(px(CONTROL_BUTTON))
+        .h(px(CONTROL_BUTTON))
         .rounded(px(6.))
         .cursor_pointer()
-        .hover(|style| style.bg(p.hover))
+        .hover(|style| style.bg(rgba(0xFF_FF_FF_2E)))
         .child(
             crate::icons::icon(icon_name)
                 .size(px(15.))
-                .text_color(p.muted),
+                .text_color(rgba(0xFF_FF_FF)),
         )
 }
 
@@ -262,24 +275,30 @@ impl Render for FloatMonitor {
         } else {
             "maximize-2"
         };
-        // Narrow icon strip: the whole bar drags the window (and double-click
-        // maximizes it); the buttons sit right-aligned and are occluded (pit #1).
-        let toolbar = div()
+        // The pill footprint is reserved by the top drag band below, so the
+        // buttons need no occlusion and the root group keeps receiving hover.
+        let pill_width = CONTROL_PAD * 2. + CONTROL_BUTTON * 3. + CONTROL_GAP * 2.;
+        let pill_height = CONTROL_PAD * 2. + CONTROL_BUTTON;
+        let top_band_height = CONTROL_MARGIN + pill_height + DRAG_EDGE;
+        let top_band_right = CONTROL_MARGIN + pill_width + DRAG_EDGE;
+        let controls = div()
+            .absolute()
+            .top(px(CONTROL_MARGIN))
+            .right(px(CONTROL_MARGIN))
             .flex()
-            .flex_shrink_0()
             .items_center()
-            .justify_end()
-            .gap(px(4.))
-            .px(px(8.))
-            .h(px(30.))
-            .bg(p.surface)
-            .window_control_area(WindowControlArea::Drag)
+            .gap(px(CONTROL_GAP))
+            .p(px(CONTROL_PAD))
+            .rounded(px(8.))
+            .bg(rgba(0x00_00_00_99))
+            .opacity(0.0)
+            .group_hover("float-monitor", |style| style.opacity(1.0))
             .child(
-                float_icon_button("float-redock", "panel-right", p)
+                float_icon_button("float-redock", "panel-right")
                     .on_click(cx.listener(|this, _, window, cx| this.redock(window, cx))),
             )
             .child(
-                float_icon_button("float-fullscreen", fullscreen_icon, p).on_click(cx.listener(
+                float_icon_button("float-fullscreen", fullscreen_icon).on_click(cx.listener(
                     |_, _, window, cx| {
                         window.toggle_fullscreen();
                         cx.notify();
@@ -287,35 +306,52 @@ impl Render for FloatMonitor {
                 )),
             )
             .child(
-                float_icon_button("float-close", "x", p)
+                float_icon_button("float-close", "x")
                     .on_click(cx.listener(|_this, _, window, _cx| Self::close(window))),
             );
-        let viewport = if let Some(frame) = &self.frame {
-            div().relative().flex_1().min_h_0().bg(p.term).child(
-                img(frame.clone())
-                    .absolute()
-                    .inset_0()
-                    .size_full()
-                    .object_fit(ObjectFit::Contain),
-            )
+        let content = if let Some(frame) = &self.frame {
+            img(frame.clone())
+                .absolute()
+                .inset_0()
+                .size_full()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
         } else {
             div()
-                .flex_1()
-                .min_h_0()
+                .absolute()
+                .inset_0()
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(p.term)
                 .text_size(px(12.))
                 .text_color(p.muted)
                 .child(crate::i18n::label("waitingForVideo"))
+                .into_any_element()
         };
+        // Top band: drag above the body band but never under the control pill.
+        let drag_top = div()
+            .absolute()
+            .top_0()
+            .left(px(DRAG_EDGE))
+            .right(px(top_band_right))
+            .h(px(top_band_height))
+            .window_control_area(WindowControlArea::Drag);
+        // Body band: drag the video, leaving the native resize borders free.
+        let drag_body = div()
+            .absolute()
+            .top(px(top_band_height))
+            .left(px(DRAG_EDGE))
+            .right(px(DRAG_EDGE))
+            .bottom(px(DRAG_EDGE))
+            .window_control_area(WindowControlArea::Drag);
         div()
+            .relative()
             .size_full()
-            .flex()
-            .flex_col()
-            .bg(p.bg)
-            .child(toolbar)
-            .child(viewport)
+            .bg(p.term)
+            .group("float-monitor")
+            .child(content)
+            .child(drag_top)
+            .child(drag_body)
+            .child(controls)
     }
 }
