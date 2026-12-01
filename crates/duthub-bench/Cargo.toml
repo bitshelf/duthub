@@ -1,0 +1,32 @@
+[package]
+name = "duthub-bench"
+description = "Divan and CodSpeed microbenchmark suite with allocation profiling for duthub hot paths"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+duthub-core = { path = "../duthub-core" }
+duthub-device = { path = "../duthub-device" }
+fancy-regex.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+alacritty_terminal.workspace = true
+divan = { package = "codspeed-divan-compat", version = "6.1.0" }
+duthub-ipc = { path = "../duthub-ipc" }
+duthub-proto = { path = "../duthub-proto" }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "io-util", "sync"] }
+
+[[bench]]
+name = "hot_paths"
+harness = false
+
+[[bench]]
+name = "ipc_throughput"
+harness = false
