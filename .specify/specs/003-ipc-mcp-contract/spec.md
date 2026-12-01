@@ -1,0 +1,90 @@
+# Baseline Specification: Daemon IPC & MCP API Contract
+
+**Feature ID / Directory**: `.specify/specs/003-ipc-mcp-contract/`
+
+**Status**: Baseline (source-verified)
+
+**Owning Crates**: `crates/duthub-proto`, `crates/duthub-ipc`, `crates/duthub-mcp`, `crates/duthub-a2a`, `crates/duthub-headless`, `apps/duthubd`
+
+**References**: [contracts/ipc-wire-v1.md](./contracts/ipc-wire-v1.md), [contracts/mcp-tools.md](./contracts/mcp-tools.md), [`skills/duthub/references/tools-and-errors.md`](../../../skills/duthub/references/tools-and-errors.md)
+
+## Overview & Boundaries
+
+- **Responsibilities**: Defines the transport-free `IPC_PROTO_VERSION = 1` NDJSON daemon wire protocol, RPC method families, asynchronous event stream, and the MCP Streamable HTTP + binary transfer/workspace HTTP contracts.
+- **Out of Scope**: Authentication crypto, host-key pinning, and sandboxing internals (see `004-security-sandbox`).
+
+## Domain Model & Public Contracts
+
+- **IPC Framing**: `IPC_PROTO_VERSION = 1`, `MAX_FRAME_BYTES = 8 * 1024 * 1024` (**8 MiB**) `[crates/duthub-proto/src/lib.rs:19-22]`.
+  - Note: Legacy `docs/API_CONTRACT.md` incorrectly stated 1 MiB; source code and codec tests enforce 8 MiB.
+- **DTO Redaction**: `ClientFrame::Hello` and `ExportedClientConfigDto` serialize their plaintext token where required (`mcp.export_config` returns plaintext because `config.get` redacts `agentAccess.agents[].token`), while their hand-written `Debug` implementations emit `[REDACTED]` `[crates/duthub-proto/src/lib.rs:375-391,656-672]`.
+- **Virtual Workspace Root**: `workspace_list`, `workspace_read_text`, `duthub://workspace/{path}`, and `GET /workspace/files/{*path}` expose `workDir` strictly as virtual `/` via `WorkspaceRootPolicy` (`AllowSharedRoot` on global listeners vs. `DutOwnedOnly` on DUT-dedicated listeners) `[crates/duthub-core/src/workspace_fs.rs:28-35]`.
+
+## User / Caller Scenarios & Testing
+
+### Scenario 1 - NDJSON Handshake, Version Check & Frame Limit (Priority: P1)
+
+**Independent Test**: `cargo test -p duthub-proto`
+
+**Acceptance Scenarios**:
+
+1. **Given** a valid `ClientFrame::Hello { v: 1, ... }`, **When** encoded and decoded, **Then** it roundtrips with trailing `\n` and its `Debug` output masks `token` `[crates/duthub-proto/src/lib.rs:590-606]`.
+2. **Given** a frame with `v != 1`, **When** decoded, **Then** it fails with `ErrorCode::ProtoMismatch` `[crates/duthub-proto/src/lib.rs:626-629]`.
+3. **Given** a frame exceeding `MAX_FRAME_BYTES` (8 MiB), **When** encoded or decoded, **Then** it fails with `ErrorCode::FrameTooLarge` `[crates/duthub-proto/src/lib.rs:530-532,631-634]`.
+
+### Scenario 2 - `dut.takeover_dir` & Orphaned Directory Alert (Priority: P2)
+
+**Acceptance Scenarios**:
+
+1. **Given** a DUT folder whose `.duthub-dut-id` marker references a removed DUT, **When** `dut.takeover_dir { dutId }` runs, **Then** the daemon re-checks ownership and returns `{ dutId, directory, previousOwner }`, withdrawing the `dutDirectory` / `dut_directory_orphaned` alert.
+2. **Given** a DUT that already owns the folder, **When** `dut.takeover_dir` runs, **Then** it returns `{ dutId }`.
+3. **Given** an unknown DUT, missing marker, or configured-DUT owner, **Then** it returns `INVALID_PARAMS`, `NOT_FOUND`, or `CONFLICT` respectively.
+
+### Scenario 3 - MCP Endpoint Binding, Export & Tool Contracts (Priority: P1)
+
+**Acceptance Scenarios**:
+
+1. **Given** `agentAccess.enabled == false`, **When** `duthubd` loads configuration, **Then** no MCP listener starts (including DUT-dedicated listeners) `[crates/duthub-core/src/agent_access.rs:80-84]`.
+2. **Given** `mcp.export_config`, **When** `agentAccess.lanAccess == true` and the DUT is not in `mcpLoopbackOnlyDuts`, **Then** it resolves `detect_lan_ipv4()`; otherwise it advertises `127.0.0.1` `[crates/duthub-core/src/agent_access.rs:85-90]`, `[crates/duthub-proto/src/lib.rs:637-654]`.
+3. **Given** a credential whose `id` starts with `cred-dut-`, **When** settings load, **Then** its single grant is realigned to `DutAction::DEDICATED_ENDPOINT_ACTIONS` (`read`, `capture`, `serialWrite`, `reset`, `power`, `relay`, `adb`, `flash`) `[crates/duthub-core/src/agent_access.rs:199+]`.
+4. **Given** `serial_read` / `serial_exec` in stream mode, **When** an agent writes to the serial port, **Then** `[TX] <text>` echo lines appear in `lines` / `output` but are skipped by `waitFor` / `waitRegex` / `expect` pattern matching.
+5. **Given** `serial_exec` with `reboot` (`soft` | `reset` | `powerCycle` | `download`) and `keys`, **When** executed, **Then** conflicting `triggerReset` or `soft` with both `rebootCommand` and `text` returns `INVALID_REBOOT`, and valid keys repeat every 100 ms until `waitFor` matches or `keysRepeatMs` elapses.
+6. **Given** `dut_status`, **When** inspected, **Then** `capabilities` reports effective runnable actions (`grant && hardware_configured`), `grants` preserves raw credential grants, and `hardware` reports relay/ADB binding presence.
+7. **Given** unconfigured relay channels or missing/offline/unready ADB devices, **When** `dut_control` / `adb_exec` runs, **Then** structured coded errors (`RELAY_CHANNEL_NOT_CONFIGURED`, `ADB_NOT_BOUND`, `ADB_DEVICE_OFFLINE`, `ADB_DEVICE_NOT_READY`) are returned with actionable hints; `adb_list_devices` never leaks serials bound to other DUTs.
+8. **Given** a DUT whose `flash_list` detects neither Loader nor MaskROM, **When** `dut_control(action="flash_update")` runs, **Then** it fails before entering `Protected` state with coded error `FLASH_DEVICE_NOT_IN_LOADER` (`data.kind = "precondition"`), preserving any explicit `leaseId` and never triggering `NeedsInspection`. If `flash_list` itself errors, it returns `FLASH_PREFLIGHT_FAILED`. Non-destructive no-RockUSB / pre-spawn failures during execution exit `Protected` safely (`needsInspection: false`); mid-flash faults or timeouts set `needsInspection: true`, emit `ServerEvent::LeaseChanged` and `AlertCode::NeedsInspection` (`AlertSource::Flash`), and explain read-only serial prompt visibility plus UI/TUI/CLI recovery paths.
+
+## Requirements
+
+- **FR-001**: `duthub-proto` MUST remain runtime-free (no `tokio` dependency) and enforce `IPC_PROTO_VERSION = 1` and `MAX_FRAME_BYTES = 8 MiB` `[crates/duthub-proto/src/lib.rs:1-22]`.
+- **FR-002**: `duthub-mcp` MUST enforce Plan-mode tool allowlists identically for discovery and dispatch (`plan_tool_allowed`) `[crates/duthub-mcp/src/transport.rs:99,120]`.
+- **FR-003**: `media_streams` MUST support `notifyOnBlocked` and return localized block notices like `serial_exec` and `adb_exec`.
+- **FR-004**: `notify_user` MUST report `uiConnected: bool` and include a `hint` when queued without connected UI clients or throttled (`dedup`, `rate`, `capacity`).
+- **FR-005**: HTTP binary routes (`/dut/{dutId}/image/{filename}`, `/dut/{dutId}/transfer`, `/dut/{dutId}/logs/export`, `/workspace/files/{*path}`) MUST share the MCP listener with mandatory Bearer, `Host`/`Origin`, and DUT-scope checks `[crates/duthub-mcp/src/http_transfer.rs:1-14]`.
+
+## Error & Failure Semantics
+
+See [contracts/ipc-wire-v1.md](./contracts/ipc-wire-v1.md) for all 12 `ErrorCode` variants and [`skills/duthub/references/tools-and-errors.md`](../../../skills/duthub/references/tools-and-errors.md) for the complete MCP recovery matrix.
+
+## Non-Functional Constraints
+
+- **Frame & Upload Limits**: IPC NDJSON max `8 MiB`; HTTP image upload max `30 GiB` (`MAX_IMAGE_UPLOAD_BYTES`) with bounded 4 MiB write buffer and 16-slot pipeline channel `[crates/duthub-mcp/src/http_transfer.rs:44-52]`; max `64` simultaneous in-flight tus sessions per listener `[crates/duthub-mcp/src/http_transfer.rs:48]`.
+- **Slow Subscribers**: Device event bus ring buffer retains `2000` non-screen events per session; only the latest `SerialScreen` snapshot is kept so screen ticks never evict serial logs `[crates/duthub-device/src/bus.rs:18-39]`.
+
+## Success Criteria
+
+- **SC-001**: `cargo test -p duthub-proto` and `cargo test -p duthub-mcp --tests` pass cleanly.
+
+## Known Debt & Deviations
+
+> Verified against HEAD source from local `docs/MCP_TEST_REPORT.md` findings (items already resolved such as `P1-027` real ADB discovery and `P1-028` deprecated `adb_shell` gated by `require_adb_shell()` are intentionally excluded).
+
+| ID | Severity | Area | Description & Source Ref | Status |
+| --- | --- | --- | --- | --- |
+| `API-DEBT-01` | Medium | Legacy `serial_write` approval path | In `McpServerCore::serial_write` `[crates/duthub-mcp/src/server.rs:3311-3336]`, `lease_identity` runs **before** checking `args.approval_token` (L3317 vs L3318), so when auth is enabled without a lease the approval branch is unreachable (legacy `P1-014`; `approval_request` description at L3676 documents that approvals do not substitute for leases when auth is enabled). | Open (documented) |
+| `API-DEBT-02` | Low | `proto` test message typo | `crates/duthub-proto/src/lib.rs:632` failure message still reads `"must reject > 1 MiB"` even though `MAX_FRAME_BYTES` is `8 MiB`. | Open |
+| `API-DEBT-03` | Low | Legacy `docs/` drift resolved | Prior `docs/API_CONTRACT.md` stated `max 1 MiB per frame` and omitted ~40 `Method` variants; fixed in `contracts/ipc-wire-v1.md`. | Resolved |
+| `API-DEBT-04` | Low | Legacy `adb_shell` tool retained | `adb_shell` remains registered at `crates/duthub-mcp/src/server.rs:3410` and delegates to `adb_shell` returning `"adb_shell is deprecated; use adb_exec instead"` `[crates/duthub-headless/src/mcp_host.rs:774-780]`. | Open (deprecated) |
+
+## Open Clarifications
+
+- `None`

@@ -1,0 +1,109 @@
+# BotGate 1.4.3 quality-gate policy for the duthub workspace.
+# Complements `cargo xtask check` with structured JSON/Markdown diagnostics
+# under `.botgate/` (gitignored).
+
+profile = "pr"
+profile-components-exclude = ["metric", "supply-chain"]
+features = "default"
+all-targets = true
+locked = true
+jobs = 4
+fail-fast = false
+
+# Use duthub's own strict [workspace.lints] (pedantic + safety denies + clippy.toml)
+# instead of overriding GPUI renderer allowances with BotGate's `max` preset.
+clippy-profile = "custom"
+clippy-args = ["-D", "warnings"]
+
+audit-tool = "auto"
+deny-config = "deny.toml"
+deny-checks = ["licenses", "bans", "sources"]
+
+[doc-check]
+# Ratchet target: keep rustdoc link/syntax checks active while internal crates
+# incrementally close missing_docs gaps.
+missing-docs = "allow"
+
+[custom]
+mode = "after-profile"
+tasks = ["arch-invariants"]
+
+[[tasks]]
+name = "arch-invariants"
+program = "cargo"
+args = [
+    "test",
+    "-p",
+    "duthub-desktop",
+    "--test",
+    "dependency_graph",
+    "--test",
+    "architecture_invariants",
+    "--locked",
+]
+timeout = 300
+blocking = true
+resources = { cpu-tokens = 4, memory-mb = 2048, io-weight = 3, cargo-slots = 1 }
+
+[[tasks]]
+name = "xtask-check"
+program = "cargo"
+args = ["xtask", "check"]
+timeout = 1200
+blocking = true
+resources = { cpu-tokens = 4, memory-mb = 4096, io-weight = 4, cargo-slots = 1 }
+
+[[tasks]]
+name = "typos"
+program = "cargo"
+args = ["bin", "typos", "--force-exclude", "--config", ".config/typos.toml"]
+timeout = 180
+blocking = true
+
+[[tasks]]
+name = "lychee-docs"
+program = "cargo"
+args = [
+    "bin",
+    "lychee",
+    "--config",
+    ".config/lychee.toml",
+    "--offline",
+    ".specify/specs",
+    ".specify/memory",
+    "docs",
+    "README.md",
+    "AGENTS.md",
+]
+timeout = 180
+blocking = false
+
+[timeouts]
+fmt = 120
+check = 900
+clippy = 900
+test = 1200
+doc-test = 600
+doc-check = 600
+supply-chain = 300
+miri = 1800
+
+[platform.miri]
+linux = "run"
+macos = "run"
+windows = "skip"
+
+[platform.sanitizer]
+linux = "run"
+macos = "run"
+windows = "skip"
+
+[platform.valgrind]
+linux = "run"
+macos = "skip"
+windows = "skip"
+
+[platform.fuzz]
+linux = "run"
+macos = "run"
+windows = "skip"
