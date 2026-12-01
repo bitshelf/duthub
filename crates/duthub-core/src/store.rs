@@ -766,6 +766,8 @@ mod tests {
                 ..Default::default()
             },
             heartbeat: crate::heartbeat::HeartbeatConfig::default(),
+            openocd: crate::model::OpenOcdConfig::default(),
+            hid: crate::model::HidConfig::default(),
         };
         let plain_dut = crate::model::DutConfig {
             id: "dut-plain".into(),
@@ -788,6 +790,8 @@ mod tests {
             flash: crate::model::FlashConfig::default(),
             media: crate::model::DutMediaConfig::default(),
             heartbeat: crate::heartbeat::HeartbeatConfig::default(),
+            openocd: crate::model::OpenOcdConfig::default(),
+            hid: crate::model::HidConfig::default(),
         };
         let duts = crate::model::DutsFile {
             version: 1,
