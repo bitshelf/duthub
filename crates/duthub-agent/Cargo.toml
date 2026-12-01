@@ -1,0 +1,26 @@
+[package]
+name = "duthub-agent"
+description = "UI-free Agent runtime: LLM provider probes, Goose ACP host, and CLI agent sessions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+duthub-core = { path = "../duthub-core" }
+duthub-mcp = { path = "../duthub-mcp" }
+duthub-sandbox = { path = "../duthub-sandbox" }
+duthub-tooldown = { path = "../duthub-tooldown" }
+reqwest = { workspace = true, features = ["json", "rustls"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "macros"] }
