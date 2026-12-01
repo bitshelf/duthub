@@ -1,0 +1,1651 @@
+//! Bridge desktop state into the MCP runtime.
+//!
+//! A background thread hosts HTTP, bound to loopback by default or all interfaces when LAN access is enabled.
+//! Workbench publishes DUT summaries and recent logs to a shared snapshot.
+//!   A background writer persists the snapshot about every two seconds for the stdio process.
+//! `RuntimeMcpState` consumes each approval token once.
+
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
+use std::time::Duration;
+
+use duthub_core::ApprovalManager;
+use duthub_core::alerts::{
+    AlertCenter, AlertCode, AlertLevel, AlertSource, AlertText, ReportRejection, now_ms,
+};
+use duthub_core::lease::{ControlLeaseManager, LeaseError, LeasePhase, WriteIdentity};
+use duthub_core::media_op::MediaOpSubmitter;
+use duthub_core::node::{DutNode, DutNodeSummary, NodeRecipe, RecipeStep, plan_recipe};
+use duthub_core::util::{lock_unpoisoned, read_unpoisoned};
+use duthub_device::DeviceService;
+use duthub_device::control::{ControlAction, ControlEntryError, ControlService};
+use duthub_device::heartbeat::HeartbeatService;
+use duthub_mcp::auth_http::{AccessContext, lease_error_code};
+use duthub_mcp::notify::{
+    MESSAGE_MAX_CHARS, NotifyLevel, NotifyOutcome, NotifyRequest, TITLE_MAX_CHARS, ThrottleReason,
+    UserNotifier,
+};
+use duthub_mcp::state::{
+    AdbDeviceDto, ApprovalErr, ApprovalIssueResult, ControlStatusDto, DutInfo, DutSummary,
+    FlashPresetSummaryDto, HeartbeatUpdate, HeartbeatViewDto, HidResultDto, LeaseGrantDto,
+    LogLineDto, LogReadResult, McpState, OpenOcdResultDto, ProcessResultDto,
+};
+use duthub_mcp::transport::ListenerHandle;
+use duthub_media::MediaUrls;
+
+use crate::config::ConfigStore;
+use crate::probe_host::ProbeHost;
+
+/// `notify_user` burst/rate per authenticated credential.
+const CREDENTIAL_BURST: u32 = 2;
+const CREDENTIAL_PER_MINUTE: u32 = 3;
+/// `notify_user` burst/rate across every credential.
+const GLOBAL_BURST: u32 = 4;
+const GLOBAL_PER_MINUTE: u32 = 10;
+/// Upper bound of per-credential buckets kept in memory.
+const MAX_CREDENTIAL_BUCKETS: usize = 128;
+
+/// Discrete token bucket; `refill_per_ms` keeps fractional tokens.
+#[derive(Debug)]
+struct TokenBucket {
+    tokens: f64,
+    capacity: f64,
+    refill_per_ms: f64,
+    last_ms: Option<u64>,
+}
+
+impl TokenBucket {
+    fn new(capacity: u32, per_minute: u32) -> Self {
+        Self {
+            tokens: f64::from(capacity),
+            capacity: f64::from(capacity),
+            refill_per_ms: f64::from(per_minute) / 60_000.0,
+            last_ms: None,
+        }
+    }
+
+    /// Refill up to `now_ms` and report whether at least one token is free.
+    fn has_token(&mut self, now_ms: u64) -> bool {
+        let last = self.last_ms.unwrap_or(now_ms);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "elapsed ms between rate-limit refills fits well within f64 mantissa"
+        )]
+        let elapsed = now_ms.saturating_sub(last) as f64;
+        self.tokens = (self.tokens + elapsed * self.refill_per_ms).min(self.capacity);
+        self.last_ms = Some(now_ms);
+        self.tokens >= 1.0
+    }
+
+    fn take(&mut self) {
+        self.tokens = (self.tokens - 1.0).max(0.0);
+    }
+
+    fn is_full(&self) -> bool {
+        self.tokens >= self.capacity
+    }
+}
+
+/// Host-side rate limiter for `notify_user`. A credential can only spend its
+/// own bucket, so one chatty Agent cannot starve the others; the global bucket
+/// caps the total rate a user's UI can be woken at.
+#[derive(Debug)]
+struct NotifyRateLimiter {
+    per_credential: Mutex<HashMap<String, TokenBucket>>,
+    global: Mutex<TokenBucket>,
+}
+
+impl NotifyRateLimiter {
+    fn new() -> Self {
+        Self {
+            per_credential: Mutex::new(HashMap::new()),
+            global: Mutex::new(TokenBucket::new(GLOBAL_BURST, GLOBAL_PER_MINUTE)),
+        }
+    }
+
+    /// Consume one token from every applicable bucket, or nothing at all.
+    fn try_acquire(&self, credential_id: Option<&str>, now_ms: u64) -> bool {
+        let mut global = self
+            .global
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let global_ok = global.has_token(now_ms);
+        let mut buckets = self
+            .per_credential
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if buckets.len() > MAX_CREDENTIAL_BUCKETS {
+            buckets.retain(|_, bucket| !bucket.is_full());
+        }
+        let credential_ok = match credential_id {
+            Some(id) => buckets
+                .entry(id.to_owned())
+                .or_insert_with(|| TokenBucket::new(CREDENTIAL_BURST, CREDENTIAL_PER_MINUTE))
+                .has_token(now_ms),
+            None => true,
+        };
+        if !(global_ok && credential_ok) {
+            return false;
+        }
+        global.take();
+        if let Some(id) = credential_id
+            && let Some(bucket) = buckets.get_mut(id)
+        {
+            bucket.take();
+        }
+        true
+    }
+}
+
+/// Live tool configuration synced from `settings.json` into `RuntimeMcpState`.
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeToolsConfig {
+    pub flash_tools: Vec<duthub_core::model::FlashToolPreset>,
+    pub adb_executable: String,
+}
+
+pub struct RuntimeMcpState {
+    config: Arc<ConfigStore>,
+    device: Arc<DeviceService>,
+    snapshot: Arc<std::sync::Mutex<duthub_mcp::snapshot::StateSnapshot>>,
+    approval: Arc<ApprovalManager>,
+    /// Shared device control entry point: authorization, bindings, capabilities, and driver dispatch.
+    control: Arc<ControlService>,
+    /// Heartbeat service (allows updating command/interval via MCP).
+    heartbeat: Arc<HeartbeatService>,
+    media_urls: MediaUrls,
+    /// Headless media-op submission port backed by [`duthub_media::MediaManager`].
+    media_ops: Arc<dyn MediaOpSubmitter>,
+    /// Alert center shared across daemon services and pushed to connected thin clients.
+    alerts: Arc<std::sync::Mutex<AlertCenter>>,
+    /// `OpenOCD` + HID probe host.
+    probes: Arc<ProbeHost>,
+    /// Shared Tokio handle used for async probe RPC calls inside blocking MCP handlers.
+    runtime_handle: tokio::runtime::Handle,
+    /// Active locale synced from `settings.appearance.language`.
+    locale: Arc<RwLock<duthub_mcp::i18n::McpLocale>>,
+    /// Runtime directory (`<config>/.duthub/data`): anchor for logs and skill export.
+    work_dir: PathBuf,
+    /// Workspace root that owns the per-DUT artifact directories.
+    artifact_root: PathBuf,
+    /// Agent access context (auth / leases / audit) shared with `DeviceService`.
+    access: Option<Arc<AccessContext>>,
+    /// Live flash presets and ADB executable path synced from `settings.json`.
+    tools_config: Arc<Mutex<RuntimeToolsConfig>>,
+    /// Host-side `notify_user` rate limiting (per credential + global).
+    notify_limiter: NotifyRateLimiter,
+    /// Monotonic media-op request ID generator.
+    media_op_seq: std::sync::atomic::AtomicU64,
+    /// Process startup timestamp used as the live serial `sessionEpoch` so Agents detect restarts.
+    process_epoch_ms: u64,
+}
+
+impl std::fmt::Debug for RuntimeMcpState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeMcpState")
+            .field("work_dir", &self.work_dir)
+            .field("artifact_root", &self.artifact_root)
+            .field("process_epoch_ms", &self.process_epoch_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RuntimeMcpState {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "runtime state constructor injects all DaemonCore services in one call"
+    )]
+    pub fn new(
+        config: Arc<ConfigStore>,
+        device: Arc<DeviceService>,
+        snapshot: Arc<std::sync::Mutex<duthub_mcp::snapshot::StateSnapshot>>,
+        control: Arc<ControlService>,
+        approval: Arc<ApprovalManager>,
+        heartbeat: Arc<HeartbeatService>,
+        media_urls: MediaUrls,
+        media_ops: Arc<dyn MediaOpSubmitter>,
+        alerts: Arc<std::sync::Mutex<AlertCenter>>,
+        probes: Arc<ProbeHost>,
+        runtime_handle: tokio::runtime::Handle,
+        locale: Arc<RwLock<duthub_mcp::i18n::McpLocale>>,
+        work_dir: PathBuf,
+        artifact_root: PathBuf,
+        access: Option<Arc<AccessContext>>,
+        tools_config: Arc<Mutex<RuntimeToolsConfig>>,
+    ) -> Self {
+        Self {
+            config,
+            device,
+            snapshot,
+            approval,
+            control,
+            heartbeat,
+            media_urls,
+            media_ops,
+            alerts,
+            probes,
+            runtime_handle,
+            locale,
+            work_dir,
+            artifact_root,
+            access,
+            tools_config,
+            notify_limiter: NotifyRateLimiter::new(),
+            media_op_seq: std::sync::atomic::AtomicU64::new(1),
+            process_epoch_ms: duthub_core::util::unix_ms(),
+        }
+    }
+
+    fn resolve_flash_executable(&self, preset_id: Option<&str>) -> Result<String, String> {
+        let cfg = self
+            .tools_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let preset = if let Some(wanted) = preset_id.map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.flash_tools
+                .iter()
+                .find(|p| p.id == wanted || p.name.eq_ignore_ascii_case(wanted))
+                .ok_or_else(|| format!("flash preset not found: {wanted}"))?
+        } else {
+            cfg.flash_tools
+                .iter()
+                .find(|p| {
+                    p.executable.to_ascii_lowercase().contains("upgrade_tool")
+                        || p.name.to_ascii_lowercase().contains("upgrade_tool")
+                })
+                .or_else(|| cfg.flash_tools.first())
+                .ok_or_else(|| "no flash tool preset is configured in settings.json".to_string())?
+        };
+        let exe = preset.executable.trim();
+        if exe.is_empty() {
+            return Err(format!(
+                "flash preset {} has no executable configured",
+                preset.id
+            ));
+        }
+        Ok(exe.to_owned())
+    }
+
+    fn resolve_adb_executable(&self) -> String {
+        let cfg = lock_unpoisoned(&self.tools_config);
+        duthub_tooldown::resolve::effective_spec(&cfg.adb_executable, "adb")
+    }
+
+    fn begin_agent_action(
+        lease: Option<&Arc<ControlLeaseManager>>,
+    ) -> Result<Option<impl Drop + '_>, String> {
+        lease
+            .map(|lease| lease.begin_agent_action().map_err(|err| lease_err(&err)))
+            .transpose()
+    }
+
+    /// Route control actions through the shared device entry point and return typed authorization errors.
+    /// An action that fails during device execution also queues an alert.
+    /// `ApprovalRequired` tells the client to request approval as part of normal operation.
+    /// That response does not queue an alert.
+    fn control_execute(
+        &self,
+        dut_id: &str,
+        action: ControlAction,
+        approval_token: &str,
+        writer: &WriteIdentity,
+    ) -> Result<(), String> {
+        let action_label = action.mark_label().to_string();
+        self.control
+            .execute_by_id_as(dut_id, action, approval_token, writer)
+            .map_err(|err| match err {
+                ControlEntryError::Approval(approval) => {
+                    format!(
+                        "ApprovalRequired/{}: {}",
+                        code_of(approval),
+                        approval.message()
+                    )
+                }
+                ControlEntryError::Device(err) => {
+                    if !matches!(err, duthub_core::DeviceError::Lease(_)) {
+                        self.report_control_failure(dut_id, &action_label, &err.to_string());
+                    }
+                    err.to_string()
+                }
+            })
+    }
+
+    /// Relay write failures queue alerts. Read-only relay status queries do not.
+    fn relay_test_execute(
+        &self,
+        dut_id: &str,
+        channel: u8,
+        approval_token: &str,
+        writer: &WriteIdentity,
+    ) -> Result<duthub_core::backend::ChannelTestReport, String> {
+        self.control
+            .channel_test_as(dut_id, channel, approval_token, writer)
+            .map_err(|err| match &err {
+                ControlEntryError::Device(device_err) => {
+                    if !matches!(device_err, duthub_core::DeviceError::Lease(_)) {
+                        self.report_control_failure(
+                            dut_id,
+                            &format!("relay round-trip test CH{channel}"),
+                            &device_err.to_string(),
+                        );
+                    }
+                    err.to_string()
+                }
+                ControlEntryError::Approval(_) => err.to_string(),
+            })
+    }
+
+    /// Shared lease operations report an error when no access context was configured.
+    fn lease_manager(&self) -> Result<&Arc<ControlLeaseManager>, String> {
+        self.access.as_ref().map(|a| &a.lease).ok_or_else(|| {
+            "control lease is unavailable on this state source (daemon HTTP runtime only)".into()
+        })
+    }
+
+    /// Queue a structured alert through the alert center, which checks deduplication and suppression.
+    fn report_control_failure(&self, dut_id: &str, action: &str, err: &str) {
+        let text = AlertText::templated(
+            AlertCode::ControlFailed,
+            vec![
+                ("dut".into(), dut_id.to_owned()),
+                ("action".into(), action.to_owned()),
+                ("error".into(), err.to_owned()),
+            ],
+        );
+        let mut center = lock_unpoisoned(&self.alerts);
+        let _ = center.report_text_for(dut_id, AlertSource::Control, AlertLevel::Warning, text);
+    }
+}
+
+/// Redact host-side directory prefixes from subprocess output so remote Agents
+/// never see Windows host paths or usernames while keeping plain filenames clear.
+fn redact_host_dir(text: &str, host_dir: &std::path::Path) -> String {
+    let raw = host_dir.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let mut out = text.to_owned();
+    for prefix in [
+        format!(r"\\?\{stripped}\"),
+        format!(r"\\?\{stripped}/"),
+        format!(r"{stripped}\"),
+        format!("{stripped}/"),
+        format!(r"\\?\{stripped}"),
+        stripped.to_owned(),
+    ] {
+        if !prefix.is_empty() {
+            let replacement = if prefix.ends_with('\\') || prefix.ends_with('/') {
+                "<dut-dir>/"
+            } else {
+                "<dut-dir>"
+            };
+            out = out.replace(&prefix, replacement);
+        }
+    }
+    out
+}
+
+/// Format lease errors with the same prefix as the MCP server.
+fn lease_err(err: &LeaseError) -> String {
+    format!("LeaseRequired/{}: {}", lease_error_code(err), err.message())
+}
+
+fn code_of(err: duthub_core::ApprovalError) -> &'static str {
+    match err {
+        duthub_core::ApprovalError::Missing => "Missing",
+        duthub_core::ApprovalError::Unknown => "Unknown",
+        duthub_core::ApprovalError::Mismatch => "Mismatch",
+    }
+}
+
+impl McpState for RuntimeMcpState {
+    fn has_media_binding(&self, dut_id: &str) -> Option<bool> {
+        let snapshot = self.snapshot.lock().unwrap();
+        snapshot
+            .duts
+            .iter()
+            .any(|dut| dut.dut_id == dut_id)
+            .then(|| snapshot.media_bindings.iter().any(|id| id == dut_id))
+    }
+
+    fn log_archive_dir(&self) -> Option<PathBuf> {
+        Some(self.work_dir.clone())
+    }
+
+    fn dut_artifact_root(&self) -> Option<PathBuf> {
+        Some(self.artifact_root.clone())
+    }
+    fn media_streams(&self, dut_id: &str) -> std::collections::BTreeMap<String, String> {
+        lock_unpoisoned(&self.media_urls)
+            .get(dut_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Submit one capture op to the headless media queue.
+    fn media_op(
+        &self,
+        dut_id: String,
+        source: Option<String>,
+        op: duthub_core::media_op::MediaOp,
+    ) -> Option<duthub_core::media_op::OpReceiver> {
+        let req_id = self
+            .media_op_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (request, rx) =
+            duthub_core::media_op::MediaOpRequest::channel(req_id, dut_id, source, op);
+        let _ = self.media_ops.submit(request);
+        Some(rx)
+    }
+
+    fn list_duts(&self) -> Vec<DutSummary> {
+        let guard = lock_unpoisoned(&self.snapshot);
+        guard
+            .duts
+            .iter()
+            .map(|d| DutSummary {
+                dut_id: d.dut_id.clone(),
+                name: d.name.clone(),
+                source: d.source.clone(),
+                port: d.serial.port.clone(),
+                baud: d.serial.baud,
+            })
+            .collect()
+    }
+
+    fn dut_info(&self, dut_id: &str) -> Option<DutInfo> {
+        let guard = lock_unpoisoned(&self.snapshot);
+        let d = guard.duts.iter().find(|d| d.dut_id == dut_id)?;
+        Some(DutInfo {
+            dut_id: d.dut_id.clone(),
+            name: d.name.clone(),
+            source: d.source.clone(),
+            serial: d.serial.clone(),
+            adb_serial: d.adb_serial.clone(),
+            relay: d.relay.clone(),
+            mcp_label: d.mcp_label.clone(),
+            session_lines: d.lines.last().map(|l| l.seq),
+        })
+    }
+
+    fn serial_read(&self, dut_id: &str, since_seq: u64, limit: usize) -> Option<LogReadResult> {
+        self.device.session_source(dut_id)?;
+        let session_id = format!("sess-{dut_id}");
+        let (last_seq, envelopes) = self.device.read_serial_page(&session_id, since_seq, limit);
+        let lines: Vec<LogLineDto> = envelopes
+            .iter()
+            .filter_map(|e| match &e.event {
+                duthub_core::UiEvent::SerialChunk { text, .. } => Some(LogLineDto {
+                    seq: e.seq,
+                    text: text.clone(),
+                }),
+                _ => None,
+            })
+            .collect();
+        Some(LogReadResult {
+            dut_id: dut_id.to_string(),
+            session_id: Some(session_id),
+            last_seq,
+            lines,
+        })
+    }
+
+    fn serial_screen(&self, dut_id: &str) -> Option<String> {
+        self.device.serial_screen_text(dut_id)
+    }
+
+    // The lease tools share a control lease manager with serial writes.
+
+    fn dut_acquire_control(
+        &self,
+        dut_id: &str,
+        holder: duthub_core::LeaseHolder,
+        wait_ms: u64,
+    ) -> Result<LeaseGrantDto, String> {
+        let mgr = self.lease_manager()?;
+        let wait = if wait_ms > 0 {
+            Some(Duration::from_millis(wait_ms))
+        } else {
+            None
+        };
+        let grant = mgr
+            .acquire(dut_id, &holder, wait)
+            .map_err(|e| lease_err(&e))?;
+        Ok(LeaseGrantDto {
+            lease_id: grant.lease_id,
+            dut_id: grant.dut_id,
+            generation: grant.generation,
+            expires_at_unix_ms: grant.expires_at_unix_ms,
+            holder: grant.holder,
+            session_name: grant.session_name,
+            acquired_at_unix_ms: grant.acquired_at_unix_ms,
+        })
+    }
+
+    fn dut_acquire_control_with_session(
+        &self,
+        dut_id: &str,
+        holder: duthub_core::LeaseHolder,
+        session_name: &str,
+        wait_ms: u64,
+    ) -> Result<LeaseGrantDto, String> {
+        let mgr = self.lease_manager()?;
+        let wait = if wait_ms > 0 {
+            Some(Duration::from_millis(wait_ms))
+        } else {
+            None
+        };
+        let grant = mgr
+            .acquire_with_session(dut_id, &holder, session_name, wait)
+            .map_err(|e| lease_err(&e))?;
+        Ok(LeaseGrantDto {
+            lease_id: grant.lease_id,
+            dut_id: grant.dut_id,
+            generation: grant.generation,
+            expires_at_unix_ms: grant.expires_at_unix_ms,
+            holder: grant.holder,
+            session_name: grant.session_name,
+            acquired_at_unix_ms: grant.acquired_at_unix_ms,
+        })
+    }
+
+    fn dut_renew_control(&self, dut_id: &str, lease_id: &str) -> Result<LeaseGrantDto, String> {
+        let grant = self
+            .lease_manager()?
+            .renew(dut_id, lease_id)
+            .map_err(|e| lease_err(&e))?;
+        Ok(LeaseGrantDto {
+            lease_id: grant.lease_id,
+            dut_id: grant.dut_id,
+            generation: grant.generation,
+            expires_at_unix_ms: grant.expires_at_unix_ms,
+            holder: grant.holder,
+            session_name: grant.session_name,
+            acquired_at_unix_ms: grant.acquired_at_unix_ms,
+        })
+    }
+
+    fn dut_release_control(&self, dut_id: &str, lease_id: &str) -> Result<(), String> {
+        self.lease_manager()?
+            .release(dut_id, lease_id)
+            .map_err(|e| lease_err(&e))
+    }
+
+    fn dut_control_status(&self, dut_id: &str) -> Result<ControlStatusDto, String> {
+        let status = self.lease_manager()?.status(dut_id);
+        let state = match status.phase {
+            LeasePhase::Free => "free",
+            LeasePhase::Held => "held",
+            LeasePhase::Protected => "protected",
+            LeasePhase::NeedsInspection => "needs_inspection",
+        };
+        Ok(ControlStatusDto {
+            dut_id: status.dut_id,
+            state: state.to_string(),
+            holder: status.holder,
+            session_name: status.session_name,
+            acquired_at_unix_ms: status.acquired_at_unix_ms,
+            occupied_secs: status.occupied_secs,
+            remaining_secs: status.remaining_secs,
+            generation: status.generation,
+            queue_len: status.queue_len,
+            protected_op: status.protected_op,
+            protected_file: status.protected_file,
+        })
+    }
+
+    fn serial_write(&self, dut_id: &str, text: &str, writer: WriteIdentity) -> Result<(), String> {
+        // The MCP server checks that the credential owns the lease and constructs the write identity.
+        // The device rechecks at queue admission and at I/O. GUI priority applies at both points.
+        self.device
+            .write_line(dut_id, writer, text)
+            .map_err(|e| e.to_string())
+    }
+
+    fn serial_write_raw(
+        &self,
+        dut_id: &str,
+        bytes: &[u8],
+        writer: WriteIdentity,
+    ) -> Result<(), String> {
+        self.device
+            .write_bytes(dut_id, writer, bytes)
+            .map_err(|e| e.to_string())
+    }
+
+    fn adb_list(&self) -> Vec<AdbDeviceDto> {
+        self.discover_adb_devices().unwrap_or_default()
+    }
+
+    fn discover_adb_devices(&self) -> Result<Vec<AdbDeviceDto>, String> {
+        let devices = duthub_adb::list_local_server_devices().or_else(|_| {
+            let spec = self.resolve_adb_executable();
+            duthub_adb::AdbClient::real().devices_l(&spec)
+        });
+        devices
+            .map(|devices| {
+                devices
+                    .into_iter()
+                    .map(|device| AdbDeviceDto {
+                        serial: device.serial,
+                        state: device.state,
+                        model: device.model,
+                    })
+                    .collect()
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    fn adb_shell(
+        &self,
+        _dut_id: &str,
+        _argv: &[String],
+        _writer: WriteIdentity,
+    ) -> Result<ProcessResultDto, String> {
+        Err("adb_shell is deprecated; use adb_exec instead".into())
+    }
+
+    fn adb_exec(
+        &self,
+        dut_id: &str,
+        op: &str,
+        command: Option<&str>,
+        file_id: Option<&str>,
+        remote_path: Option<&str>,
+        timeout_ms: u64,
+        _writer: WriteIdentity,
+    ) -> Result<ProcessResultDto, String> {
+        use duthub_core::process::{ProcessRunner, RealProcessRunner, resolve_executable};
+
+        let lease = self.device.lease_manager();
+        let _agent_action = Self::begin_agent_action(lease.as_ref())?;
+        let dut = self
+            .dut_info(dut_id)
+            .ok_or_else(|| "DUT not found".to_string())?;
+        let serial = dut
+            .adb_serial
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "DUT has no bound ADB serial configured".to_string())?;
+        let adb_spec = self.resolve_adb_executable();
+        let devices = duthub_adb::AdbClient::real()
+            .devices_l(&adb_spec)
+            .map_err(|err| format!("ADB discovery failed: {err}"))?;
+        let target = devices
+            .iter()
+            .find(|d| d.serial == serial)
+            .ok_or_else(|| format!("bound ADB device {serial} is not connected"))?;
+        if !matches!(target.state.as_str(), "device" | "recovery") {
+            return Err(format!(
+                "bound ADB device {serial} is not ready (state: {})",
+                target.state
+            ));
+        }
+
+        let mut argv: Vec<String> = vec!["-s".into(), serial.to_owned()];
+        match op {
+            "shell" => {
+                let cmd = command
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "command is required for adb_exec(op=\"shell\")".to_string())?;
+                argv.push("shell".into());
+                argv.push(cmd.to_owned());
+            }
+            "reboot" => {
+                let _ = self.device.log_mark(dut_id, "adb reboot");
+                argv.push("reboot".into());
+            }
+            "reboot_loader" => {
+                let _ = self.device.log_mark(dut_id, "adb reboot loader");
+                argv.push("reboot".into());
+                argv.push("loader".into());
+            }
+            "logcat" => {
+                argv.extend(["logcat".into(), "-d".into(), "-t".into(), "200".into()]);
+            }
+            "push" => {
+                let root = self
+                    .dut_artifact_root()
+                    .ok_or_else(|| "DUT artifact directory unavailable".to_string())?;
+                let fid = file_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "fileId is required for adb push".to_string())?;
+                let remote = remote_path
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "remotePath is required for adb push".to_string())?;
+                let verified_src = duthub_core::dut_artifacts::resolve_owned_file(
+                    &root,
+                    &dut.dut_id,
+                    &dut.name,
+                    fid,
+                )
+                .map_err(|err| format!("file fence rejected push source: {err}"))?;
+                argv.extend([
+                    "push".into(),
+                    verified_src.to_string_lossy().into_owned(),
+                    remote.to_owned(),
+                ]);
+            }
+            "pull" => {
+                let root = self
+                    .dut_artifact_root()
+                    .ok_or_else(|| "DUT artifact directory unavailable".to_string())?;
+                let fid = file_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "fileId is required for adb pull".to_string())?;
+                let remote = remote_path
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "remotePath is required for adb pull".to_string())?;
+                let verified_dst = duthub_core::dut_artifacts::prepare_owned_destination(
+                    &root,
+                    &dut.dut_id,
+                    &dut.name,
+                    fid,
+                )
+                .map_err(|err| format!("file fence rejected pull destination: {err}"))?;
+                argv.extend([
+                    "pull".into(),
+                    remote.to_owned(),
+                    verified_dst.to_string_lossy().into_owned(),
+                ]);
+            }
+            other => return Err(format!("unsupported adb_exec op: {other}")),
+        }
+
+        let exe = resolve_executable(&adb_spec).map_err(|err| err.to_string())?;
+        let out = RealProcessRunner
+            .run(&exe, &argv, Duration::from_millis(timeout_ms))
+            .map_err(|err| err.to_string())?;
+        let dut_dir = self.dut_artifact_root().map(|root| root.join(&dut.name));
+        let (stdout, stderr) = match dut_dir.as_deref() {
+            Some(dir) => (
+                redact_host_dir(&out.stdout, dir),
+                redact_host_dir(&out.stderr, dir),
+            ),
+            None => (out.stdout, out.stderr),
+        };
+        Ok(ProcessResultDto {
+            exit_code: out.exit_code,
+            stdout,
+            stderr,
+            elapsed_ms: out.elapsed_ms,
+        })
+    }
+
+    fn control_power(
+        &self,
+        dut_id: &str,
+        on: bool,
+        approval_token: &str,
+        writer: WriteIdentity,
+    ) -> Result<(), String> {
+        self.control_execute(dut_id, ControlAction::Power { on }, approval_token, &writer)
+    }
+
+    fn control_reset(
+        &self,
+        dut_id: &str,
+        approval_token: &str,
+        writer: WriteIdentity,
+    ) -> Result<(), String> {
+        self.control_execute(dut_id, ControlAction::Reset, approval_token, &writer)
+    }
+
+    fn control_power_key(
+        &self,
+        dut_id: &str,
+        long_press: bool,
+        approval_token: &str,
+        writer: WriteIdentity,
+    ) -> Result<(), String> {
+        self.control_execute(
+            dut_id,
+            ControlAction::PowerKey { long_press },
+            approval_token,
+            &writer,
+        )
+    }
+
+    fn control_power_cycle(
+        &self,
+        dut_id: &str,
+        off_ms: u64,
+        approval_token: &str,
+        writer: WriteIdentity,
+    ) -> Result<(), String> {
+        self.control_execute(
+            dut_id,
+            ControlAction::PowerCycle { off_ms },
+            approval_token,
+            &writer,
+        )
+    }
+
+    fn control_enter_maskrom(
+        &self,
+        dut_id: &str,
+        hold_ms: u64,
+        approval_token: &str,
+        writer: WriteIdentity,
+    ) -> Result<(), String> {
+        self.control_execute(
+            dut_id,
+            ControlAction::EnterMaskrom { hold_ms },
+            approval_token,
+            &writer,
+        )
+    }
+
+    fn control_enter_loader(
+        &self,
+        dut_id: &str,
+        hold_ms: u64,
+        approval_token: &str,
+        writer: WriteIdentity,
+    ) -> Result<(), String> {
+        self.control_execute(
+            dut_id,
+            ControlAction::EnterLoader { hold_ms },
+            approval_token,
+            &writer,
+        )
+    }
+
+    fn relay_status(&self, dut_id: &str) -> Result<Vec<(u8, bool)>, String> {
+        self.control
+            .channel_status(dut_id)
+            .map_err(|err| err.to_string())
+    }
+
+    fn relay_test(
+        &self,
+        dut_id: &str,
+        channel: u8,
+        approval_token: &str,
+        writer: WriteIdentity,
+    ) -> Result<duthub_core::backend::ChannelTestReport, String> {
+        self.relay_test_execute(dut_id, channel, approval_token, &writer)
+    }
+
+    fn heartbeat_get(&self, dut_id: &str) -> Result<HeartbeatViewDto, String> {
+        Ok(HeartbeatViewDto::new(
+            dut_id,
+            self.heartbeat.config(dut_id),
+            self.heartbeat.state_or_default(dut_id),
+        ))
+    }
+
+    fn heartbeat_set(
+        &self,
+        dut_id: &str,
+        update: HeartbeatUpdate,
+    ) -> Result<HeartbeatViewDto, String> {
+        let lease = self.device.lease_manager();
+        let _agent_action = lease
+            .as_ref()
+            .map(|lease| lease.begin_agent_action().map_err(|err| lease_err(&err)))
+            .transpose()?;
+        let applied = self.heartbeat.update_config(dut_id, |mut cfg| {
+            if let Some(command) = update.command {
+                command.trim().clone_into(&mut cfg.command);
+                cfg.enabled = true;
+            }
+            if let Some(secs) = update.interval_secs {
+                cfg.interval_secs = secs;
+            }
+            if let Some(enabled) = update.enabled {
+                cfg.enabled = enabled;
+            }
+            if let Some(expected) = update.expected_response {
+                let expected = expected.trim();
+                cfg.expected_response = (!expected.is_empty()).then(|| expected.to_owned());
+            }
+            if let Some(pause) = update.pause_secs {
+                cfg.paused_until_unix_ms = (pause > 0)
+                    .then(|| duthub_device::heartbeat::now_unix_ms() + u64::from(pause) * 1000);
+            }
+            if update.enabled == Some(false) {
+                cfg.paused_until_unix_ms = None;
+            }
+            cfg
+        })?;
+        Ok(HeartbeatViewDto::new(
+            dut_id,
+            applied,
+            self.heartbeat.state_or_default(dut_id),
+        ))
+    }
+
+    fn log_mark(&self, dut_id: &str, label: &str) -> Result<(), String> {
+        self.device
+            .log_mark(dut_id, label)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Export the skill under the work directory using the same generator as the settings button.
+    fn skill_export_for_listener(&self, port: Option<u16>) -> Result<String, String> {
+        duthub_mcp::skill::export_skill_for_listener_localized(&self.work_dir, port, self.locale())
+            .map(|path| path.display().to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    fn locale(&self) -> duthub_mcp::i18n::McpLocale {
+        *read_unpoisoned(&self.locale)
+    }
+
+    fn blocked_notice_texts(
+        &self,
+        kind: duthub_mcp::i18n::BlockedNoticeKind<'_>,
+    ) -> (&'static str, String, &'static str) {
+        duthub_mcp::i18n::blocked_notice_texts(self.locale(), kind)
+    }
+
+    fn session_epoch(&self, dut_id: &str) -> Option<u64> {
+        self.device
+            .session_source(dut_id)
+            .map(|_| self.process_epoch_ms)
+    }
+
+    fn flash_presets(&self) -> Vec<FlashPresetSummaryDto> {
+        let cfg = self
+            .tools_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let default_id = cfg
+            .flash_tools
+            .iter()
+            .find(|p| {
+                p.executable.to_ascii_lowercase().contains("upgrade_tool")
+                    || p.name.to_ascii_lowercase().contains("upgrade_tool")
+            })
+            .or_else(|| cfg.flash_tools.first())
+            .map(|p| p.id.as_str());
+        cfg.flash_tools
+            .iter()
+            .filter(|p| !p.executable.trim().is_empty())
+            .map(|p| FlashPresetSummaryDto {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                is_default: default_id == Some(p.id.as_str()),
+            })
+            .collect()
+    }
+
+    fn flash_test(&self, _preset_id: &str) -> Result<ProcessResultDto, String> {
+        Err("flash_test is deprecated; use dut_control(action=\"flash_list\")".into())
+    }
+
+    fn flash_list(&self, preset_id: Option<&str>) -> Result<ProcessResultDto, String> {
+        let exe = self.resolve_flash_executable(preset_id)?;
+        let out = duthub_flash::FlashTester::real()
+            .list_devices(&exe)
+            .map_err(|err| err.to_string())?;
+        Ok(ProcessResultDto {
+            exit_code: out.exit_code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+            elapsed_ms: out.elapsed_ms,
+        })
+    }
+
+    fn flash_update(
+        &self,
+        dut_id: &str,
+        file_id: &str,
+        preset_id: Option<&str>,
+        _writer: WriteIdentity,
+    ) -> Result<ProcessResultDto, String> {
+        let lease = self.device.lease_manager();
+        let _agent_action = Self::begin_agent_action(lease.as_ref())?;
+        let root = self
+            .dut_artifact_root()
+            .ok_or_else(|| "DUT artifact directory unavailable".to_string())?;
+        let dut = self
+            .dut_info(dut_id)
+            .ok_or_else(|| "DUT not found".to_string())?;
+        let verified_image =
+            duthub_core::dut_artifacts::resolve_owned_file(&root, &dut.dut_id, &dut.name, file_id)
+                .map_err(|err| format!("file fence rejected firmware image: {err}"))?;
+        let exe = self.resolve_flash_executable(preset_id)?;
+        let _ = self
+            .device
+            .log_mark(dut_id, &format!("flash start {file_id}"));
+        let dut_dir = root.join(&dut.name);
+        match duthub_flash::FlashTester::real().upgrade_firmware(&exe, &verified_image) {
+            Ok(out) => {
+                let status = if out.exit_code == Some(0) {
+                    "done"
+                } else {
+                    "failed"
+                };
+                let _ = self
+                    .device
+                    .log_mark(dut_id, &format!("flash {status} {file_id}"));
+                Ok(ProcessResultDto {
+                    exit_code: out.exit_code,
+                    stdout: redact_host_dir(&out.stdout, &dut_dir),
+                    stderr: redact_host_dir(&out.stderr, &dut_dir),
+                    elapsed_ms: out.elapsed_ms,
+                })
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = self
+                    .device
+                    .log_mark(dut_id, &format!("flash failed {file_id}"));
+                self.report_control_failure(dut_id, "flash_update", &msg);
+                Err(msg)
+            }
+        }
+    }
+
+    fn flash_reboot(
+        &self,
+        dut_id: &str,
+        preset_id: Option<&str>,
+        _writer: WriteIdentity,
+    ) -> Result<ProcessResultDto, String> {
+        let lease = self.device.lease_manager();
+        let _agent_action = Self::begin_agent_action(lease.as_ref())?;
+        let exe = self.resolve_flash_executable(preset_id)?;
+        let _ = self.device.log_mark(dut_id, "flash reboot");
+        let out = duthub_flash::FlashTester::real()
+            .reboot_device(&exe)
+            .map_err(|err| err.to_string())?;
+        Ok(ProcessResultDto {
+            exit_code: out.exit_code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+            elapsed_ms: out.elapsed_ms,
+        })
+    }
+
+    fn node_describe(&self, dut_id: &str) -> Result<DutNodeSummary, String> {
+        let duts = self.config.duts();
+        let dut = duts
+            .duts
+            .iter()
+            .find(|d| d.id == dut_id)
+            .ok_or_else(|| format!("DUT not found: {dut_id}"))?;
+        Ok(DutNode::new(&duts, dut).summary())
+    }
+
+    fn node_plan_recipe(
+        &self,
+        dut_id: &str,
+        recipe: NodeRecipe,
+    ) -> Result<Vec<RecipeStep>, String> {
+        let duts = self.config.duts();
+        let dut = duts
+            .duts
+            .iter()
+            .find(|d| d.id == dut_id)
+            .ok_or_else(|| format!("DUT not found: {dut_id}"))?;
+        let node = DutNode::new(&duts, dut);
+        plan_recipe(&node, recipe).map_err(|err| err.to_string())
+    }
+
+    fn node_run_recipe(
+        &self,
+        dut_id: &str,
+        recipe: NodeRecipe,
+        hold_ms: u64,
+        off_ms: u64,
+        writer: WriteIdentity,
+    ) -> Result<Vec<RecipeStep>, String> {
+        let steps = self.node_plan_recipe(dut_id, recipe)?;
+        for step in &steps {
+            match step {
+                RecipeStep::PowerCycle => {
+                    let args_json = serde_json::json!({ "offMs": off_ms }).to_string();
+                    let tok = self.approval_issue(dut_id, "control.power_cycle", &args_json);
+                    self.control_power_cycle(dut_id, off_ms, &tok.token, writer.clone())?;
+                }
+                RecipeStep::Reset => {
+                    let tok = self.approval_issue(dut_id, "control.reset", "{}");
+                    self.control_reset(dut_id, &tok.token, writer.clone())?;
+                }
+                RecipeStep::EnterLoader => {
+                    let args_json = serde_json::json!({ "holdMs": hold_ms }).to_string();
+                    let tok = self.approval_issue(dut_id, "control.enter_loader", &args_json);
+                    self.control_enter_loader(dut_id, hold_ms, &tok.token, writer.clone())?;
+                }
+                RecipeStep::EnterMaskrom => {
+                    let args_json = serde_json::json!({ "holdMs": hold_ms }).to_string();
+                    let tok = self.approval_issue(dut_id, "control.enter_maskrom", &args_json);
+                    self.control_enter_maskrom(dut_id, hold_ms, &tok.token, writer.clone())?;
+                }
+                _ => return Err("unsupported recipe step".into()),
+            }
+        }
+        Ok(steps)
+    }
+
+    fn openocd_exec(
+        &self,
+        dut_id: &str,
+        op: &str,
+        file_id: Option<&str>,
+        address: Option<u64>,
+        value: Option<u32>,
+        count: Option<u32>,
+        _writer: WriteIdentity,
+    ) -> Result<OpenOcdResultDto, String> {
+        let duts = self.config.duts();
+        let dut = duts
+            .duts
+            .iter()
+            .find(|d| d.id == dut_id)
+            .ok_or_else(|| format!("DUT not found: {dut_id}"))?
+            .clone();
+        self.runtime_handle.block_on(
+            self.probes
+                .openocd_exec(&dut, op, file_id, address, value, count),
+        )
+    }
+
+    fn hid_exec(
+        &self,
+        dut_id: &str,
+        op: &str,
+        text: Option<&str>,
+        keys: Option<&[String]>,
+        dx: Option<i8>,
+        dy: Option<i8>,
+        buttons: Option<u8>,
+        _writer: WriteIdentity,
+    ) -> Result<HidResultDto, String> {
+        let duts = self.config.duts();
+        let dut = duts
+            .duts
+            .iter()
+            .find(|d| d.id == dut_id)
+            .ok_or_else(|| format!("DUT not found: {dut_id}"))?;
+        self.probes.hid_exec(dut, op, text, keys, dx, dy, buttons)
+    }
+
+    fn approval_issue(&self, dut_id: &str, action: &str, args_json: &str) -> ApprovalIssueResult {
+        let t = self.approval.issue(dut_id, action, args_json);
+        ApprovalIssueResult {
+            token: t.token,
+            dut_id: t.dut_id,
+            action: t.action,
+            expires_in_secs: t.expires_in_secs,
+        }
+    }
+
+    fn approval_validate(
+        &self,
+        token: &str,
+        dut_id: &str,
+        action: &str,
+        args_json: &str,
+    ) -> Result<(), ApprovalErr> {
+        self.approval
+            .validate(token, dut_id, action, args_json)
+            .map_err(|kind| ApprovalErr { kind })
+    }
+}
+
+/// `notify_user` bridge: the MCP tool hands a validated notice to the GUI
+/// alert center and gets back the outcome it actually observed.
+///
+/// Rejection order is fixed (`enabled → suppressed → dedup → capacity →
+/// rate`) so a switched-off DUT never looks like a suppression, and a
+/// dedup rejection never consumes a rate token. Messages and titles are
+/// sanitized/truncated again here even though the server already did it: the
+/// host must not trust a caller-supplied string to be bounded.
+impl UserNotifier for RuntimeMcpState {
+    fn notify(&self, request: &NotifyRequest) -> NotifyOutcome {
+        let now = now_ms();
+        let dut_id = request.dut_id.clone().unwrap_or_default();
+        let mut center = lock_unpoisoned(&self.alerts);
+        if let Err(rejection) = center.check_report(&dut_id, AlertSource::AgentNotice, now) {
+            return match rejection {
+                ReportRejection::Disabled => NotifyOutcome::Disabled,
+                ReportRejection::Suppressed => NotifyOutcome::Suppressed,
+                ReportRejection::Duplicate => NotifyOutcome::Throttled(ThrottleReason::Dedup),
+                ReportRejection::Capacity => NotifyOutcome::Throttled(ThrottleReason::Capacity),
+            };
+        }
+        if !self
+            .notify_limiter
+            .try_acquire(request.credential_id.as_deref(), now)
+        {
+            return NotifyOutcome::Throttled(ThrottleReason::Rate);
+        }
+        let raw_title = request
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Agent notice");
+        let level = match request.level {
+            NotifyLevel::Info => AlertLevel::Info,
+            NotifyLevel::Warning => AlertLevel::Warning,
+            NotifyLevel::Error => AlertLevel::Error,
+        };
+        let title = duthub_mcp::notify::sanitize_notify_text(raw_title, TITLE_MAX_CHARS);
+        let detail = duthub_mcp::notify::sanitize_notify_text(&request.message, MESSAGE_MAX_CHARS);
+        match center.report_text_at_for(
+            now,
+            &dut_id,
+            AlertSource::AgentNotice,
+            level,
+            AlertText::raw(title, detail),
+        ) {
+            Ok(_) => NotifyOutcome::Queued,
+            Err(ReportRejection::Disabled) => NotifyOutcome::Disabled,
+            Err(ReportRejection::Suppressed) => NotifyOutcome::Suppressed,
+            Err(ReportRejection::Duplicate) => NotifyOutcome::Throttled(ThrottleReason::Dedup),
+            Err(ReportRejection::Capacity) => NotifyOutcome::Throttled(ThrottleReason::Capacity),
+        }
+    }
+}
+
+/// Handles for the main MCP listener and any extra or DUT-specific listeners.
+///
+/// `spawn_mcp_runtime` hands these handles to Workbench.
+/// `Self::shutdown` signals the services before joining to release the ports and threads.
+#[derive(Default)]
+pub struct McpRuntimeHandles {
+    snapshot_writer: Option<SnapshotWriter>,
+    pub main: Option<ListenerHandle>,
+    pub extras: Vec<ListenerHandle>,
+    dedicated: HashMap<String, (String, ListenerHandle)>,
+    /// Capture binding or startup failures as port and reason pairs.
+    /// The Agent access and connection management pages show active endpoints and
+    /// why a configured port did not start.
+    pub failures: Vec<(u16, String)>,
+}
+
+impl std::fmt::Debug for McpRuntimeHandles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpRuntimeHandles")
+            .field("has_main", &self.main.is_some())
+            .field("extras", &self.extras.len())
+            .field("failures", &self.failures)
+            .finish_non_exhaustive()
+    }
+}
+
+impl McpRuntimeHandles {
+    /// Stop all HTTP listeners, waiting up to 500 ms for each. A timed-out listener releases its port when its thread exits.
+    pub fn shutdown(&mut self) {
+        if let Some(writer) = self.snapshot_writer.take() {
+            writer.shutdown();
+        }
+        let timeout = Duration::from_millis(500);
+        if let Some(handle) = self.main.take() {
+            let _ = handle.shutdown_and_join_with_timeout(timeout);
+        }
+        for (_, (_, handle)) in self.dedicated.drain() {
+            let _ = handle.shutdown_and_join_with_timeout(timeout);
+        }
+        for handle in self.extras.drain(..) {
+            let _ = handle.shutdown_and_join_with_timeout(timeout);
+        }
+    }
+
+    pub fn sync_dedicated<'a>(
+        &mut self,
+        desired: impl Iterator<Item = &'a duthub_core::agent_access::AgentListener>,
+        state: &Arc<dyn McpState>,
+        notifier: Option<&Arc<dyn UserNotifier>>,
+        access: Option<&Arc<AccessContext>>,
+        lan: bool,
+    ) {
+        let desired: HashMap<_, _> = desired
+            .filter_map(|listener| {
+                Some((
+                    listener.id.as_str(),
+                    (listener.dut_id.as_deref()?, listener.port),
+                ))
+            })
+            .collect();
+        let stopped: Vec<_> = self
+            .dedicated
+            .keys()
+            .filter(|id| {
+                desired
+                    .get(id.as_str())
+                    .is_none_or(|(dut, _)| self.dedicated[*id].0 != *dut)
+            })
+            .cloned()
+            .collect();
+        for id in stopped {
+            if let Some((_, handle)) = self.dedicated.remove(&id) {
+                let _ = handle.shutdown_and_join_with_timeout(Duration::from_millis(500));
+            }
+        }
+        // Dedicated DUT listeners authenticate with their own read-only tokens
+        // and run regardless of the global auth switch. The access context is
+        // still required because it carries the lease/audit authority.
+        let Some(access) = access else {
+            return;
+        };
+        let ip = if lan {
+            Ipv4Addr::UNSPECIFIED
+        } else {
+            Ipv4Addr::LOCALHOST
+        };
+        for (id, (dut, port)) in desired {
+            if self.dedicated.contains_key(id) {
+                continue;
+            }
+            self.failures.retain(|(failed, _)| *failed != port);
+            let result = std::net::TcpListener::bind((ip, port))
+                .map_err(|e| e.to_string())
+                .and_then(|listener| {
+                    duthub_mcp::transport::spawn_http_listener_on(
+                        listener,
+                        state.clone(),
+                        Some(access.clone()),
+                        Some(Arc::from(id)),
+                        Some(Arc::from(dut)),
+                        notifier.cloned(),
+                    )
+                });
+            match result {
+                Ok(handle) => {
+                    self.dedicated
+                        .insert(id.to_owned(), (dut.to_owned(), handle));
+                }
+                Err(error) => self.failures.push((port, error)),
+            }
+        }
+    }
+
+    /// Return a port's startup failure for display, if present.
+    #[must_use]
+    pub fn failure_for_port(&self, port: u16) -> Option<&str> {
+        self.failures
+            .iter()
+            .find(|(failed, _)| *failed == port)
+            .map(|(_, reason)| reason.as_str())
+    }
+}
+
+struct SnapshotWriter {
+    stop: mpsc::Sender<()>,
+    finished: mpsc::Receiver<()>,
+}
+
+impl SnapshotWriter {
+    fn spawn(
+        snapshot: Arc<Mutex<duthub_mcp::snapshot::StateSnapshot>>,
+        path: PathBuf,
+        interval: Duration,
+    ) -> std::io::Result<Self> {
+        let (stop, commands) = mpsc::channel();
+        let (finished, completion) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("duthub-mcp-snapshot".into())
+            .spawn(move || {
+                let mut last_digest: Option<String> = None;
+                while commands.recv_timeout(interval) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    let current = snapshot.lock().unwrap().clone();
+                    // Skip SSD writes when snapshot content (excluding timestamp) is unchanged.
+                    let content_digest = snapshot_content_digest(&current);
+                    if last_digest.as_deref() == Some(content_digest.as_str()) {
+                        continue;
+                    }
+                    if let Err(error) = duthub_core::store::save_json_atomic(&path, &current) {
+                        eprintln!("[mcp] writing snapshot {}: {error}", path.display());
+                    } else {
+                        last_digest = Some(content_digest);
+                    }
+                }
+                let _ = finished.send(());
+            })?;
+        Ok(Self {
+            stop,
+            finished: completion,
+        })
+    }
+
+    fn shutdown(self) {
+        let _ = self.stop.send(());
+        if self.finished.recv_timeout(Duration::from_millis(500))
+            == Err(mpsc::RecvTimeoutError::Timeout)
+        {
+            eprintln!("[mcp] snapshot writer did not finish before the shutdown deadline");
+        }
+    }
+}
+
+fn snapshot_content_digest(snapshot: &duthub_mcp::snapshot::StateSnapshot) -> String {
+    let mut normalized = snapshot.clone();
+    normalized.ts_unix_ms = 0;
+    let bytes = serde_json::to_vec(&normalized).unwrap_or_default();
+    duthub_core::util::sha256_hex(&bytes)
+}
+
+enum EndpointIdentity {
+    Main,
+    Extra {
+        listener_id: Arc<str>,
+        dut_id: Option<Arc<str>>,
+    },
+}
+
+/// Start the HTTP listeners and the background snapshot writer.
+/// `lan_requested` binds to all interfaces, which includes loopback.
+/// If authentication is disabled, a LAN request falls back to loopback.
+/// Return the main and extra `ListenerHandle` values to the caller.
+/// Bind and startup failures are recorded in `McpRuntimeHandles::failures`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Workbench supplies these runtime dependencies together at startup"
+)]
+pub fn spawn_mcp_runtime(
+    state: &Arc<dyn duthub_mcp::state::McpState>,
+    notifier: Option<Arc<dyn duthub_mcp::notify::UserNotifier>>,
+    access: Option<&Arc<duthub_mcp::auth_http::AccessContext>>,
+    port: u16,
+    lan_requested: bool,
+    listeners: Vec<duthub_core::agent_access::AgentListener>,
+    snapshot: Arc<Mutex<duthub_mcp::snapshot::StateSnapshot>>,
+    data_dir: &std::path::Path,
+    main_bound_endpoint: &OnceLock<SocketAddr>,
+) -> McpRuntimeHandles {
+    let auth_enabled = access.is_some_and(|ctx| ctx.auth.settings().enabled);
+    let lan_access = lan_requested && auth_enabled;
+    if lan_requested && !auth_enabled {
+        eprintln!("[mcp] LAN access requires authentication. Binding to 127.0.0.1");
+    }
+    let bind_ip = if lan_access {
+        Ipv4Addr::UNSPECIFIED
+    } else {
+        Ipv4Addr::LOCALHOST
+    };
+    let notifiers = std::iter::repeat_n(notifier, listeners.len() + 1);
+    let endpoints = std::iter::once((port, EndpointIdentity::Main)).chain(
+        listeners.into_iter().map(|listener| {
+            (
+                listener.port,
+                EndpointIdentity::Extra {
+                    listener_id: Arc::from(listener.id),
+                    dut_id: listener.dut_id.map(Arc::from),
+                },
+            )
+        }),
+    );
+    let mut handles = McpRuntimeHandles::default();
+    for ((port, identity), notifier) in endpoints.zip(notifiers) {
+        let (listener_id, listener_dut) = match identity {
+            EndpointIdentity::Main => (None, None),
+            EndpointIdentity::Extra {
+                listener_id,
+                dut_id,
+            } => (Some(listener_id), dut_id),
+        };
+        let is_main = listener_id.is_none();
+        let bind_addr = SocketAddr::from((bind_ip, port));
+        let listener = match std::net::TcpListener::bind(bind_addr) {
+            Ok(listener) => listener,
+            Err(error) => {
+                tracing::warn!(%bind_addr, %error, "failed to bind MCP HTTP listener");
+                handles
+                    .failures
+                    .push((port, format!("failed to bind {bind_addr}: {error}")));
+                continue;
+            }
+        };
+        if is_main && let Ok(addr) = listener.local_addr() {
+            let _ = main_bound_endpoint.set(duthub_mcp::transport::advertised_endpoint(addr));
+        }
+        match duthub_mcp::transport::spawn_http_listener_on(
+            listener,
+            state.clone(),
+            access.cloned(),
+            listener_id,
+            listener_dut,
+            notifier,
+        ) {
+            Ok(handle) => {
+                if is_main {
+                    handles.main = Some(handle);
+                } else {
+                    handles.extras.push(handle);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%bind_addr, %error, "failed to start MCP HTTP listener");
+                handles
+                    .failures
+                    .push((port, format!("failed to start HTTP listener: {error}")));
+            }
+        }
+    }
+
+    let path = data_dir.join("runtime").join("mcp-state.json");
+    match SnapshotWriter::spawn(snapshot, path, Duration::from_secs(2)) {
+        Ok(writer) => handles.snapshot_writer = Some(writer),
+        Err(error) => tracing::warn!(%error, "failed to start MCP snapshot writer"),
+    }
+    handles
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NotifyRateLimiter;
+
+    #[test]
+    fn dedicated_endpoints_stop_and_resume_independently() {
+        use duthub_core::agent_access::{AgentAccessSettings, AgentListener};
+        use duthub_mcp::{auth_http::AccessContext, snapshot::SnapshotState, state::McpState};
+        use std::net::TcpStream;
+        use std::sync::Arc;
+        let access = Arc::new(AccessContext::new(
+            duthub_core::AgentAccessRuntime::from_settings(AgentAccessSettings {
+                enabled: true,
+                ..Default::default()
+            }),
+            Arc::new(duthub_core::lease::ControlLeaseManager::new(None)),
+            duthub_core::audit::AuditSink::memory(),
+        ));
+        let state: Arc<dyn McpState> = Arc::new(SnapshotState::empty());
+        let mut handles = super::McpRuntimeHandles::default();
+        let mut listeners = ["a", "b"].map(|id| AgentListener {
+            id: id.into(),
+            dut_id: Some(id.into()),
+            port: 0,
+        });
+        handles.sync_dedicated(listeners.iter(), &state, None, Some(&access), false);
+        let a = handles.dedicated["a"].1.endpoint;
+        let b = handles.dedicated["b"].1.endpoint;
+        listeners[0].port = a.port();
+        drop(TcpStream::connect(a).unwrap());
+        handles.sync_dedicated(listeners[1..].iter(), &state, None, Some(&access), false);
+        assert!(std::net::TcpListener::bind(a).is_ok());
+        drop(TcpStream::connect(b).unwrap());
+        handles.sync_dedicated(listeners.iter(), &state, None, Some(&access), false);
+        drop(TcpStream::connect(a).unwrap());
+        assert_eq!(handles.dedicated["b"].1.endpoint, b);
+        handles.shutdown();
+    }
+
+    #[test]
+    fn dedicated_endpoints_run_while_global_auth_is_off() {
+        use duthub_core::agent_access::{AgentAccessSettings, AgentListener};
+        use duthub_mcp::{auth_http::AccessContext, snapshot::SnapshotState, state::McpState};
+        use std::net::TcpStream;
+        use std::sync::Arc;
+        let listener = AgentListener {
+            id: "dut-a".into(),
+            dut_id: Some("dut-a".into()),
+            port: 0,
+        };
+        let access = Arc::new(AccessContext::new(
+            duthub_core::AgentAccessRuntime::from_settings(AgentAccessSettings {
+                enabled: false,
+                listeners: vec![listener.clone()],
+                ..Default::default()
+            }),
+            Arc::new(duthub_core::lease::ControlLeaseManager::new(None)),
+            duthub_core::audit::AuditSink::memory(),
+        ));
+        let state: Arc<dyn McpState> = Arc::new(SnapshotState::empty());
+        let mut handles = super::McpRuntimeHandles::default();
+        handles.sync_dedicated([listener].iter(), &state, None, Some(&access), false);
+        let endpoint = handles.dedicated["dut-a"].1.endpoint;
+        drop(TcpStream::connect(endpoint).unwrap());
+        handles.shutdown();
+    }
+
+    #[test]
+    fn credential_bucket_allows_burst_then_refills() {
+        let limiter = NotifyRateLimiter::new();
+        assert!(limiter.try_acquire(Some("cred-a"), 0));
+        assert!(limiter.try_acquire(Some("cred-a"), 0));
+        assert!(
+            !limiter.try_acquire(Some("cred-a"), 0),
+            "3/min with burst 2 must refuse the third immediate call"
+        );
+        // 3/min = one token every 20s.
+        assert!(!limiter.try_acquire(Some("cred-a"), 19_000));
+        assert!(limiter.try_acquire(Some("cred-a"), 20_000));
+    }
+
+    #[test]
+    fn one_credential_exhaustion_does_not_starve_another() {
+        let limiter = NotifyRateLimiter::new();
+        assert!(limiter.try_acquire(Some("cred-a"), 0));
+        assert!(limiter.try_acquire(Some("cred-a"), 0));
+        assert!(!limiter.try_acquire(Some("cred-a"), 0));
+        assert!(
+            limiter.try_acquire(Some("cred-b"), 0),
+            "credential B keeps its own bucket"
+        );
+    }
+
+    #[test]
+    fn global_bucket_caps_the_total_rate() {
+        let limiter = NotifyRateLimiter::new();
+        for credential in ["c1", "c2"] {
+            assert!(limiter.try_acquire(Some(credential), 0));
+            assert!(limiter.try_acquire(Some(credential), 0));
+        }
+        assert!(
+            !limiter.try_acquire(Some("c3"), 0),
+            "the global burst of 4 is exhausted before c3's first call"
+        );
+        assert!(limiter.try_acquire(Some("c3"), 24_000), "10/min refills");
+    }
+
+    #[test]
+    fn local_admin_uses_only_the_global_bucket() {
+        let limiter = NotifyRateLimiter::new();
+        for _ in 0..4 {
+            assert!(limiter.try_acquire(None, 0));
+        }
+        assert!(!limiter.try_acquire(None, 0));
+    }
+}
