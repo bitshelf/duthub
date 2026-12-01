@@ -1,0 +1,55 @@
+name: Release Binaries
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Windows executables
+        run: |
+          cargo build --release -p duthubd -p duthub-tui
+          cargo build --release -p duthub-desktop --features no-console
+      - name: Stage release artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/windows-x64 | Out-Null
+          Copy-Item target/release/duthub.exe dist/windows-x64/
+          Copy-Item target/release/duthubd.exe dist/windows-x64/
+          Copy-Item target/release/duthub-tui.exe dist/windows-x64/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: duthub-windows-x64
+          path: dist/windows-x64/*
+
+  linux-aarch64-musl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - name: Install aarch64-linux-musl cross toolchain
+        run: |
+          mkdir -p "$HOME/.local/toolchains"
+          curl -fsSL https://musl.cc/aarch64-linux-musl-cross.tgz -o /tmp/aarch64-musl.tgz
+          tar -xzf /tmp/aarch64-musl.tgz -C "$HOME/.local/toolchains"
+      - name: Build static Linux aarch64 daemon and TUI
+        run: |
+          bash scripts/cross-aarch64.sh
+          export PATH="$HOME/.cargo/bin:$HOME/.local/toolchains/aarch64-linux-musl-cross/bin:$PATH"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-musl-gcc
+          export CC_aarch64_unknown_linux_musl=aarch64-linux-musl-gcc
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build --release --target aarch64-unknown-linux-musl -p duthub-tui
+      - uses: actions/upload-artifact@v4
+        with:
+          name: duthub-linux-aarch64-musl
+          path: |
+            target/aarch64-unknown-linux-musl/release/duthubd
+            target/aarch64-unknown-linux-musl/release/duthub-tui

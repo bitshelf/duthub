@@ -1,0 +1,61 @@
+name: Crate Compile & Regression
+
+on:
+  push:
+    branches: [main, next]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Locate Windows SDK fxc.exe for GPUI shaders
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\fxc.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if ($fxc) { "GPUI_FXC_PATH=$fxc" | Out-File -FilePath $env:GITHUB_ENV -Append }
+      - name: Format check
+        run: cargo fmt --all --check
+      - name: Clippy pedantic (all targets, all features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Workspace tests (all features)
+        run: cargo test --workspace --all-features
+
+  linux-native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install Linux system dependencies
+        run: sudo bash scripts/linux-deps.sh
+      - name: Format check
+        run: cargo fmt --all --check
+      - name: Clippy headless & TUI crates (all targets)
+        run: cargo clippy --workspace --exclude duthub-desktop --all-targets -- -D warnings
+      - name: Test headless & TUI crates
+        run: cargo test --workspace --exclude duthub-desktop
+
+  linux-aarch64-musl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - name: Install aarch64-linux-musl cross toolchain
+        run: |
+          mkdir -p "$HOME/.local/toolchains"
+          curl -fsSL https://musl.cc/aarch64-linux-musl-cross.tgz -o /tmp/aarch64-musl.tgz
+          tar -xzf /tmp/aarch64-musl.tgz -C "$HOME/.local/toolchains"
+      - name: Cross-compile static aarch64 duthubd
+        run: bash scripts/cross-aarch64.sh
