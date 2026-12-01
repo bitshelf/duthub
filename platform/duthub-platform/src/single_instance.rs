@@ -86,8 +86,7 @@ fn acquire_lock_file(name: &str) -> Result<std::fs::File, AlreadyRunning> {
 
     let base_dir = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+        .map_or_else(std::env::temp_dir, PathBuf::from)
         .join("duthub-locks");
     std::fs::create_dir_all(&base_dir).map_err(|_| AlreadyRunning)?;
     #[cfg(unix)]
