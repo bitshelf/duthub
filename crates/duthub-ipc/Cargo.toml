@@ -1,0 +1,25 @@
+[package]
+name = "duthub-ipc"
+description = "Local IPC transport (Windows named pipe / Unix socket), NDJSON framing, daemon discovery, and detached spawn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+duthub-core = { path = "../duthub-core" }
+duthub-proto = { path = "../duthub-proto" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "process", "rt", "sync", "time", "macros"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+uuid.workspace = true
