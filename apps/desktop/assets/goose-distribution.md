@@ -1,9 +1,11 @@
 # goose distribution provenance
 
 goose is **not bundled** with duthub and no goose bytes are shipped in `duthub.exe`
-or next to the release. This statement is published as
-`licenses/goose/PROVENANCE.md`; `scripts/release-gate.ps1` asserts that the shipped
-copy is byte-identical to this file and that the facts below still match the code.
+or next to the release. This statement lives at
+`apps/desktop/assets/goose-distribution.md` in the source repository; the release
+ships only `duthub.exe` and no licenses directory. `scripts/release-gate.ps1`
+asserts that the release has no `licenses` directory and that the facts below
+still match the code.
 
 ## Source and license
 

@@ -9,8 +9,9 @@
 #   Require valid Authenticode on duthub.exe unless unsigned builds are explicitly allowed.
 #      Push builds without a signing certificate can pass -AllowUnsigned and report a warning.
 #      Release notes report the actual status. Tagged builds require successful verification.
-#   Ship dist/licenses/goose/PROVENANCE.md byte-for-byte from the repository.
-#      Also verify LICENSE and NOTICE and reject obsolete bundled-goose notices.
+#   Ship duthub.exe alone: the release and its workflow artifact must not carry a
+#      licenses directory. Verify the repository LICENSE, NOTICE and provenance
+#      texts instead, and reject obsolete bundled-goose notices.
 #   Require a CycloneDX 1.7 SBOM and a clean duthub cargo-audit JSON report.
 #      Check cargo-audit's exit code separately. The workflow records it in the exit file.
 #      A nonzero exit means findings or an audit error. Downloaded goose is marked UNVERIFIED.
@@ -101,17 +102,6 @@ function Assert-NotContains([string]$Path, [string]$Text, [string]$Needle, [stri
     if ($Text.IndexOf($Needle, [System.StringComparison]::Ordinal) -ge 0) {
         Stop-Gate "$Label contains forbidden content '$Needle': $Path"
     }
-}
-
-function Assert-SameFile([string]$ExpectedPath, [string]$ActualPath, [string]$Label) {
-    Assert-File $ExpectedPath "$Label repository source"
-    Assert-File $ActualPath "$Label staged copy"
-    $expected = (Get-FileHash -LiteralPath $ExpectedPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    $actual = (Get-FileHash -LiteralPath $ActualPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($expected -ne $actual) {
-        Stop-Gate "$Label staged copy differs from the repository source: $ActualPath"
-    }
-    Write-Host "staged ok: $Label ($actual)"
 }
 
 function Read-JsonFile([string]$Path, [string]$Label) {
@@ -360,22 +350,16 @@ if ($null -ne $duthubSignature.SignerCertificate) {
 # Use an upstream distribution statement instead of reporting NotSigned.
 # bundle.rs and its Rust tests verify the upstream distribution status wording.
 
-# 5. Verify notices delivered with the release.
-# Require the release package to include the notices and provenance.
-# The bundled provenance must match the repository source byte for byte.
-# Reject obsolete files that claim goose is part of the package.
-$duthubLicenseOut = Join-Path $dist 'licenses\duthub\LICENSE'
-$duthubNoticeOut = Join-Path $dist 'licenses\duthub\NOTICE'
-$gooseProvenanceOut = Join-Path $dist 'licenses\goose\PROVENANCE.md'
-foreach ($name in @('LICENSE', 'NOTICE', 'manifest.json')) {
-    $stale = Join-Path $dist ('licenses\goose\' + $name)
-    if (Test-Path -LiteralPath $stale) {
-        Stop-Gate "release still carries bundled-era goose $name beside the executable: $stale; the new policy allows only licenses/goose/PROVENANCE.md (ADR-3 §9)"
-    }
+# 5. Verify the repository notices and the no-licenses packaging rule.
+# The release and its workflow artifact ship duthub.exe alone, so dist must not
+# contain a licenses directory. The source tree still carries LICENSE, NOTICE and
+# the goose provenance statement; the provenance facts are checked above.
+$licensesDir = Join-Path $dist 'licenses'
+if (Test-Path -LiteralPath $licensesDir) {
+    Stop-Gate "dist must not contain a licenses directory; the release and its workflow artifact ship duthub.exe alone: $licensesDir"
 }
-Assert-SameFile (Join-Path $repo 'LICENSE') $duthubLicenseOut 'duthub LICENSE'
-Assert-SameFile (Join-Path $repo 'NOTICE') $duthubNoticeOut 'duthub NOTICE'
-Assert-SameFile $provenanceFile $gooseProvenanceOut 'goose provenance'
+Assert-NonEmptyFile (Join-Path $repo 'LICENSE') 'repository LICENSE'
+Assert-NonEmptyFile (Join-Path $repo 'NOTICE') 'repository NOTICE'
 
 # 6. Verify the SBOM and audit reports.
 $sbomJson = Read-JsonFile $sbom 'CycloneDX SBOM'
@@ -422,14 +406,10 @@ if (Test-Path -LiteralPath $gooseAudit -PathType Leaf) {
 }
 
 # --- 7. SHA256SUMS --------------------------------------------------------------
-# Hash delivered executables, notices, provenance, SBOM, and audit artifacts.
-# Include the downloaded-goose audit status file.
-# The retired bundled-goose license, notice, and manifest are absent from the release.
+# Hash the delivered executable plus the SBOM and audit artifacts.
+# The release ships no licenses directory; repository notices are not staged.
 $checksumTargets = @(
     'duthub.exe',
-    'licenses/duthub/LICENSE',
-    'licenses/duthub/NOTICE',
-    'licenses/goose/PROVENANCE.md',
     'sbom/duthub.cdx.json',
     'sbom/audit.json',
     'sbom/audit-exit.txt',
@@ -480,7 +460,8 @@ The rolling upstream asset is not pinned: the installer records the measured
 SHA-256 in <config dir>/tools/goose/manifest.json with checksumVerified: false,
 and the runtime re-hashes the installed executable against that record before
 launch. goose runtime dependencies are UNVERIFIED at release time (ADR-3 §9).
-See licenses/goose/PROVENANCE.md and sbom/goose-audit-status.txt.
+See apps/desktop/assets/goose-distribution.md in the source repository and
+sbom/goose-audit-status.txt in this artifact.
 
 Authenticode
 ------------
@@ -488,8 +469,8 @@ duthub.exe                    $duthubStatus
 goose                         not verified by duthub (not bundled; no signature claim)
 
 See sbom/ for the CycloneDX SBOM and cargo-audit report of duthub itself.
-SHA256SUMS covers duthub.exe, the shipped licence/provenance files and the sbom
-files in this release.
+SHA256SUMS covers duthub.exe and the sbom files in this artifact.
+The release ships no licenses directory.
 "@
 Assert-Contains $notes $releaseNotes 'checksumVerified: false' 'release notes must keep the fact that goose checksums are unpinned'
 Assert-Contains $notes $releaseNotes 'UNVERIFIED' 'release notes must mark goose runtime dependencies as unverified'

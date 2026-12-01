@@ -32,8 +32,9 @@ measured SHA-256 of the downloaded archive in
 (unverified download, stated honestly); the runtime re-hashes the installed
 executable against that record before launch. Version gate: >= 1.60.2.
 
-Each release ships a machine-readable provenance statement as
-`licenses/goose/PROVENANCE.md` (source: `apps/desktop/assets/goose-distribution.md`).
+The source repository publishes the machine-readable provenance statement as
+`apps/desktop/assets/goose-distribution.md`. The release ships only `duthub.exe`
+and no licenses directory.
 See `docs/decisions/ADR-3-GOOSE-BUNDLE.md` §9 for the distribution contract and
 `scripts/release-gate.ps1` for the release checks.
 

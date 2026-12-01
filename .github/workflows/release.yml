@@ -95,27 +95,19 @@ jobs:
 
       - name: Stage artifact
         shell: pwsh
-        # Stage duthub.exe for the release. License and provenance files stay in the
-        # workflow artifact for verification only; the release itself ships the
-        # executable alone. Users install goose from Tool Downloads.
-        # The old assets/goose license, notice, and manifest are no longer in the tree.
+        # Stage only duthub.exe: the release and its workflow artifact carry the
+        # executable alone, with no licenses directory. Users install goose from
+        # Tool Downloads; licence and provenance texts stay in the source tree.
         run: |
           New-Item -ItemType Directory -Path dist | Out-Null
           Copy-Item .\target\release\duthub.exe .\dist\duthub.exe
-          New-Item -ItemType Directory -Force -Path dist\licenses\duthub | Out-Null
-          Copy-Item LICENSE dist\licenses\duthub\LICENSE
-          Copy-Item NOTICE dist\licenses\duthub\NOTICE
-          New-Item -ItemType Directory -Force -Path dist\licenses\goose | Out-Null
-          Copy-Item apps\desktop\assets\goose-distribution.md dist\licenses\goose\PROVENANCE.md
           Get-ChildItem -Recurse dist | Select-Object FullName, Length
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: duthub-windows-x64
-          path: |
-            dist/duthub.exe
-            dist/licenses/**
+          path: dist/duthub.exe
           if-no-files-found: error
 
   regression:
@@ -322,11 +314,17 @@ jobs:
       - name: Replace any existing release for this tag
         # Re-publishing a tag must start from a clean release so the asset list
         # contains exactly what this run uploads and no stale body text remains.
+        # Do not swallow delete failures: a leftover asset would make the upload
+        # fail with 422, and the job should stop on a real API/permission error.
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release delete "${GITHUB_REF_NAME}" --yes || true
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release delete "${GITHUB_REF_NAME}" --yes
+          else
+            echo "No existing release for ${GITHUB_REF_NAME}; nothing to delete."
+          fi
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
