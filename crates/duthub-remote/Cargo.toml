@@ -1,0 +1,31 @@
+[package]
+name = "duthub-remote"
+description = "Embedded pure-Rust SSH transport (key, agent, and password auth) for remote duthubd bridge connections"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+duthub-core = { path = "../duthub-core" }
+duthub-ipc = { path = "../duthub-ipc" }
+duthub-proto = { path = "../duthub-proto" }
+russh.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+duthub-daemon = { package = "duthubd", path = "../../apps/duthubd", default-features = false }
+duthub-headless = { path = "../duthub-headless" }
+rand = "0.10"
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
