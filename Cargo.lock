@@ -720,6 +720,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "duthub-agent"
+version = "0.2.0"
+dependencies = [
+ "duthub-core",
+ "duthub-mcp",
+ "duthub-sandbox",
+ "duthub-tooldown",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "duthub-control"
 version = "0.2.0"
 dependencies = [

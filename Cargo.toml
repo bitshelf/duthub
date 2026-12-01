@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/duthub-a2a",
     "crates/duthub-adb",
+    "crates/duthub-agent",
     "crates/duthub-control",
     "crates/duthub-core",
     "crates/duthub-device",
