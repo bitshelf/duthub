@@ -79,7 +79,6 @@ fn sanitize_guard_name(raw: &str) -> String {
 
 #[cfg(not(windows))]
 fn acquire_lock_file(name: &str) -> Result<std::fs::File, AlreadyRunning> {
-    use fs4::fs_std::FileExt;
     use std::fs::OpenOptions;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -103,9 +102,9 @@ fn acquire_lock_file(name: &str) -> Result<std::fs::File, AlreadyRunning> {
         .write(true)
         .open(&lock_path)
         .map_err(|_| AlreadyRunning)?;
-    match file.try_lock_exclusive() {
-        Ok(true) => Ok(file),
-        Ok(false) | Err(_) => Err(AlreadyRunning),
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(_) => Err(AlreadyRunning),
     }
 }
 

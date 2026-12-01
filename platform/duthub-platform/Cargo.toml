@@ -16,7 +16,6 @@ tokio = { workspace = true, features = ["net"] }
 tracing.workspace = true
 
 [target.'cfg(not(windows))'.dependencies]
-fs4 = "1.1"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6.3", features = ["windows-native"] }

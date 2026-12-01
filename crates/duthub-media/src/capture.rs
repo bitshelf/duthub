@@ -570,14 +570,17 @@ async fn pull(State(stream): State<Arc<Stream>>) -> Response {
         .into_response()
 }
 
+#[cfg(windows)]
 fn command(path: &Path) -> Command {
+    use std::os::windows::process::CommandExt;
     let mut command = Command::new(path);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW (SDL creates the preview window).
-    }
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW (SDL creates the preview window).
     command
+}
+
+#[cfg(not(windows))]
+fn command(path: &Path) -> Command {
+    Command::new(path)
 }
 
 fn executable(spec: &str, default: &str) -> Result<PathBuf, String> {
