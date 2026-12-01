@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "apps/duthub-tui",
     "apps/duthubd",
     "crates/duthub-a2a",
     "crates/duthub-adb",
