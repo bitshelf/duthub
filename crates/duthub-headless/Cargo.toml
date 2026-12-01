@@ -1,0 +1,38 @@
+[package]
+name = "duthub-headless"
+description = "Transport-agnostic headless DaemonCore runtime owning devices, protocols, agents, and scheduler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+real-hardware = ["duthub-device/real-hardware", "duthub-control/real-hardware"]
+
+[dependencies]
+duthub-a2a = { path = "../duthub-a2a" }
+duthub-adb = { path = "../duthub-adb" }
+duthub-agent = { path = "../duthub-agent" }
+duthub-control = { path = "../duthub-control" }
+duthub-core = { path = "../duthub-core" }
+duthub-device = { path = "../duthub-device" }
+duthub-flash = { path = "../duthub-flash" }
+duthub-hid = { path = "../duthub-hid" }
+duthub-mcp = { path = "../duthub-mcp" }
+duthub-media = { path = "../duthub-media" }
+duthub-openocd = { path = "../duthub-openocd" }
+duthub-sandbox = { path = "../duthub-sandbox" }
+duthub-tooldown = { path = "../duthub-tooldown" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
