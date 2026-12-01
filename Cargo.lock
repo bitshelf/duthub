@@ -989,6 +989,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "duthubd"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "duthub-core",
+ "duthub-headless",
+ "duthub-ipc",
+ "duthub-platform",
+ "duthub-proto",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "dyn-clone"
 version = "1.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,39 @@
+[package]
+name = "duthubd"
+description = "Headless duthub daemon binary and IPC/SSH bridge server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "duthub_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "duthubd"
+path = "src/main.rs"
+
+[features]
+default = ["real-hardware"]
+real-hardware = ["duthub-headless/real-hardware"]
+
+[dependencies]
+anyhow.workspace = true
+duthub-core = { path = "../../crates/duthub-core" }
+duthub-headless = { path = "../../crates/duthub-headless" }
+duthub-ipc = { path = "../../crates/duthub-ipc" }
+duthub-platform = { path = "../../platform/duthub-platform" }
+duthub-proto = { path = "../../crates/duthub-proto" }
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

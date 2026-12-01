@@ -19,5 +19,16 @@ pub use core::{
     DAEMON_EVENT_CAPACITY, DaemonCore, DaemonError, DaemonEvent, DaemonOptions, DaemonStatus,
     SCHEDULER_INTERVAL,
 };
+pub use duthub_device::SessionKind;
+pub use duthub_mcp::state::McpState;
 pub use hold_lease::{HoldError, HoldLeaseManager};
 pub use probe_host::ProbeHost;
+
+/// Detect the host's preferred non-loopback LAN IPv4 address for advertising
+/// LAN-reachable MCP HTTP endpoints (returns `None` when offline or loopback-only).
+#[must_use]
+pub fn detect_lan_ipv4() -> Option<std::net::IpAddr> {
+    let wildcard = std::net::SocketAddr::from(([0, 0, 0, 0], 1));
+    let advertised = duthub_mcp::transport::advertised_endpoint(wildcard).ip();
+    (!advertised.is_loopback() && !advertised.is_unspecified()).then_some(advertised)
+}
