@@ -1,0 +1,78 @@
+//! Pure localization of structured [`duthub_core::alerts::AlertItem`] payloads.
+
+use duthub_core::alerts::{AlertCode, AlertItem, AlertText};
+
+use crate::i18n::{Lang, format_template, t};
+
+/// Render an [`AlertItem`] into localized `(title, detail)` text for UI banners and tray toasts.
+#[must_use]
+pub fn localize_alert(item: &AlertItem, lang: Lang) -> (String, String) {
+    match &item.text {
+        AlertText::Raw { title, detail } => (title.clone(), detail.clone()),
+        AlertText::Templated { code, args } => {
+            let arg_pairs: Vec<(&str, &str)> =
+                args.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            if let Some((title_key, detail_key)) = code_keys(*code) {
+                let raw_title = t(lang, title_key);
+                let raw_detail = t(lang, detail_key);
+                if raw_title != "(i18n missing)" && raw_detail != "(i18n missing)" {
+                    return (
+                        format_template(raw_title, &arg_pairs),
+                        format_template(raw_detail, &arg_pairs),
+                    );
+                }
+            }
+            item.text.fallback_english()
+        }
+    }
+}
+
+const fn code_keys(code: AlertCode) -> Option<(&'static str, &'static str)> {
+    match code {
+        AlertCode::HeartbeatLost => Some(("alertHeartbeatLostTitle", "alertHeartbeatLostDetail")),
+        AlertCode::ControlFailed => Some(("alertControlFailedTitle", "alertControlFailedDetail")),
+        AlertCode::RelayBoardOffline => Some((
+            "alertRelayBoardOfflineTitle",
+            "alertRelayBoardOfflineDetail",
+        )),
+        AlertCode::MediaDisconnected => Some((
+            "alertMediaDisconnectedTitle",
+            "alertMediaDisconnectedDetail",
+        )),
+        AlertCode::UsbDebugDisconnected => Some((
+            "alertUsbDebugDisconnectedTitle",
+            "alertUsbDebugDisconnectedDetail",
+        )),
+        AlertCode::SerialOpenFailed => {
+            Some(("alertSerialOpenFailedTitle", "alertSerialOpenFailedDetail"))
+        }
+        AlertCode::SerialGarbled => Some(("alertSerialGarbledTitle", "alertSerialGarbledDetail")),
+        AlertCode::AgentNotice => Some(("alertAgentNoticeTitle", "alertAgentNoticeDetail")),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use duthub_core::alerts::{AlertLevel, AlertSource};
+
+    #[test]
+    fn raw_alerts_pass_through_verbatim() {
+        let item = AlertItem {
+            id: 1,
+            dut_id: "board-a".into(),
+            source: AlertSource::Heartbeat,
+            level: AlertLevel::Error,
+            text: AlertText::Raw {
+                title: "Board offline".into(),
+                detail: "3 probes missed".into(),
+            },
+            at: 0,
+            repeat: 1,
+        };
+        let (title, detail) = localize_alert(&item, Lang::EN_US);
+        assert_eq!(title, "Board offline");
+        assert_eq!(detail, "3 probes missed");
+    }
+}

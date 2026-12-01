@@ -26,7 +26,7 @@ anyhow.workspace = true
 duthub-core = { path = "../../crates/duthub-core" }
 duthub-headless = { path = "../../crates/duthub-headless" }
 duthub-ipc = { path = "../../crates/duthub-ipc" }
-duthub-platform = { path = "../../platform/duthub-platform" }
+duthub-platform = { path = "../../platform/duthub-platform", features = ["hid"] }
 duthub-proto = { path = "../../crates/duthub-proto" }
 serde.workspace = true
 serde_json.workspace = true
