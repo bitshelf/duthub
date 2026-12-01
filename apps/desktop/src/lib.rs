@@ -9,6 +9,7 @@
 pub mod alert_text;
 pub mod core_handle;
 pub mod i18n;
+pub mod remote_ui;
 pub mod theme;
 pub mod tray;
 pub mod workbench;
