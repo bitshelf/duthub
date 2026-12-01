@@ -3,6 +3,7 @@
 //! `// SAFETY:` comment and every `unsafe fn` must document `# Safety`.
 
 pub(crate) mod console_probe;
+#[cfg(feature = "hid")]
 pub(crate) mod hid;
 pub(crate) mod job;
 pub(crate) mod pipe;
