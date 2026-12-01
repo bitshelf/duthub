@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# duthub regression gate
+# Local checks do not open the desktop window unless requested.
+set -euo pipefail
+usage="Usage: scripts/regression [--desktop-self-test]"
+desktop_self_test=false
+case "$#:${1:-}" in
+    0:) ;;
+    1:--desktop-self-test) desktop_self_test=true ;;
+    1:--help|1:-h) echo "$usage"; exit 0 ;;
+    *) echo "$usage" >&2; exit 2 ;;
+esac
+# Resolve the repository root with shell builtins only. When Git Bash is spawned
+# directly by a Windows process, PATH may not contain the MSYS bin directory, so
+# `dirname` fails and `cd` silently lands in an unrelated directory.
+case "$0" in
+    */*) script_dir="${0%/*}" ;;
+    *) script_dir=. ;;
+esac
+cd "$script_dir/.."
+if [ ! -f Cargo.toml ]; then
+    echo "regression: Cargo.toml not found in $PWD" >&2
+    exit 1
+fi
+export PATH="$HOME/.cargo/bin:$PATH"
+# Cap build parallelism to avoid Windows commit-charge / PDB mmap exhaustion;
+# callers can still override CARGO_BUILD_JOBS explicitly.
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
+echo "cargo build jobs: $CARGO_BUILD_JOBS"
+
+steps=3
+if $desktop_self_test; then
+    steps=4
+fi
+
+echo "[1/$steps] cargo fmt --check"
+cargo fmt --all --check
+
+echo "[2/$steps] cargo clippy --workspace --all-targets --all-features -- -D warnings"
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+echo "[3/$steps] cargo test --workspace"
+cargo test --workspace --quiet
+
+if $desktop_self_test; then
+    echo "[4/$steps] desktop self-test"
+    if [ -d apps/duthubd ]; then
+        cargo build -q -p duthubd
+    fi
+    cargo run -q -p duthub-desktop -- --self-test
+fi
+
+echo "REGRESSION OK"

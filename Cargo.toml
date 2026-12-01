@@ -1,0 +1,60 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/duthub-core",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+future_incompatible = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
+await_holding_lock = "deny"
+dbg_macro = "warn"
+collection_is_never_read = "warn"
+inefficient_to_string = "warn"
+flat_map_option = "warn"
+# Internal workspace crates and GPUI renderers: keep pedantic active for all
+# correctness/idiom/safety/ownership lints while exempting boilerplate doc
+# sections and UI render-function length thresholds.
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"
+
+[workspace.dependencies]
+async-trait = "0.1.92"
+base64 = "0.23.1"
+serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde_json = "1.0.154"
+sha2 = "0.11.2"
+subtle = "2.6"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = "1.54.1"
+tracing = "0.1.44"
+uuid = { version = "1.29.3", features = ["v4"] }
+
+[profile.dev]
+# Line-tables-only debuginfo preserves backtraces while cutting Windows PDB size
+# and link time significantly in the shared repository target/ directory.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.bench]
+# Line-tables-only debuginfo supports samply, cargo-flamegraph, and CodSpeed
+# symbolization without inflating Windows PDB files; override with
+# CARGO_PROFILE_BENCH_DEBUG=true when variable-level symbols are required.
+debug = "line-tables-only"
