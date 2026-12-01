@@ -6,6 +6,7 @@ members = [
     "crates/duthub-core",
     "crates/duthub-device",
     "crates/duthub-flash",
+    "crates/duthub-media",
     "crates/duthub-tooldown",
     "platform/duthub-platform",
 ]
@@ -41,6 +42,7 @@ too_many_lines = "allow"
 [workspace.dependencies]
 alacritty_terminal = "0.26"
 async-trait = "0.1.92"
+axum = "0.8.9"
 base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 fancy-regex = "0.20.2"

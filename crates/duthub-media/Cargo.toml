@@ -1,0 +1,26 @@
+[package]
+name = "duthub-media"
+description = "Headless FFmpeg/MPEG-TS video capture engine, demand ledger, and capture-device watcher for duthubd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+duthub-adb = { path = "../duthub-adb" }
+duthub-core = { path = "../duthub-core" }
+duthub-tooldown = { path = "../duthub-tooldown" }
+fancy-regex.workspace = true
+futures-util = "0.3.34"
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
