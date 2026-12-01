@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/duthub-core",
+    "platform/duthub-platform",
 ]
 
 [workspace.package]
