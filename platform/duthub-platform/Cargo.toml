@@ -1,0 +1,39 @@
+[package]
+name = "duthub-platform"
+description = "OS platform adapters for duthub: Win32 FFI isolation, single-instance guards, user-only named pipes, and secret stores"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+duthub-core = { path = "../../crates/duthub-core" }
+tokio = { workspace = true, features = ["net"] }
+tracing.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
+fs4 = "1.1"
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6.3", features = ["windows-native"] }
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "io-util", "time"] }
