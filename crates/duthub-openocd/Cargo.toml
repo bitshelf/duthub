@@ -1,0 +1,21 @@
+[package]
+name = "duthub-openocd"
+description = "OpenOCD configuration, Tcl RPC wire client, and headless debug probe session host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+duthub-core = { path = "../duthub-core" }
+duthub-tooldown = { path = "../duthub-tooldown" }
+serde.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "process", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "io-util"] }

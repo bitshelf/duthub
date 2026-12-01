@@ -1,0 +1,15 @@
+[package]
+name = "duthub-hid"
+description = "Headless HID device matching and keyboard/mouse/raw report encoding for duthubd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+duthub-core = { path = "../duthub-core" }
+serde.workspace = true
+thiserror.workspace = true
