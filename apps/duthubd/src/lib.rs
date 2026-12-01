@@ -1,0 +1,8 @@
+//! `duthub_daemon` library: IPC server dispatcher and SSH `bridge` runtime.
+
+#![forbid(unsafe_code)]
+
+pub mod bridge;
+pub mod server;
+
+pub use server::{ServerContext, serve_connection};
