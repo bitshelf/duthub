@@ -517,6 +517,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "duthub-hid"
+version = "0.2.0"
+dependencies = [
+ "duthub-core",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "duthub-media"
 version = "0.2.0"
 dependencies = [
@@ -535,10 +544,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "duthub-openocd"
+version = "0.2.0"
+dependencies = [
+ "duthub-core",
+ "duthub-tooldown",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "duthub-platform"
 version = "0.2.0"
 dependencies = [
  "duthub-core",
+ "duthub-hid",
  "fs4",
  "keyring",
  "tempfile",
@@ -2155,6 +2177,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

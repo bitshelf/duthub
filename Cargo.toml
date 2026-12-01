@@ -6,7 +6,9 @@ members = [
     "crates/duthub-core",
     "crates/duthub-device",
     "crates/duthub-flash",
+    "crates/duthub-hid",
     "crates/duthub-media",
+    "crates/duthub-openocd",
     "crates/duthub-tooldown",
     "platform/duthub-platform",
 ]
