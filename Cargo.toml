@@ -8,6 +8,7 @@ members = [
     "crates/duthub-core",
     "crates/duthub-device",
     "crates/duthub-flash",
+    "crates/duthub-headless",
     "crates/duthub-hid",
     "crates/duthub-mcp",
     "crates/duthub-media",

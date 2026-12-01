@@ -796,6 +796,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "duthub-headless"
+version = "0.2.0"
+dependencies = [
+ "duthub-a2a",
+ "duthub-adb",
+ "duthub-agent",
+ "duthub-control",
+ "duthub-core",
+ "duthub-device",
+ "duthub-flash",
+ "duthub-hid",
+ "duthub-mcp",
+ "duthub-media",
+ "duthub-openocd",
+ "duthub-sandbox",
+ "duthub-tooldown",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "duthub-hid"
 version = "0.2.0"
 dependencies = [
