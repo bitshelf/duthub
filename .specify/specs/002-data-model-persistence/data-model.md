@@ -1,0 +1,103 @@
+# Data Model Schema Reference
+
+Source of truth: `crates/duthub-core/src/model.rs` and `crates/duthub-core/src/node.rs`. All persisted JSON objects use `#[serde(rename_all = "camelCase")]`.
+
+## `SettingsFile` (`settings.json`)
+
+Defined at `crates/duthub-core/src/model.rs:12-58`:
+
+| JSON Key | Rust Type | Default / Serialization Rule |
+| --- | --- | --- |
+| `version` | `u32` | Required (`1`) |
+| `appearance` | `Appearance` | Required (`theme`, `language`, `platform`) |
+| `terminal` | `TerminalSettings` | `#[serde(default)]` |
+| `commands` | `Vec<QuickCommand>` | `#[serde(default)]` |
+| `flashTools` | `Vec<FlashToolPreset>` | `#[serde(default)]` |
+| `agent` | `AgentSettings` | `#[serde(default)]` |
+| `tools` | `ToolsSettings` | `#[serde(default)]` (includes optional `capture` & `download`) |
+| `a2a` | `Option<A2aConfig>` | Omitted when `None` (tokens stay in OS keyring) |
+| `workspaceDir` | `Option<String>` | Omitted when `None` |
+| `dutStorageGib` | `Option<u32>` | Omitted when `None` |
+| `alerts` | `GlobalAlertSettings` | Omitted when default |
+| `agentAccess` | `AgentAccessSettings` | Omitted when default (`enabled = true`, `lanAccess = true`, `httpPort = 8797`, `leaseTtlSecs = 120`, `experimentalFileUploads = true`) `[crates/duthub-core/src/agent_access.rs:79-115,160-174]` |
+| `serial` | `SerialSettings` | Omitted when default |
+
+### `tools.capture` (`CaptureSettings`)
+
+Defined at `crates/duthub-core/src/model.rs:566-590`:
+
+| JSON Key | Rust Type | Default / Rule |
+| --- | --- | --- |
+| `ffmpeg` | `String` | `""` |
+| `ffplay` | `String` | `""` |
+| `listenIp` | `String` | `""` |
+| `idleSecs` | `Option<u32>` | `None` (effective default `60`, accepted range `1..=3600`); omitted when `None` |
+| `keepWarmOnClose` | `bool` | `false`; omitted when `false` |
+| `preWarmOnStart` | `bool` | `false`; omitted when `false` |
+
+### `tools.download` (`ToolDownloadSettings`)
+
+Defined at `crates/duthub-core/src/model.rs:601-607`:
+
+- `proxy`: `DownloadProxySettings` (`off` | `env` | `custom` with `url`), omitted when default.
+- `urls`: `BTreeMap<String, String>` archive URL overrides, omitted when empty.
+
+## `DutConfig` (`duts.json` items)
+
+Defined at `crates/duthub-core/src/model.rs:926-953`:
+
+| JSON Key | Rust Type | Notes |
+| --- | --- | --- |
+| `id` | `String` | Stable DUT identifier (never regenerated on rename) |
+| `name` | `String` | Display name |
+| `serial` | `SerialConfig` | `host`, `port`, `baud` (default `115200`), `format` (`8N1`), optional `referenceLog`, `splitLogs`, `referenceSimilarity` |
+| `adb` | `AdbConfig` | `mode`, `host`, `serial`, `tool` (`adb`/`hdc`) |
+| `relay` | `RelayConfig` | Tagged by `mode`: `disabled` \| `usb_serial` \| `usb_board` \| `snmp_pdu` `[crates/duthub-core/src/model.rs:1111-1135]` |
+| `mcp` | `McpConfig` | Tagged by `transport`: `streamable_http` \| `stdio` |
+| `a2a` | `DutA2aConfig` | Omitted when default |
+| `flash` | `FlashConfig` | Flash preset/tool configuration |
+| `media` | `DutMediaConfig` | HDMI / camera / aux capture bindings with optional `description`; omitted when empty |
+| `heartbeat` | `HeartbeatConfig` | Omitted when default (disabled) |
+| `openocd` | `OpenOcdConfig` | Omitted when default |
+| `hid` | `HidConfig` | Omitted when default |
+
+### `OpenOcdConfig` (corrected from source)
+
+Defined at `crates/duthub-core/src/model.rs:958-982` (all default/empty fields skipped on serialize):
+
+| JSON Key | Rust Type | Notes |
+| --- | --- | --- |
+| `enabled` | `bool` | Default `false` |
+| `adapter` | `String` | Interface adapter config (e.g. `cmsis-dap`, `ftdi/ft2232h`) |
+| `probeSerial` | `String` | Optional USB probe serial number for multi-probe benches |
+| `transport` | `String` | Debug transport (`swd` \| `jtag`) |
+| `target` | `String` | Target script (e.g. `stm32f4x`, `rk3576`) |
+| `speedKhz` | `Option<u32>` | Optional adapter clock speed in kHz |
+| `executable` | `String` | Optional explicit `OpenOCD` binary path (falls back to `PATH`) |
+| `extraArgs` | `Vec<String>` | Additional `OpenOCD` command-line arguments |
+
+### `HidConfig` (corrected from source)
+
+Defined at `crates/duthub-core/src/model.rs:994-1007` (all default/empty fields skipped on serialize):
+
+| JSON Key | Rust Type | Notes |
+| --- | --- | --- |
+| `enabled` | `bool` | Default `false` |
+| `vendorId` | `Option<u16>` | USB VID |
+| `productId` | `Option<u16>` | USB PID |
+| `serial` | `String` | Optional HID device serial number |
+| `usagePage` | `Option<u16>` | Optional HID usage page filter |
+| `usage` | `Option<u16>` | Optional HID usage filter |
+
+### `RelayDriverKind` & `RelayChannels`
+
+- `RelayDriverKind` `[crates/duthub-core/src/model.rs:789-822]`: currently `Ch340` (`"CH340"`). `from_id` maps `""`, `"CH340"` (case-insensitive), and legacy `"usb-serial-relay"` to `Ch340`; unknown IDs return `None`.
+- `RelayChannels` `[crates/duthub-core/src/model.rs:1157-1165+]`: `power`, `reset`, optional `powerKey`, optional `download`, plus custom keys (`CustomRelayKey`: `id`, `name`, `description`, `channel`).
+
+## `DutNode` Projection (`crates/duthub-core/src/node.rs`)
+
+- `RelayRole` (L25): `power` | `reset` | `power_key` | `download` | `custom(String)`.
+- `NodeResource` (L37, `#[non_exhaustive]`, tagged `kind`): `uart`, `relay`, `snmp_power`, `adb`, `capture`, `open_ocd`, `hid`.
+- `NodeCapability` (L88, `#[non_exhaustive]`): `uart_console`, `power`, `reset`, `enter_download`, `adb_shell`, `video_capture`, `flash`, `probe_debug`, `hid_inject`.
+- `NodeRecipe` (L104, `#[non_exhaustive]`): `reboot`, `reboot_into_download`.
+- `RecipeStep` (L132, `#[non_exhaustive]`): `power_cycle` (`DutAction::Power`), `reset` (`DutAction::Reset`), `enter_download` (`DutAction::Relay`).

@@ -1,0 +1,5 @@
+# Allow ripgrep and AI agents to search SDD memory, specs, templates, and shared skills
+!.specify/memory/
+!.specify/specs/
+!.specify/templates/
+!.agents/skills/
