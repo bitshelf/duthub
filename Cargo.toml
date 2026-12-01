@@ -13,6 +13,7 @@ members = [
     "crates/duthub-mcp",
     "crates/duthub-media",
     "crates/duthub-openocd",
+    "crates/duthub-proto",
     "crates/duthub-sandbox",
     "crates/duthub-tooldown",
     "crates/duthub-transfer",
