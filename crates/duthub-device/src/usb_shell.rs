@@ -1,0 +1,265 @@
+//! Headless PTY host for USB debug shells (`adb shell` / `hdc shell`).
+//!
+//! Owns the PTY master, child process, and `alacritty_terminal` emulator grid
+//! inside `duthubd` so thin clients (GPUI / TUI) only receive [`ScreenSnapshot`]
+//! updates and forward keystrokes.
+
+use std::fmt;
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+
+use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+use duthub_core::ipc::ScreenSnapshot;
+use duthub_core::model::AdbConfig;
+use duthub_core::util::lock_unpoisoned;
+use duthub_core::{DeviceError, DeviceResult};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+use crate::term::{create_term, snapshot_screen};
+
+/// Command arguments derived from a saved [`AdbConfig`] for spawning a USB shell.
+#[must_use]
+pub fn shell_command_args(binding: &AdbConfig) -> Option<(String, Vec<String>)> {
+    if binding.mode == "disabled" {
+        return None;
+    }
+    let target = binding.serial.trim();
+    if target.is_empty() && !binding.auto_detect() {
+        return None;
+    }
+    if binding.tool == "hdc" {
+        let mut args = Vec::new();
+        if !target.is_empty() {
+            args.push("-t".to_owned());
+            args.push(target.to_owned());
+        }
+        args.push("shell".to_owned());
+        Some(("hdc".to_owned(), args))
+    } else {
+        let mut args = Vec::new();
+        if !target.is_empty() {
+            args.push("-s".to_owned());
+            args.push(target.to_owned());
+        }
+        args.push("shell".to_owned());
+        Some(("adb".to_owned(), args))
+    }
+}
+
+/// Live headless PTY shell session managed by `DaemonCore`.
+pub struct UsbShellSession {
+    pty: Box<dyn MasterPty + Send>,
+    child: Option<Box<dyn Child + Send + Sync>>,
+    stopped: Arc<AtomicBool>,
+    tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    latest_screen: Arc<Mutex<Option<ScreenSnapshot>>>,
+    grid: PtySize,
+    resize: Arc<Mutex<PtySize>>,
+}
+
+impl fmt::Debug for UsbShellSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UsbShellSession")
+            .field("rows", &self.grid.rows)
+            .field("cols", &self.grid.cols)
+            .field("stopped", &self.stopped.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl UsbShellSession {
+    /// Spawn a new PTY session running `program` with `args`.
+    pub fn spawn(program: &str, args: &[String], rows: u16, cols: u16) -> DeviceResult<Self> {
+        let size = PtySize {
+            rows: rows.max(4),
+            cols: cols.max(20),
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(size)
+            .map_err(|err| DeviceError::Invalid(format!("openpty failed: {err}")))?;
+
+        let mut cmd = CommandBuilder::new(program);
+        for arg in args {
+            cmd.arg(arg);
+        }
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|err| DeviceError::Invalid(format!("spawn {program} failed: {err}")))?;
+
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|err| DeviceError::Invalid(format!("clone PTY reader failed: {err}")))?;
+        let mut writer = pair
+            .master
+            .take_writer()
+            .map_err(|err| DeviceError::Invalid(format!("take PTY writer failed: {err}")))?;
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let latest_screen = Arc::new(Mutex::new(None));
+        let resize = Arc::new(Mutex::new(size));
+
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(256);
+        let write_stop = Arc::clone(&stopped);
+        let _ = std::thread::Builder::new()
+            .name("duthub-usb-shell-tx".to_owned())
+            .spawn(move || {
+                while let Ok(bytes) = rx.recv() {
+                    if write_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if writer.write_all(&bytes).is_err() {
+                        break;
+                    }
+                    let _ = writer.flush();
+                }
+            });
+
+        let read_stop = Arc::clone(&stopped);
+        let screen_out = Arc::clone(&latest_screen);
+        let read_resize = Arc::clone(&resize);
+        let initial_rows = usize::from(size.rows);
+        let initial_cols = usize::from(size.cols);
+        let _ = std::thread::Builder::new()
+            .name("duthub-usb-shell-rx".to_owned())
+            .spawn(move || {
+                let mut term = create_term();
+                term.resize(crate::term::TermGrid {
+                    cols: initial_cols,
+                    rows: initial_rows,
+                });
+                let mut applied = size;
+                let mut parser: Processor<StdSyncHandler> = Processor::new();
+                let mut buf = [0u8; 4096];
+                while !read_stop.load(Ordering::Relaxed) {
+                    let desired = *lock_unpoisoned(&read_resize);
+                    if desired.rows != applied.rows || desired.cols != applied.cols {
+                        term.resize(crate::term::TermGrid {
+                            cols: usize::from(desired.cols),
+                            rows: usize::from(desired.rows),
+                        });
+                        applied = desired;
+                    }
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            parser.advance(&mut term, &buf[..n]);
+                            let snap = snapshot_screen(&term);
+                            *lock_unpoisoned(&screen_out) = Some(snap);
+                        }
+                    }
+                }
+                read_stop.store(true, Ordering::Relaxed);
+            });
+
+        Ok(Self {
+            pty: pair.master,
+            child: Some(child),
+            stopped,
+            tx: Some(tx),
+            latest_screen,
+            grid: size,
+            resize,
+        })
+    }
+
+    /// Enqueue raw bytes to the PTY child stdin.
+    pub fn write(&self, bytes: Vec<u8>) -> DeviceResult<()> {
+        let Some(tx) = &self.tx else {
+            return Err(DeviceError::Invalid("USB shell session is closed".into()));
+        };
+        tx.try_send(bytes)
+            .map_err(|err| DeviceError::Invalid(format!("USB shell write queue error: {err}")))
+    }
+
+    /// Resize the PTY and emulator grid.
+    pub fn resize(&mut self, rows: u16, cols: u16) -> DeviceResult<()> {
+        let next = PtySize {
+            rows: rows.max(4),
+            cols: cols.max(20),
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        if next.rows == self.grid.rows && next.cols == self.grid.cols {
+            return Ok(());
+        }
+        self.pty
+            .resize(next)
+            .map_err(|err| DeviceError::Invalid(format!("PTY resize failed: {err}")))?;
+        self.grid = next;
+        *lock_unpoisoned(&self.resize) = next;
+        Ok(())
+    }
+
+    /// Take the latest screen snapshot if updated since the last poll.
+    #[must_use]
+    pub fn take_screen(&self) -> Option<ScreenSnapshot> {
+        lock_unpoisoned(&self.latest_screen).take()
+    }
+
+    /// Whether the underlying PTY reader has exited.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    /// Terminate the child process and mark the session stopped.
+    pub fn close(&mut self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        self.tx = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for UsbShellSession {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_command_args_builds_adb_and_hdc_invocations() {
+        let disabled = AdbConfig::default();
+        assert_eq!(shell_command_args(&disabled), None);
+
+        let adb = AdbConfig {
+            mode: "manual".into(),
+            host: "local".into(),
+            serial: "0402101560".into(),
+            tool: "adb".into(),
+        };
+        assert_eq!(
+            shell_command_args(&adb),
+            Some((
+                "adb".into(),
+                vec!["-s".into(), "0402101560".into(), "shell".into()]
+            ))
+        );
+
+        let hdc = AdbConfig {
+            mode: "manual".into(),
+            host: "local".into(),
+            serial: "HDC-01".into(),
+            tool: "hdc".into(),
+        };
+        assert_eq!(
+            shell_command_args(&hdc),
+            Some((
+                "hdc".into(),
+                vec!["-t".into(), "HDC-01".into(), "shell".into()]
+            ))
+        );
+    }
+}
