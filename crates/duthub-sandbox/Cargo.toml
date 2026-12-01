@@ -1,0 +1,28 @@
+[package]
+name = "duthub-sandbox"
+description = "Cross-platform OS-enforced sandbox built on Microsoft Execution Containers (mxc-sdk)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Kept as a named feature for cross-build scripts; Linux targets always enable
+# vendored OpenSSL below so native and aarch64 cross-builds need no libssl-dev.
+vendored-openssl = []
+
+[dependencies]
+base64.workspace = true
+mxc-sdk.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+openssl = { version = "0.10", features = ["vendored"] }
+
+[dev-dependencies]
+tempfile.workspace = true
