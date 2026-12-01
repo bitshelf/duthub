@@ -10,6 +10,7 @@ members = [
     "crates/duthub-flash",
     "crates/duthub-headless",
     "crates/duthub-hid",
+    "crates/duthub-ipc",
     "crates/duthub-mcp",
     "crates/duthub-media",
     "crates/duthub-openocd",

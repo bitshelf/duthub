@@ -1,0 +1,130 @@
+//! Detached `duthubd` launch and local ensure-running helper.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use duthub_proto::{ErrorCode, IpcError};
+
+use crate::discovery::read_daemon_record;
+use crate::frame::IpcClient;
+use crate::transport::connect_local;
+
+/// Default maximum time to wait for a newly spawned `duthubd` to bind and answer `hello`.
+pub const DEFAULT_SPAWN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Spawn `duthubd` detached from the caller's console/process group so killing or
+/// closing the client never interrupts serial recording or hosted Agent sessions.
+pub fn spawn_detached_daemon(
+    daemon_exe: &Path,
+    workdir: Option<&Path>,
+    idle_secs: u64,
+) -> io::Result<u32> {
+    let mut cmd = Command::new(daemon_exe);
+    if let Some(dir) = workdir {
+        cmd.arg("--workdir").arg(dir);
+    }
+    cmd.arg("--idle-secs").arg(idle_secs.to_string());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let child = cmd.spawn()?;
+    Ok(child.id())
+}
+
+/// Locate the sibling `duthubd` executable next to the current binary.
+#[must_use]
+pub fn sibling_daemon_executable() -> Option<PathBuf> {
+    let current = std::env::current_exe().ok()?;
+    let dir = current.parent()?;
+    let name = if cfg!(windows) {
+        "duthubd.exe"
+    } else {
+        "duthubd"
+    };
+    let candidate = dir.join(name);
+    candidate.is_file().then_some(candidate)
+}
+
+/// Connect to an already-running local `duthubd` for `config_dir` without spawning one.
+pub async fn try_connect_existing(
+    config_dir: &Path,
+    client_name: &str,
+    locale: &str,
+) -> Result<Option<IpcClient>, IpcError> {
+    let Some(record) =
+        read_daemon_record(config_dir).map_err(|msg| IpcError::new(ErrorCode::Io, msg))?
+    else {
+        return Ok(None);
+    };
+    let Ok(stream) = connect_local(&record.endpoint).await else {
+        return Ok(None);
+    };
+    let client = IpcClient::connect_stream(stream, client_name, &record.token, locale).await?;
+    let pong_epoch = client.ping().await?;
+    if pong_epoch != record.epoch {
+        return Ok(None);
+    }
+    Ok(Some(client))
+}
+
+/// Ensure a local `duthubd` is running for `config_dir`, spawning `daemon_exe`
+/// detached when absent or stale, and return an authenticated [`IpcClient`].
+pub async fn ensure_local_daemon(
+    config_dir: &Path,
+    daemon_exe: &Path,
+    explicit_workdir: Option<&Path>,
+    idle_secs: u64,
+    client_name: &str,
+    locale: &str,
+    timeout: Duration,
+) -> Result<IpcClient, IpcError> {
+    if let Some(client) = try_connect_existing(config_dir, client_name, locale).await? {
+        return Ok(client);
+    }
+    if !daemon_exe.is_file() {
+        return Err(IpcError::new(
+            ErrorCode::NotFound,
+            format!("duthubd executable not found at {}", daemon_exe.display()),
+        ));
+    }
+    spawn_detached_daemon(daemon_exe, explicit_workdir, idle_secs).map_err(|err| {
+        IpcError::new(
+            ErrorCode::Io,
+            format!("failed to spawn {}: {err}", daemon_exe.display()),
+        )
+    })?;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(Some(client)) = try_connect_existing(config_dir, client_name, locale).await {
+            return Ok(client);
+        }
+        if Instant::now() >= deadline {
+            let log_path = config_dir.join("data").join("logs").join("duthubd.log");
+            return Err(IpcError::new(
+                ErrorCode::Io,
+                format!(
+                    "timed out waiting for duthubd to start (check log: {})",
+                    log_path.display()
+                ),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
