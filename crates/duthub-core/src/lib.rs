@@ -23,6 +23,7 @@ pub mod llm;
 pub mod log_archive;
 pub mod media_op;
 pub mod model;
+pub mod node;
 pub mod path_guard;
 pub mod process;
 pub mod restart;
@@ -62,7 +63,11 @@ pub use lease::{
     LeaseId, LeasePhase, LeaseStatus, WriteCtx, WriteIdentity,
 };
 pub use llm::{Provider, model_provider_credential_id};
-pub use model::{A2aConfig, A2aPeer, DutsFile, SettingsFile};
+pub use model::{A2aConfig, A2aPeer, DutsFile, HidConfig, OpenOcdConfig, SettingsFile};
+pub use node::{
+    DutNode, DutNodeSummary, NodeCapability, NodeRecipe, NodeResource, RecipeError, RecipeStep,
+    RelayRole, ResourceConflict, plan_recipe, required_actions, validate_node_resources,
+};
 pub use restart::{
     INITIAL_RESTART_DELAY, MAX_RESTART_DELAY, MAX_RESTARTS_PER_WINDOW, RESTART_WINDOW,
     RestartBudget,

@@ -860,6 +860,73 @@ pub struct DutConfig {
     /// Session heartbeat (omitted when default = disabled; agents may update via `heartbeat.set`).
     #[serde(default, skip_serializing_if = "heartbeat_is_default")]
     pub heartbeat: crate::heartbeat::HeartbeatConfig,
+    /// Optional `OpenOCD` probe binding (omitted when default to keep legacy `duts.json` unchanged).
+    #[serde(default, skip_serializing_if = "OpenOcdConfig::is_default")]
+    pub openocd: OpenOcdConfig,
+    /// Optional HID injection device binding (omitted when default to keep legacy `duts.json` unchanged).
+    #[serde(default, skip_serializing_if = "HidConfig::is_default")]
+    pub hid: HidConfig,
+}
+
+/// Per-DUT `OpenOCD` probe binding persisted inside `duts.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenOcdConfig {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enabled: bool,
+    /// Interface adapter config (e.g. `cmsis-dap`, `ftdi/ft2232h`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub adapter: String,
+    /// Optional USB probe serial number for multi-probe benches.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub probe_serial: String,
+    /// Debug transport (`swd` | `jtag`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub transport: String,
+    /// Target script (e.g. `stm32f4x`, `rk3576`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target: String,
+    /// Optional adapter clock speed in kHz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_khz: Option<u32>,
+    /// Optional explicit `OpenOCD` executable path (falls back to `PATH`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub executable: String,
+    /// Additional `OpenOCD` command-line arguments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_args: Vec<String>,
+}
+
+impl OpenOcdConfig {
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// Per-DUT HID input injection binding persisted inside `duts.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HidConfig {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_id: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_id: Option<u16>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub serial: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_page: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<u16>,
+}
+
+impl HidConfig {
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 fn media_is_empty(media: &DutMediaConfig) -> bool {

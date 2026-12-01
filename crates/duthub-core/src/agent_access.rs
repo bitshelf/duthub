@@ -188,7 +188,7 @@ where
 
 /// DUT control action classification (see scheme §4.2 table for details; read does not require a
 /// lease, while other actions do).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DutAction {
     Read,
@@ -202,6 +202,10 @@ pub enum DutAction {
     /// (`media_streams` with an `op`). Granted explicitly; never implied by
     /// `Read`, so read-only tokens keep working for queries only.
     Capture,
+    /// `OpenOCD` debug probe control (`openocd` tool).
+    Probe,
+    /// HID keyboard/mouse/raw report injection (`hid` tool).
+    Hid,
     /// Sink for actions written by a newer build (serde `other`). It never
     /// matches a grant (deny by default) and is stripped from
     /// `grants[].actions` while settings load, so it is never written back.
@@ -221,6 +225,8 @@ impl DutAction {
             DutAction::Reset => "reset",
             DutAction::Flash => "flash",
             DutAction::Capture => "capture",
+            DutAction::Probe => "probe",
+            DutAction::Hid => "hid",
             DutAction::Unknown => "unknown",
         }
     }
