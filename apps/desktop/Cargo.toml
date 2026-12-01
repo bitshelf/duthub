@@ -1,0 +1,42 @@
+[package]
+name = "duthub-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "duthub_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "duthub"
+path = "src/main.rs"
+
+[features]
+default = []
+no-console = []
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+duthub-core = { path = "../../crates/duthub-core" }
+duthub-ipc = { path = "../../crates/duthub-ipc" }
+duthub-platform = { path = "../../platform/duthub-platform" }
+duthub-proto = { path = "../../crates/duthub-proto" }
+duthub-remote = { path = "../../crates/duthub-remote" }
+gpui-kit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sys-locale = "0.3.2"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[build-dependencies]
+winresource = "0.1.34"
