@@ -3,7 +3,10 @@
 //! Every test runs against its own `tempfile::TempDir` and an ephemeral
 //! loopback port — never against the repository's `.duthub/`.
 
-#![allow(dead_code)]
+#![expect(
+    dead_code,
+    reason = "shared integration test helpers are used selectively across test binaries"
+)]
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
