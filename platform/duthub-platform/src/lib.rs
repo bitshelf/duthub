@@ -4,6 +4,7 @@
 //! and all `unsafe` blocks are strictly confined to [`win32`] on Windows.
 //! Non-Windows modules and all exported APIs are safe Rust.
 
+pub mod hid;
 pub mod job;
 pub mod pipe;
 pub mod secrets;
