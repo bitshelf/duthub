@@ -257,6 +257,16 @@ async fn ssh_channel_cut_and_reconnect_keeps_remote_serial_session_alive() {
 
     let s2 = connect_remote(make_opts()).await.expect("reconnect 2");
     assert_eq!(s2.client().epoch(), epoch_1);
+    // Write on the still-open remote session without re-opening it, proving the
+    // daemon kept the session alive across the SSH disconnect.
+    s2.client()
+        .call(
+            Method::SessionWrite,
+            json!({ "dutId": "board-ssh", "text": "help" }),
+        )
+        .await
+        .expect("write after reconnect");
+    tokio::time::sleep(Duration::from_millis(150)).await;
     let seq_2 = s2
         .client()
         .call(Method::SessionScreen, json!({ "dutId": "board-ssh" }))

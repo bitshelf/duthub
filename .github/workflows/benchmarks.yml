@@ -1,0 +1,32 @@
+name: Benchmarks
+
+on:
+  push:
+    branches: [main, next]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  bench-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile and smoke-run Divan benchmarks
+        run: |
+          cargo bench -p duthub-bench --bench hot_paths -- --max-time 0.5
+          cargo bench -p duthub-bench --bench ipc_throughput -- --max-time 0.5
+
+  codspeed:
+    runs-on: ubuntu-latest
+    if: ${{ secrets.CODSPEED_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-codspeed
+        run: cargo install cargo-codspeed --locked
+      - name: Run CodSpeed instrumented benchmarks
+        uses: CodSpeedHQ/action@v3
+        with:
+          run: cargo codspeed run -p duthub-bench
+          token: ${{ secrets.CODSPEED_TOKEN }}
