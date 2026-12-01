@@ -1674,6 +1674,13 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, cap: usize) -> std::io::Result<
 /// `%SystemRoot%\System32\cmd.exe` (never trusting `%COMSPEC%`) with `/D /C call`
 /// so `cmd.exe` does not strip quotes around arguments and still runs inside
 /// the sandbox's restricted token + Job Object.
+#[cfg_attr(
+    not(windows),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "Windows .cmd/.bat validation returns Err; keep uniform cross-platform signature"
+    )
+)]
 fn resolve_sandboxed_argv(plan: &CliPlan) -> Result<(PathBuf, Vec<OsString>), String> {
     #[cfg(windows)]
     {

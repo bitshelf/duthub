@@ -1657,9 +1657,13 @@ fn redact_binding(message: &str, binding: Option<&GooseBinding>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use duthub_core::agent_access::AgentAccessSettings;
+    #[cfg(windows)]
     use duthub_core::lease::ControlLeaseManager;
+    #[cfg(windows)]
     use duthub_core::{AuditSink, Provider};
+    #[cfg(windows)]
     use duthub_mcp::snapshot::SnapshotState;
     use serde_json::json;
 
