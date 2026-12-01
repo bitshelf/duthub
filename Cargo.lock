@@ -1153,7 +1153,6 @@ version = "0.2.0"
 dependencies = [
  "duthub-core",
  "duthub-hid",
- "fs4",
  "keyring",
  "tempfile",
  "tokio",
