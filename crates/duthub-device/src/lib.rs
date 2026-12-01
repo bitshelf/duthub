@@ -1398,8 +1398,10 @@ mod tests {
         );
 
         // Resume writing to the existing files without rotating or recreating them.
+        // Wait for the unique resume marker: "Executed (demo)" is already on disk
+        // from probe-on-a, so it would let the helper return before this write lands.
         service.set_session_logging(true);
-        write_until_on_disk(&service, "dut-a", "probe-resume-a", "Executed (demo)");
+        write_until_on_disk(&service, "dut-a", "probe-resume-a", "probe-resume-a");
         let text = std::fs::read_to_string(service.logs_dir().join("sess-dut-a.log")).unwrap();
         assert!(
             text.contains("[TX] probe-on-a") && text.contains("[TX] probe-resume-a"),
