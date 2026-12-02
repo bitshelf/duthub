@@ -178,6 +178,42 @@ mod tests {
     }
 
     #[test]
+    fn monitor_action_keys_exist_in_both_catalogs() {
+        let keys = [
+            "captureScreenshot",
+            "recordVideo",
+            "stopRecording",
+            "captureScreenshotSaved",
+            "captureRecordingStarted",
+            "captureRecordingSaved",
+            "captureRecordingStopped",
+            "captureExternalPreview",
+            "captureExternalOpened",
+            "monitorFloat",
+            "monitorFullscreen",
+            "monitorFloating",
+            "waitingForVideo",
+            "monitorNotConnected",
+            "monitorPreviewError",
+            "monitorNoSignal",
+            "monitorStalled",
+            "retry",
+        ];
+        for locale in LOCALES {
+            for key in keys {
+                assert!(
+                    locale
+                        .messages()
+                        .get(key)
+                        .is_some_and(|value| !value.is_empty()),
+                    "{}: {key}",
+                    locale.code
+                );
+            }
+        }
+    }
+
+    #[test]
     fn shipped_catalogs_cover_the_same_keys() {
         let expected = LOCALES[1].messages();
         for locale in LOCALES {

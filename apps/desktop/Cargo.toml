@@ -22,16 +22,20 @@ no-console = []
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 chrono.workspace = true
 duthub-core = { path = "../../crates/duthub-core" }
 duthub-ipc = { path = "../../crates/duthub-ipc" }
 duthub-platform = { path = "../../platform/duthub-platform" }
 duthub-proto = { path = "../../crates/duthub-proto" }
 duthub-remote = { path = "../../crates/duthub-remote" }
+fancy-regex.workspace = true
 gpui-kit.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 raw-window-handle = "0.6.2"
 serde.workspace = true
 serde_json.workspace = true
+smallvec = "1.16.6"
 sys-locale = "0.3.2"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
 tracing.workspace = true

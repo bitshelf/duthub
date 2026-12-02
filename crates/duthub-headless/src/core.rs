@@ -422,10 +422,14 @@ impl DaemonCore {
         )));
 
         let alerts = Arc::new(Mutex::new(AlertCenter::default()));
+        let resolved_capture = duthub_media::backend::resolved_capture_settings_in(
+            &settings.tools.capture,
+            Some(&config.config_dir().join("tools")),
+        );
         let media = Arc::new(Mutex::new(MediaManager::new(
             options.artifact_root.clone(),
             quota.clone(),
-            settings.tools.capture.clone(),
+            resolved_capture,
         )));
         let (media_urls, media_ops) = {
             let guard = lock_unpoisoned(&media);
@@ -1293,7 +1297,11 @@ impl DaemonCore {
                 .adb_executable
                 .clone_from(&settings.tools.adb_executable);
         }
-        lock_unpoisoned(&self.media).update_settings(settings.tools.capture.clone());
+        let resolved_capture = duthub_media::backend::resolved_capture_settings_in(
+            &settings.tools.capture,
+            Some(&self.config.config_dir().join("tools")),
+        );
+        lock_unpoisoned(&self.media).update_settings(resolved_capture);
         self.access.auth.update(settings.agent_access.clone());
         self.leases.set_auth_enabled(settings.agent_access.enabled);
         self.leases.set_ttl(Duration::from_secs(u64::from(
@@ -1948,6 +1956,10 @@ impl DaemonCore {
         let open_sessions = self.device.sessions();
         for session in open_sessions {
             let _ = self.device.close_session(&session.dut_id);
+        }
+        let close_deadline = Instant::now() + Duration::from_millis(300);
+        while !self.device.sessions().is_empty() && Instant::now() < close_deadline {
+            std::thread::sleep(Duration::from_millis(20));
         }
         {
             let mut shells = lock_unpoisoned(&self.usb_shells);
