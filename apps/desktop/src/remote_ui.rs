@@ -75,6 +75,7 @@ impl std::fmt::Debug for RemoteModal {
 /// Editable draft form on the client-local `Remote Hosts` management page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostFormDraft {
+    pub editing_id: Option<String>,
     pub label: String,
     pub address: String,
     pub auth_kind: AuthKindChoice,
@@ -103,6 +104,7 @@ pub enum HostFormField {
 impl Default for HostFormDraft {
     fn default() -> Self {
         Self {
+            editing_id: None,
             label: String::new(),
             address: String::new(),
             auth_kind: AuthKindChoice::Agent,
@@ -115,6 +117,26 @@ impl Default for HostFormDraft {
 }
 
 impl HostFormDraft {
+    /// Populate an editable draft from an existing persisted [`RemoteHostEntry`].
+    #[must_use]
+    pub fn from_entry(entry: &RemoteHostEntry) -> Self {
+        let (auth_kind, key_path) = match &entry.auth {
+            AuthPreference::Agent => (AuthKindChoice::Agent, String::new()),
+            AuthPreference::KeyFile { path } => (AuthKindChoice::KeyFile, path.clone()),
+            AuthPreference::Password => (AuthKindChoice::Password, String::new()),
+        };
+        Self {
+            editing_id: Some(entry.id.clone()),
+            label: entry.label.clone(),
+            address: entry.address.clone(),
+            auth_kind,
+            key_path,
+            shell: entry.shell,
+            remember_secret: entry.remember_secret,
+            active_field: HostFormField::Label,
+        }
+    }
+
     /// Validate the draft and convert it into a persisted [`RemoteHostEntry`].
     pub fn into_entry(&self) -> Result<RemoteHostEntry, String> {
         let raw = self.address.trim();
@@ -143,7 +165,9 @@ impl HostFormDraft {
             AuthKindChoice::Password => AuthPreference::Password,
         };
         Ok(RemoteHostEntry {
-            id: format!("host-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+            id: self.editing_id.clone().unwrap_or_else(|| {
+                format!("host-{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
+            }),
             label,
             address: normalized,
             auth,

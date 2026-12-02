@@ -250,9 +250,7 @@ pub fn open_archive(root: &Path, dut_id: &str, original_name: &str) -> io::Resul
 }
 
 pub fn open_dut_for_write(root: &Path, dut_id: &str, name: &str) -> io::Result<(String, Dir)> {
-    let (folder, dir) = existing_or_create(root, dut_id, name)?;
-    ensure_category_dirs(&dir)?;
-    Ok((folder, dir))
+    existing_or_create(root, dut_id, name)
 }
 
 /// Ensure all canonical category subdirectories exist as plain folders inside an owned DUT directory.
@@ -859,13 +857,15 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (folder, dir) = open_dut_for_write(root.path(), "dut-cat", "BoardA").unwrap();
         assert_eq!(folder, "BoardA");
+        // Category directories must be created lazily on first write, not eagerly on open.
         for category in DUT_CATEGORY_DIRS {
             assert!(
-                root.path().join("BoardA").join(category).is_dir(),
-                "missing category dir: {category}"
+                !root.path().join("BoardA").join(category).exists(),
+                "unused category dir should not be pre-created: {category}"
             );
         }
         let img_dir = open_subdir_for_write(&dir, IMAGE_DIR).unwrap();
+        assert!(root.path().join("BoardA").join(IMAGE_DIR).is_dir());
         create_new(&img_dir, "update.img")
             .unwrap()
             .write_all(b"img")

@@ -2284,6 +2284,7 @@ dependencies = [
  "duthub-proto",
  "duthub-remote",
  "gpui-kit",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "sys-locale",
