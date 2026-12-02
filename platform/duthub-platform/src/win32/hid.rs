@@ -185,7 +185,7 @@ pub(crate) fn enumerate() -> Result<Vec<HidDeviceInfo>, HidError> {
             ..Default::default()
         };
         // SAFETY: `h` is a live HID handle and `attrs.Size` matches `HIDD_ATTRIBUTES`.
-        if !unsafe { HidD_GetAttributes(h, &raw mut attrs) } {
+        if unsafe { HidD_GetAttributes(h, &raw mut attrs) } == 0 {
             continue;
         }
 
@@ -208,7 +208,7 @@ pub(crate) fn enumerate() -> Result<Vec<HidDeviceInfo>, HidError> {
 
 fn read_hid_string(
     handle: HANDLE,
-    query: unsafe fn(HANDLE, *mut core::ffi::c_void, u32) -> bool,
+    query: unsafe fn(HANDLE, *mut core::ffi::c_void, u32) -> u8,
 ) -> String {
     const BUF_BYTES: u32 = {
         assert!(128 * size_of::<u16>() <= u32::MAX as usize);
@@ -229,7 +229,7 @@ fn read_hid_string(
             BUF_BYTES,
         )
     };
-    if !ok {
+    if ok == 0 {
         return String::new();
     }
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());

@@ -16,9 +16,9 @@ base64.workspace = true
 bytes = "1.12.2"
 duthub-core = { path = "../duthub-core" }
 flate2 = "1.1.11"
-futures = "0.3"
-http = "1.5.0"
-httpdate = "1"
+futures = "0.3.34"
+http = "1.6.0"
+httpdate = "1.0.3"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.0", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "http1", "http2", "server-auto", "service"] }
@@ -39,12 +39,12 @@ sha2.workspace = true
 socket2 = "0.6.5"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-std", "io-util", "net", "time", "sync"] }
-tokio-util = { version = "0.7", features = ["io"] }
+tokio-util = { version = "0.7.20", features = ["io"] }
 tower = "0.5.3"
 tower-service = "0.3.3"
 uuid.workspace = true
 tempfile.workspace = true
-yaml_serde = "0.10"
+yaml_serde = "0.10.7"
 
 [dev-dependencies]
 reqwest = { workspace = true, features = ["http2", "rustls-no-provider"] }

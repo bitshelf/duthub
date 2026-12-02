@@ -47,7 +47,15 @@ if $desktop_self_test; then
     if [ -d apps/duthubd ]; then
         cargo build -q -p duthubd
     fi
-    cargo run -q -p duthub-desktop -- --self-test
+    self_test_out=$(cargo run -q -p duthub-desktop -- --self-test)
+    echo "$self_test_out"
+    case "$self_test_out" in
+        *"SELF-TEST OK:"*) ;;
+        *)
+            echo "regression: desktop self-test did not report SELF-TEST OK" >&2
+            exit 1
+            ;;
+    esac
 fi
 
 echo "REGRESSION OK"
