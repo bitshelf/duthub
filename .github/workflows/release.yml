@@ -2,54 +2,157 @@ name: Release Binaries
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   windows-x64:
+    name: Windows x64 (Single EXE client+server)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build Windows executables
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+
+      - name: Locate fxc.exe for GPUI shaders
+        shell: pwsh
         run: |
-          cargo build --release -p duthubd -p duthub-tui
-          cargo build --release -p duthub-desktop --features no-console
-      - name: Stage release artifacts
+          $fxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter fxc.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $fxc) { Write-Error "fxc.exe not found in Windows Kits"; exit 1 }
+          Write-Host "Using fxc: $fxc"
+          "GPUI_FXC_PATH=$fxc" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build single-file Windows duthub.exe (client + server, no-console, static CRT)
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --locked --release -p duthub
+
+      - name: Stage Windows artifact
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist/windows-x64 | Out-Null
-          Copy-Item target/release/duthub.exe dist/windows-x64/
-          Copy-Item target/release/duthubd.exe dist/windows-x64/
-          Copy-Item target/release/duthub-tui.exe dist/windows-x64/
-      - uses: actions/upload-artifact@v4
+          Copy-Item target/release/duthub.exe dist/windows-x64/duthub.exe
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: duthub-windows-x64
-          path: dist/windows-x64/*
+          path: dist/windows-x64/duthub.exe
 
-  linux-aarch64-musl:
+  linux-server-musl:
+    name: Linux Server Only (Static musl x86_64 & aarch64)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          targets: aarch64-unknown-linux-musl
-      - name: Install aarch64-linux-musl cross toolchain
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+
+      - name: Install musl toolchains
         run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools binutils
           mkdir -p "$HOME/.local/toolchains"
           curl -fsSL https://musl.cc/aarch64-linux-musl-cross.tgz -o /tmp/aarch64-musl.tgz
           tar -xzf /tmp/aarch64-musl.tgz -C "$HOME/.local/toolchains"
-      - name: Build static Linux aarch64 daemon and TUI
+
+      - name: Build static x86_64 musl duthubd (zero glibc)
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=+crt-static
         run: |
-          bash scripts/cross-aarch64.sh
-          export PATH="$HOME/.cargo/bin:$HOME/.local/toolchains/aarch64-linux-musl-cross/bin:$PATH"
-          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-musl-gcc
-          export CC_aarch64_unknown_linux_musl=aarch64-linux-musl-gcc
-          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static"
-          cargo build --release --target aarch64-unknown-linux-musl -p duthub-tui
-      - uses: actions/upload-artifact@v4
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p duthubd
+          bin="target/x86_64-unknown-linux-musl/release/duthubd"
+          if readelf -l "$bin" | grep -q "INTERP"; then
+            echo "ERROR: $bin is dynamically linked" >&2
+            exit 1
+          fi
+
+      - name: Build static aarch64 musl duthubd (zero glibc)
+        run: bash scripts/cross-aarch64.sh
+
+      - name: Stage Linux server-only artifacts
+        run: |
+          mkdir -p dist/linux-server
+          cp target/x86_64-unknown-linux-musl/release/duthubd dist/linux-server/duthubd-linux-x86_64-musl
+          cp target/aarch64-unknown-linux-musl/release/duthubd dist/linux-server/duthubd-linux-aarch64-musl
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: duthub-linux-aarch64-musl
-          path: |
-            target/aarch64-unknown-linux-musl/release/duthubd
-            target/aarch64-unknown-linux-musl/release/duthub-tui
+          name: duthub-linux-server-musl
+          path: dist/linux-server/*
+
+  linux-desktop-x64:
+    name: Linux x86_64 (Combined server+client)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+
+      - name: Install Linux desktop system libraries
+        run: sudo bash scripts/linux-deps.sh
+
+      - name: Build combined Linux duthub (server + GPUI client)
+        run: cargo build --locked --release -p duthub
+
+      - name: Stage Linux combined artifact
+        run: |
+          mkdir -p dist/linux-x64
+          cp target/release/duthub dist/linux-x64/duthub-linux-x86_64
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: duthub-linux-x64
+          path: dist/linux-x64/duthub-linux-x86_64
+
+  publish-release:
+    if: github.ref_type == 'tag'
+    needs: [windows-x64, linux-server-musl, linux-desktop-x64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          path: dist
+
+      - name: Replace existing release for tag if present
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release delete "${GITHUB_REF_NAME}" --yes
+          fi
+
+      - name: Upload binaries to GitHub Release
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        with:
+          generate_release_notes: false
+          fail_on_unmatched_files: true
+          files: |
+            dist/duthub-windows-x64/duthub.exe
+            dist/duthub-linux-server-musl/duthubd-linux-x86_64-musl
+            dist/duthub-linux-server-musl/duthubd-linux-aarch64-musl
+            dist/duthub-linux-x64/duthub-linux-x86_64
