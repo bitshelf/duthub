@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use duthub_core::alerts::{AlertItem, AlertSource};
+use duthub_core::ipc::ScreenSnapshot;
 use duthub_core::model::{DutConfig, DutsFile, SettingsFile};
 use duthub_core::node::DutNodeSummary;
 use duthub_core::util::lock_unpoisoned;
@@ -19,7 +20,8 @@ use duthub_ipc::{
 };
 use duthub_proto::dto::{
     AgentSessionSummaryDto, DaemonStatusDto, ExportedClientConfigDto, HostRuntimeInfoDto,
-    McpStatusDto, PortInfoDto, SessionSummaryDto, TranscriptEntryDto,
+    McpStatusDto, PortInfoDto, SerialChunkDto, SessionSummaryDto, ToolStatusDto,
+    TranscriptEntryDto,
 };
 use duthub_proto::{Method, ServerEvent};
 use duthub_remote::{ConnectionState, RemoteConnectOptions, RemoteSession, connect_remote};
@@ -87,6 +89,15 @@ impl TargetIdentity {
     }
 }
 
+/// Rich screen payload returned by `session.screen`.
+#[derive(Debug, Clone, Default)]
+pub struct SessionScreenPayload {
+    pub screen_text: String,
+    pub seq: u64,
+    pub snapshot: Option<ScreenSnapshot>,
+    pub recent_chunks: Vec<SerialChunkDto>,
+}
+
 /// Thread-safe handle owned by the desktop UI for talking to `duthubd`.
 pub struct CoreHandle {
     runtime: Arc<Runtime>,
@@ -98,6 +109,7 @@ pub struct CoreHandle {
     local_config_dir: PathBuf,
     local_workdir: PathBuf,
     explicit_workdir: Option<PathBuf>,
+    embedded_daemon: bool,
     client_name: String,
 }
 
@@ -118,6 +130,16 @@ impl CoreHandle {
         local_workdir: PathBuf,
         explicit_workdir: Option<PathBuf>,
     ) -> Result<Arc<Self>> {
+        Self::new_with_mode(local_config_dir, local_workdir, explicit_workdir, false)
+    }
+
+    /// Construct a [`CoreHandle`] with explicit local daemon spawn mode.
+    pub fn new_with_mode(
+        local_config_dir: PathBuf,
+        local_workdir: PathBuf,
+        explicit_workdir: Option<PathBuf>,
+        embedded_daemon: bool,
+    ) -> Result<Arc<Self>> {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -136,6 +158,7 @@ impl CoreHandle {
             local_config_dir,
             local_workdir,
             explicit_workdir,
+            embedded_daemon,
             client_name: format!("duthub-desktop/{}", env!("CARGO_PKG_VERSION")),
         }))
     }
@@ -179,8 +202,11 @@ impl CoreHandle {
     /// Connect to (or spawn detached) the local `duthubd` instance.
     pub fn connect_local(&self, locale: &str) -> Result<Vec<AlertItem>> {
         *lock_unpoisoned(&self.connection_state) = ConnectionState::Connecting;
-        let daemon_exe =
-            sibling_daemon_executable().context("locate sibling duthubd executable")?;
+        let daemon_exe = if self.embedded_daemon {
+            std::env::current_exe().context("resolve current unified duthub executable")?
+        } else {
+            sibling_daemon_executable().context("locate sibling duthubd executable")?
+        };
         let client = self
             .runtime
             .block_on(ensure_local_daemon(
@@ -508,6 +534,100 @@ impl CoreHandle {
             Method::AlertAck,
             json!({ "dutId": dut_id, "source": source }),
         )?;
+        Ok(())
+    }
+
+    /// Fetch rich screen state (`snapshot`, plain text, seq, and recent status/RX chunks).
+    pub fn session_screen_full(&self, dut_id: &str) -> Result<SessionScreenPayload> {
+        let val = self.call(Method::SessionScreen, json!({ "dutId": dut_id }))?;
+        let screen_text = val
+            .get("screen")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let seq = val.get("seq").and_then(Value::as_u64).unwrap_or(0);
+        let snapshot: Option<ScreenSnapshot> = val
+            .get("snapshot")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok());
+        let recent_chunks: Vec<SerialChunkDto> = val
+            .get("recentChunks")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        Ok(SessionScreenPayload {
+            screen_text,
+            seq,
+            snapshot,
+            recent_chunks,
+        })
+    }
+
+    /// Change the active serial session baud rate on the target daemon.
+    pub fn session_set_baud(&self, dut_id: &str, baud: u32) -> Result<()> {
+        self.call(
+            Method::SessionSetBaud,
+            json!({ "dutId": dut_id, "baud": baud }),
+        )?;
+        Ok(())
+    }
+
+    /// Change the active serial session line ending (`off`, `lf`, `crlf`).
+    pub fn session_set_ending(&self, dut_id: &str, ending: &str) -> Result<()> {
+        self.call(
+            Method::SessionSetEnding,
+            json!({ "dutId": dut_id, "ending": ending }),
+        )?;
+        Ok(())
+    }
+
+    /// Query built-in downloadable tool statuses on the target daemon.
+    pub fn tools_status(&self) -> Result<Vec<ToolStatusDto>> {
+        let val = self.call(Method::ToolsStatus, json!({}))?;
+        Ok(val
+            .get("tools")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default())
+    }
+
+    /// Start downloading/installing a built-in tool on the target daemon.
+    pub fn tools_install(&self, tool_id: &str, force: bool) -> Result<()> {
+        self.call(
+            Method::ToolsInstall,
+            json!({ "toolId": tool_id, "force": force }),
+        )?;
+        Ok(())
+    }
+
+    /// List live ADB/HDC devices discovered on the target daemon.
+    pub fn adb_list_devices(&self) -> Result<Vec<Value>> {
+        let val = self.call(Method::AdbListDevices, json!({}))?;
+        Ok(val
+            .get("devices")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Query live HDMI/Camera media stream URLs for a DUT on the target daemon.
+    pub fn media_urls(&self, dut_id: &str) -> Result<std::collections::BTreeMap<String, String>> {
+        let val = self.call(Method::MediaUrls, json!({ "dutId": dut_id }))?;
+        Ok(val
+            .get("urls")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default())
+    }
+
+    /// Save the full `duts.json` document (including relay boards) with optimistic concurrency.
+    pub fn config_save_duts(&self, duts: &DutsFile, base_revision: Option<u64>) -> Result<()> {
+        let mut params = json!({ "duts": duts });
+        if let Some(rev) = base_revision {
+            params["baseRevision"] = json!(rev);
+        }
+        self.call(Method::ConfigSaveDuts, params)?;
         Ok(())
     }
 

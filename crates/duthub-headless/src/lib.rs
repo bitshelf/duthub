@@ -17,9 +17,9 @@ pub mod probe_host;
 pub use config::{ConfigError, ConfigKind, ConfigRevisions, ConfigSnapshot, ConfigStore};
 pub use core::{
     DAEMON_EVENT_CAPACITY, DaemonCore, DaemonError, DaemonEvent, DaemonOptions, DaemonStatus,
-    SCHEDULER_INTERVAL,
+    SCHEDULER_INTERVAL, ToolStatusSnapshot,
 };
-pub use duthub_device::SessionKind;
+pub use duthub_device::{LineEnding, SessionKind};
 pub use duthub_mcp::state::McpState;
 pub use hold_lease::{HoldError, HoldLeaseManager};
 pub use probe_host::ProbeHost;

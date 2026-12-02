@@ -170,6 +170,29 @@ pub fn a2a_client_config(card_url: &str, token: &str) -> String {
     text
 }
 
+/// One buffered serial chunk/status line returned alongside a screen snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SerialChunkDto {
+    pub seq: u64,
+    pub text: String,
+    pub style: String,
+}
+
+/// Download/install status of one built-in tool reported by `tools.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolStatusDto {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub installed: bool,
+    pub installing: bool,
+    pub bytes_received: u64,
+    pub bytes_total: Option<u64>,
+    pub effective_path: Option<String>,
+}
+
 /// Stable client-config key for one DUT: `duthub-<slug>` where the slug is the
 /// stable id lowercased with non-alphanumerics folded to single dashes.
 #[must_use]

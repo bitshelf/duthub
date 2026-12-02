@@ -44,10 +44,7 @@ cargo test --workspace --quiet
 
 if $desktop_self_test; then
     echo "[4/$steps] desktop self-test"
-    if [ -d apps/duthubd ]; then
-        cargo build -q -p duthubd
-    fi
-    self_test_out=$(cargo run -q -p duthub-desktop -- --self-test)
+    self_test_out=$(cargo run -q -p duthub -- --self-test)
     echo "$self_test_out"
     case "$self_test_out" in
         *"SELF-TEST OK:"*) ;;

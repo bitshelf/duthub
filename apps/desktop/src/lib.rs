@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod alert_text;
+pub mod app;
 pub mod core_handle;
 pub mod i18n;
 pub mod remote_ui;

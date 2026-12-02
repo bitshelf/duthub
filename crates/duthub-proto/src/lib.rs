@@ -130,6 +130,10 @@ pub enum Method {
     SessionWrite,
     #[serde(rename = "session.resize")]
     SessionResize,
+    #[serde(rename = "session.set_baud")]
+    SessionSetBaud,
+    #[serde(rename = "session.set_ending")]
+    SessionSetEnding,
     #[serde(rename = "session.screen")]
     SessionScreen,
     #[serde(rename = "session.log_read")]
@@ -216,6 +220,10 @@ pub enum Method {
     MediaUrls,
     #[serde(rename = "adb.list_devices")]
     AdbListDevices,
+    #[serde(rename = "tools.status")]
+    ToolsStatus,
+    #[serde(rename = "tools.install")]
+    ToolsInstall,
     #[serde(rename = "alert.pending")]
     AlertPending,
     #[serde(rename = "alert.ack")]

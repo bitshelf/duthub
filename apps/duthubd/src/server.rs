@@ -16,8 +16,8 @@ use duthub_headless::{
 use duthub_ipc::FrameStream;
 use duthub_proto::dto::{
     AgentSessionSummaryDto, DaemonStatusDto, ExportedClientConfigDto, HostRuntimeInfoDto,
-    McpListenerStatusDto, McpStatusDto, PortInfoDto, SessionSummaryDto, TranscriptEntryDto,
-    mcp_client_config, mcp_client_url, mcp_server_name,
+    McpListenerStatusDto, McpStatusDto, PortInfoDto, SerialChunkDto, SessionSummaryDto,
+    ToolStatusDto, TranscriptEntryDto, mcp_client_config, mcp_client_url, mcp_server_name,
 };
 use duthub_proto::{
     ClientFrame, ErrorCode, IPC_PROTO_VERSION, IpcError, Method, ServerEvent, ServerFrame,
@@ -496,13 +496,73 @@ async fn dispatch_request(
             .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))??;
             Ok(json!({ "ok": true }))
         }
+        Method::SessionSetBaud => {
+            let dut_id = req_str(&params, "dutId")?.to_owned();
+            let baud = params
+                .get("baud")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .ok_or_else(|| IpcError::invalid_params("missing positive integer param 'baud'"))?;
+            let core = core.clone();
+            tokio::task::spawn_blocking(move || {
+                core.device()
+                    .set_baud(&dut_id, baud)
+                    .map_err(|err| IpcError::new(ErrorCode::Io, err.to_string()))
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))??;
+            Ok(json!({ "ok": true }))
+        }
+        Method::SessionSetEnding => {
+            let dut_id = req_str(&params, "dutId")?.to_owned();
+            let raw = req_str(&params, "ending")?;
+            let ending = match raw.to_ascii_lowercase().as_str() {
+                "off" | "none" => duthub_headless::LineEnding::Off,
+                "lf" | "\\n" => duthub_headless::LineEnding::Lf,
+                "crlf" | "\\r\\n" => duthub_headless::LineEnding::Crlf,
+                other => {
+                    return Err(IpcError::invalid_params(format!(
+                        "unsupported line ending '{other}' (expected off, lf, or crlf)"
+                    )));
+                }
+            };
+            let core = core.clone();
+            tokio::task::spawn_blocking(move || {
+                core.device()
+                    .set_line_ending(&dut_id, ending)
+                    .map_err(|err| IpcError::new(ErrorCode::Io, err.to_string()))
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))??;
+            Ok(json!({ "ok": true }))
+        }
         Method::SessionScreen => {
             let dut_id = req_str(&params, "dutId")?;
+            let session_id = format!("sess-{dut_id}");
             let screen = core.mcp_state().serial_screen(dut_id).unwrap_or_default();
-            let (last_seq, _) =
-                core.device()
-                    .read_serial_page(&format!("sess-{dut_id}"), 0, 10_000);
-            Ok(json!({ "dutId": dut_id, "screen": screen, "seq": last_seq }))
+            let snapshot = core.device().serial_screen_snapshot(dut_id);
+            let last_seq = core.device().session_last_seq(dut_id);
+            let recent_chunks: Vec<SerialChunkDto> = core
+                .device()
+                .read_log_tail(&session_id, 200)
+                .into_iter()
+                .filter_map(|env| match env.event {
+                    duthub_core::UiEvent::SerialChunk { text, style } => Some(SerialChunkDto {
+                        seq: env.seq,
+                        text,
+                        style: format!("{style:?}").to_ascii_lowercase(),
+                    }),
+                    _ => None,
+                })
+                .collect();
+            Ok(json!({
+                "dutId": dut_id,
+                "screen": screen,
+                "seq": last_seq,
+                "snapshot": snapshot.as_deref(),
+                "recentChunks": recent_chunks,
+            }))
         }
         Method::SessionLogRead => {
             let dut_id = req_str(&params, "dutId")?;
@@ -1054,6 +1114,33 @@ async fn dispatch_request(
         Method::AdbListDevices => {
             let devices = core.mcp_state().adb_list();
             Ok(json!({ "devices": devices }))
+        }
+        Method::ToolsStatus => {
+            let tools: Vec<ToolStatusDto> = core
+                .list_tool_statuses()
+                .into_iter()
+                .map(|t| ToolStatusDto {
+                    id: t.id,
+                    name: t.name,
+                    version: t.version,
+                    installed: t.installed,
+                    installing: t.installing,
+                    bytes_received: t.bytes_received,
+                    bytes_total: t.bytes_total,
+                    effective_path: t.effective_path,
+                })
+                .collect();
+            Ok(json!({ "tools": tools }))
+        }
+        Method::ToolsInstall => {
+            let tool_id = req_str(&params, "toolId")?;
+            let force = params
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            core.start_tool_install(tool_id, force)
+                .map_err(|err| IpcError::new(ErrorCode::Busy, err))?;
+            Ok(json!({ "started": true, "toolId": tool_id }))
         }
         Method::AlertPending => {
             let items = lock_unpoisoned(core.alerts()).pending_items();

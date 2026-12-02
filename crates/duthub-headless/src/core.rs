@@ -137,6 +137,20 @@ pub enum DaemonEvent {
     DaemonStopping,
 }
 
+/// Snapshot of one built-in downloadable tool's installation state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolStatusSnapshot {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub installed: bool,
+    pub installing: bool,
+    pub bytes_received: u64,
+    pub bytes_total: Option<u64>,
+    pub effective_path: Option<String>,
+}
+
 /// Read-only status summary returned by `daemon.status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -762,6 +776,71 @@ impl DaemonCore {
         let holds_active = self.holds.active_count() > 0;
         let tools_installing = lock_unpoisoned(&self.tools).any_active();
         agents_active || media_recording || holds_active || tools_installing
+    }
+
+    /// List built-in downloadable tools and their current install / progress state.
+    #[must_use]
+    pub fn list_tool_statuses(&self) -> Vec<ToolStatusSnapshot> {
+        let tools_root = self.config.config_dir().join("tools");
+        let center = lock_unpoisoned(&self.tools);
+        let progress = center.progress_snapshot();
+        duthub_tooldown::builtin_specs()
+            .iter()
+            .map(|spec| {
+                let installed = duthub_tooldown::is_installed(&tools_root, spec);
+                let installing = center.active(spec.id).is_some();
+                let prog = progress.get(spec.id).copied();
+                let effective_path = duthub_tooldown::installed_executable(&tools_root, spec)
+                    .map(|p| p.display().to_string());
+                let tool_dir = duthub_tooldown::installed_tool_dir(&tools_root, spec);
+                let manifest = duthub_tooldown::read_manifest(&tool_dir).ok().flatten();
+                let version = manifest.map_or_else(
+                    || "builtin".to_owned(),
+                    |m| {
+                        if m.installed_at.is_empty() {
+                            "installed".to_owned()
+                        } else {
+                            m.installed_at
+                        }
+                    },
+                );
+                ToolStatusSnapshot {
+                    id: spec.id.to_owned(),
+                    name: spec.id.to_ascii_uppercase(),
+                    version,
+                    installed,
+                    installing,
+                    bytes_received: prog.map_or(0, |p| p.bytes),
+                    bytes_total: prog.and_then(|p| p.total),
+                    effective_path,
+                }
+            })
+            .collect()
+    }
+
+    /// Start downloading/installing one built-in tool into `<config>/.duthub/tools`.
+    pub fn start_tool_install(&self, tool_id: &str, force: bool) -> Result<(), String> {
+        let Some(spec) = duthub_tooldown::spec_by_id(tool_id) else {
+            return Err(format!("unknown tool id '{tool_id}'"));
+        };
+        let settings = self.config.settings();
+        let proxy = match settings.tools.download.proxy.mode {
+            duthub_core::model::DownloadProxyMode::Off => duthub_tooldown::ProxyConfig::Off,
+            duthub_core::model::DownloadProxyMode::Env => duthub_tooldown::ProxyConfig::Env,
+            duthub_core::model::DownloadProxyMode::Custom => {
+                duthub_tooldown::ProxyConfig::Custom(settings.tools.download.proxy.url.clone())
+            }
+        };
+        let tools_root = self.config.config_dir().join("tools");
+        let purpose = if force {
+            duthub_tooldown::install_center::ToolPurpose::Update
+        } else {
+            duthub_tooldown::install_center::ToolPurpose::Download
+        };
+        let mut center = lock_unpoisoned(&self.tools);
+        center
+            .start(spec, spec.url.to_owned(), tools_root, proxy, purpose)
+            .map_err(|_| format!("tool '{tool_id}' is already installing"))
     }
 
     /// Snapshot status summary for `daemon.status`.

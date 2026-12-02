@@ -404,6 +404,14 @@ impl DeviceService {
         Some(crate::term::render_screen_text(&screen))
     }
 
+    /// Return the latest structured VT100 [`duthub_core::ipc::ScreenSnapshot`] for an active session.
+    pub fn serial_screen_snapshot(
+        &self,
+        dut_id: &str,
+    ) -> Option<Arc<duthub_core::ipc::ScreenSnapshot>> {
+        self.bus.latest_screen(&format!("sess-{dut_id}"))
+    }
+
     /// Write a storage-only boundary. An unopened session returns `NotFound`.
     pub fn log_mark(&self, dut_id: &str, label: &str) -> DeviceResult<()> {
         if self.archive_saving.is_some() {
