@@ -1,34 +1,84 @@
-//! Colored ANSI serial terminal buffer & GPUI rendering helpers.
+//! Serial terminal buffer, scrollback freeze/prepend, selection rendering, and ANSI key mapping.
 //!
-//! Renders full 24-bit RGB [`ScreenSnapshot`] rows alongside live
-//! [`SerialChunkDto`] status/error lines (such as `[serial] COM8 @ 115200 已打开`
-//! or open failure messages) so both real hardware UART streams and initial
-//! open diagnostics are always immediately visible.
+//! Renders rows virtualized inside `gpui_kit::uniform_list`, applies regex prompt highlight rules,
+//! search match highlights, cursor cells, and mouse text selections without duplicating snapshots.
 
-use duthub_core::ipc::{ChunkStyle, ScreenRow, ScreenSnapshot};
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+use duthub_core::ipc::{ChunkStyle, GarbleLevel, ScreenRow, ScreenSnapshot};
+use duthub_core::model::{SerialBackspace, SerialEnterEnding};
 use duthub_proto::dto::SerialChunkDto;
-use gpui_kit::{IntoElement, ParentElement, SharedString, Styled, div, px};
+use gpui_kit::{
+    AnyElement, Div, FontWeight, Hsla, IntoElement, ParentElement, Pixels, Rgba, SharedString,
+    Styled, TextRun, Window, div, px,
+};
+use smallvec::SmallVec;
 
-use crate::theme::{self, Palette};
+use crate::highlight::{
+    CompiledRule, RowMatches, SearchStyle, row_segments_with_selection, search_row, terminal_search,
+};
+use crate::terminal_selection::TerminalSelection;
+use crate::theme::{self, Palette, ThemeMode};
 
-/// Maximum buffered status/RX fallback chunks retained per DUT tab.
-const MAX_CHUNKS: usize = 300;
+pub const DEFAULT_TERMINAL_FONT_SIZE: f32 = 12.5;
+const MAX_CHUNKS: usize = 2_000;
+const HISTORY_OVERLAP: usize = 128;
 
-/// Per-DUT live terminal state tracked on the thin client.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EarlierHistory {
+    Unknown,
+    Available(usize),
+    Exhausted,
+}
+
+impl EarlierHistory {
+    #[must_use]
+    pub const fn from_remaining(remaining: usize) -> Self {
+        if remaining > 0 {
+            Self::Available(remaining)
+        } else {
+            Self::Exhausted
+        }
+    }
+}
+
+/// Pinned live tail plus lazily loaded older history rows while scrolled up or dragging.
+#[derive(Debug)]
+pub struct TerminalScrollback {
+    pub older: VecDeque<ScreenRow>,
+    pub tail: Arc<ScreenSnapshot>,
+    pub oldest_from_tail: usize,
+    pub earlier: EarlierHistory,
+    pub just_prepended: bool,
+}
+
+/// Per-DUT client-side terminal viewport state mirrored from `duthubd` events and RPCs.
+#[derive(Debug, Default)]
 pub struct TerminalBuffer {
-    pub snapshot: Option<ScreenSnapshot>,
+    pub snapshot: Option<Arc<ScreenSnapshot>>,
     pub screen_text: String,
     pub chunks: Vec<SerialChunkDto>,
     pub seq: u64,
+    pub output_seq: u64,
+    pub last_followed_seq: u64,
+    pub scroll_to_bottom_pending: bool,
+    pub scrollback: Option<TerminalScrollback>,
+    pub scrollback_pending: Option<uuid::Uuid>,
+    pub selection: Option<TerminalSelection>,
     pub line_ending: &'static str,
+    pub baud_draft: Option<String>,
+    pub last_garbled_level: GarbleLevel,
+    pub disconnected_reason: Option<String>,
+    // Legacy compatibility fields retained for unit tests
     pub find_open: bool,
     pub find_query: String,
     pub find_index: usize,
-    pub disconnected_reason: Option<String>,
 }
 
 impl TerminalBuffer {
+    /// Create an empty terminal buffer defaulting to LF line ending.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -37,186 +87,656 @@ impl TerminalBuffer {
         }
     }
 
-    /// Push one live `UiEvent::SerialChunk` without duplicating sequence numbers.
+    /// Push a streaming status or raw fallback chunk, deduplicating by monotonic sequence number.
     pub fn push_chunk(&mut self, seq: u64, text: String, style: ChunkStyle) {
-        if seq > 0 && self.chunks.iter().any(|c| c.seq == seq) {
+        if seq <= self.seq && self.chunks.iter().any(|c| c.seq == seq) {
             return;
         }
-        if seq > self.seq {
-            self.seq = seq;
-        }
+        self.seq = self.seq.max(seq);
+        self.output_seq = self.output_seq.wrapping_add(1);
+        let style_str = match style {
+            ChunkStyle::Normal => "normal",
+            ChunkStyle::Error => "error",
+            ChunkStyle::Mark => "mark",
+            ChunkStyle::Good => "good",
+            ChunkStyle::Prompt => "prompt",
+            ChunkStyle::Dim => "dim",
+        };
         self.chunks.push(SerialChunkDto {
             seq,
+            style: style_str.to_owned(),
             text,
-            style: format!("{style:?}").to_ascii_lowercase(),
         });
         if self.chunks.len() > MAX_CHUNKS {
             let drain = self.chunks.len() - MAX_CHUNKS;
-            self.chunks.drain(0..drain);
+            self.chunks.drain(..drain);
         }
     }
 
-    /// Merge recent chunks returned by `session.screen`.
+    /// Merge initial or backlog chunks from `session.screenFull`.
     pub fn merge_chunks(&mut self, incoming: Vec<SerialChunkDto>) {
-        for item in incoming {
-            if item.seq == 0 || !self.chunks.iter().any(|c| c.seq == item.seq) {
-                if item.seq > self.seq {
-                    self.seq = item.seq;
-                }
-                self.chunks.push(item);
+        let mut max_seq = self.seq;
+        for chunk in incoming {
+            max_seq = max_seq.max(chunk.seq);
+            if !self.chunks.iter().any(|c| c.seq == chunk.seq) {
+                self.chunks.push(chunk);
             }
         }
+        self.seq = max_seq;
         if self.chunks.len() > MAX_CHUNKS {
             let drain = self.chunks.len() - MAX_CHUNKS;
-            self.chunks.drain(0..drain);
+            self.chunks.drain(..drain);
         }
+        self.output_seq = self.output_seq.wrapping_add(1);
     }
 
-    /// Replace the live VT100 [`ScreenSnapshot`].
+    /// Absorb an updated ANSI screen snapshot from daemon RPC or event stream.
     pub fn update_snapshot(&mut self, seq: u64, snapshot: ScreenSnapshot) {
-        if seq > self.seq {
-            self.seq = seq;
-        }
-        self.snapshot = Some(snapshot);
+        self.seq = self.seq.max(seq);
+        self.output_seq = self.output_seq.wrapping_add(1);
+        self.last_garbled_level = snapshot.garbled.level;
+        self.snapshot = Some(Arc::new(snapshot));
     }
 
-    /// Plain-text representation for `Ctrl+Shift+C` clipboard copy and find match counting.
+    fn older_rows(&self) -> Option<&VecDeque<ScreenRow>> {
+        self.scrollback.as_ref().map(|h| &h.older)
+    }
+
+    fn terminal_tail(&self) -> Option<&ScreenSnapshot> {
+        self.scrollback
+            .as_ref()
+            .map_or(self.snapshot.as_deref(), |h| Some(h.tail.as_ref()))
+    }
+
+    /// Number of currently displayed snapshot + loaded scrollback rows.
     #[must_use]
-    pub fn plain_text(&self) -> String {
-        if let Some(snap) = &self.snapshot {
-            let out = snap
-                .rows
-                .iter()
-                .map(|row| row.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            if !out.trim().is_empty() {
-                return out;
+    pub fn displayed_rows_len(&self) -> usize {
+        self.older_rows().map_or(0, VecDeque::len)
+            + self.terminal_tail().map_or(0, |screen| screen.rows.len())
+    }
+
+    /// Retrieve one displayed snapshot/history row by index.
+    #[must_use]
+    pub fn displayed_row(&self, index: usize) -> Option<&ScreenRow> {
+        if let Some(older) = self.older_rows() {
+            if index < older.len() {
+                return older.get(index);
             }
+            return self.terminal_tail()?.rows.get(index - older.len());
         }
-        if !self.screen_text.trim().is_empty() {
-            return self.screen_text.clone();
-        }
-        self.chunks
-            .iter()
-            .map(|c| c.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
+        self.terminal_tail()?.rows.get(index)
     }
 
-    /// Count case-insensitive occurrences of `self.find_query` in the terminal text.
+    /// Cursor column for `displayed_row(index)` when the cursor rests on that row.
     #[must_use]
-    pub fn find_match_count(&self) -> usize {
-        let q = self.find_query.trim().to_ascii_lowercase();
-        if q.is_empty() {
+    pub fn displayed_cursor(&self, index: usize) -> Option<u32> {
+        let local_idx = index.checked_sub(self.older_rows().map_or(0, VecDeque::len))?;
+        let screen = self.terminal_tail()?;
+        let cursor_row = usize::try_from(screen.cursor_row?).ok()?;
+        screen.cursor_char.filter(|_| cursor_row == local_idx)
+    }
+
+    /// Pin the currently displayed tail so incoming frames do not jump while scrolled up or dragging.
+    pub fn freeze_displayed_tail(&mut self) {
+        if self.scrollback.is_none()
+            && let Some(tail) = self.snapshot.as_ref()
+        {
+            self.scrollback = Some(TerminalScrollback {
+                older: VecDeque::new(),
+                tail: Arc::clone(tail),
+                oldest_from_tail: tail.rows.len().saturating_sub(1),
+                earlier: EarlierHistory::Unknown,
+                just_prepended: false,
+            });
+        }
+    }
+
+    /// Next scrollback `skip` offset to request when the user scrolls past the top of the buffer.
+    #[must_use]
+    pub fn next_history_skip(&self, live_cap: usize) -> Option<usize> {
+        match &self.scrollback {
+            Some(history) => match history.earlier {
+                EarlierHistory::Available(_) => {
+                    Some(history.oldest_from_tail.saturating_sub(HISTORY_OVERLAP - 1))
+                }
+                EarlierHistory::Unknown if history.tail.rows.len() >= live_cap => Some(0),
+                EarlierHistory::Unknown | EarlierHistory::Exhausted => None,
+            },
+            None if self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.rows.len() >= live_cap) =>
+            {
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+
+    /// Prepend an older history page returned from `session.history`, shifting any selection.
+    pub fn prepend_terminal_history(
+        &mut self,
+        mut screen: ScreenSnapshot,
+        skip: usize,
+        earlier: usize,
+    ) -> usize {
+        let Some(tail) = self
+            .scrollback
+            .as_ref()
+            .map(|h| Arc::clone(&h.tail))
+            .or_else(|| self.snapshot.as_ref().map(Arc::clone))
+        else {
+            return 0;
+        };
+        let oldest_from_tail = self
+            .scrollback
+            .as_ref()
+            .map_or(tail.rows.len().saturating_sub(1), |h| h.oldest_from_tail);
+        let page_oldest = skip.saturating_add(screen.rows.len().saturating_sub(1));
+        let expected = page_oldest.saturating_sub(oldest_from_tail);
+        let added = {
+            let mut anchor: SmallVec<[&ScreenRow; 3]> = SmallVec::new();
+            for idx in 0..3 {
+                if let Some(row) = self.displayed_row(idx) {
+                    anchor.push(row);
+                }
+            }
+            history_prefix_len(&screen.rows, &anchor, expected).unwrap_or(0)
+        };
+        if added == 0 {
+            let next_earlier = if page_oldest > oldest_from_tail {
+                EarlierHistory::from_remaining(earlier)
+            } else {
+                EarlierHistory::Exhausted
+            };
+            if let Some(history) = &mut self.scrollback {
+                history.earlier = next_earlier;
+                history.oldest_from_tail = history.oldest_from_tail.max(page_oldest);
+            } else if page_oldest > oldest_from_tail
+                && matches!(next_earlier, EarlierHistory::Available(_))
+            {
+                self.scrollback = Some(TerminalScrollback {
+                    older: VecDeque::new(),
+                    tail,
+                    oldest_from_tail: page_oldest,
+                    earlier: next_earlier,
+                    just_prepended: false,
+                });
+            }
             return 0;
         }
-        self.plain_text().to_ascii_lowercase().matches(&q).count()
+        screen.rows.truncate(added);
+        let earlier_state = EarlierHistory::from_remaining(earlier);
+        let history = self.scrollback.get_or_insert_with(|| TerminalScrollback {
+            older: VecDeque::new(),
+            tail,
+            oldest_from_tail: page_oldest,
+            earlier: earlier_state,
+            just_prepended: false,
+        });
+        for row in screen.rows.into_iter().rev() {
+            history.older.push_front(row);
+        }
+        history.oldest_from_tail = page_oldest;
+        history.earlier = earlier_state;
+        history.just_prepended = true;
+        if let Some(selection) = self.selection.as_mut() {
+            selection.shift_rows(added);
+        }
+        added
+    }
+
+    /// Decide whether the viewport should scroll back to the bottom on new output.
+    pub fn follow_terminal_tail(&mut self, near_bottom: bool, scroll_on_output: bool) -> bool {
+        if self
+            .scrollback
+            .as_mut()
+            .is_some_and(|history| std::mem::take(&mut history.just_prepended))
+        {
+            return false;
+        }
+        if self.selection.is_some_and(|sel| sel.dragging) {
+            self.freeze_displayed_tail();
+            return false;
+        }
+        let forced_jump = std::mem::take(&mut self.scroll_to_bottom_pending);
+        let has_new_output = self.output_seq != self.last_followed_seq;
+        self.last_followed_seq = self.output_seq;
+
+        let jump_for_output = scroll_on_output && has_new_output;
+        if !forced_jump && !near_bottom && !jump_for_output {
+            self.freeze_displayed_tail();
+            return false;
+        }
+        let mut resumed_stale_tail = false;
+        if let Some(history) = &self.scrollback {
+            let tail_stale = self
+                .snapshot
+                .as_ref()
+                .is_some_and(|screen| !Arc::ptr_eq(&history.tail, screen));
+            if forced_jump || jump_for_output || tail_stale {
+                let had_older = !history.older.is_empty();
+                self.scrollback = None;
+                self.scrollback_pending = None;
+                if had_older || tail_stale {
+                    self.selection = None;
+                }
+                resumed_stale_tail = tail_stale;
+            } else if history.older.is_empty() {
+                self.scrollback = None;
+                self.scrollback_pending = None;
+            }
+        }
+        forced_jump || jump_for_output || has_new_output || resumed_stale_tail
+    }
+
+    /// Number of rendered items in the virtual list (`chunks` fallback or `snapshot` rows).
+    #[must_use]
+    pub fn list_item_count(&self) -> usize {
+        let rows_len = self.displayed_rows_len();
+        if rows_len > 0 {
+            let prefix = usize::from(self.disconnected_reason.is_some() && !self.chunks.is_empty())
+                * self.chunks.len().min(4);
+            prefix + rows_len
+        } else if !self.chunks.is_empty() {
+            self.chunks.len()
+        } else {
+            usize::from(!self.screen_text.trim().is_empty())
+        }
+    }
+
+    /// Extract the plain line string corresponding to virtual list item `item_idx`.
+    #[must_use]
+    pub fn list_item_text(&self, item_idx: usize) -> Option<Cow<'_, str>> {
+        let rows_len = self.displayed_rows_len();
+        if rows_len > 0 {
+            let tail_chunks = if self.disconnected_reason.is_some() && !self.chunks.is_empty() {
+                self.chunks.len().min(4)
+            } else {
+                0
+            };
+            if item_idx < tail_chunks {
+                let start = self.chunks.len().saturating_sub(4);
+                return self
+                    .chunks
+                    .get(start + item_idx)
+                    .map(|c| Cow::Borrowed(c.text.as_str()));
+            }
+            return self
+                .displayed_row(item_idx - tail_chunks)
+                .map(|row| Cow::Borrowed(row.text.as_str()));
+        }
+        if !self.chunks.is_empty() {
+            return self
+                .chunks
+                .get(item_idx)
+                .map(|c| Cow::Borrowed(c.text.as_str()));
+        }
+        if item_idx == 0 && !self.screen_text.trim().is_empty() {
+            return Some(Cow::Borrowed(self.screen_text.as_str()));
+        }
+        None
+    }
+
+    /// Plain text copy of all currently visible terminal rows or chunks.
+    #[must_use]
+    pub fn plain_text(&self) -> String {
+        if self.displayed_rows_len() > 0 {
+            let mut out = String::new();
+            for idx in 0..self.displayed_rows_len() {
+                if let Some(row) = self.displayed_row(idx) {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(&row.text);
+                }
+            }
+            return out;
+        }
+        if !self.chunks.is_empty() {
+            return self
+                .chunks
+                .iter()
+                .map(|c| c.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        self.screen_text.clone()
+    }
+
+    /// Count all regex/literal matches using the legacy per-buffer find query helper.
+    #[must_use]
+    pub fn find_match_count(&self) -> usize {
+        if self.find_query.is_empty() {
+            return 0;
+        }
+        let Ok(re) = terminal_search(&self.find_query, false) else {
+            return 0;
+        };
+        let mut hits = Vec::new();
+        for idx in 0..self.list_item_count() {
+            if let Some(text) = self.list_item_text(idx) {
+                let _ = search_row(&re, &text, idx, &mut hits);
+            }
+        }
+        hits.len()
     }
 }
 
-/// Normalize clipboard paste text (`CRLF` and bare `LF` -> `CR`) for serial UART shells.
+fn history_prefix_len(rows: &[ScreenRow], anchor: &[&ScreenRow], expected: usize) -> Option<usize> {
+    if anchor.is_empty() {
+        return None;
+    }
+    rows.windows(anchor.len())
+        .enumerate()
+        .filter(|(_, slice)| slice.iter().eq(anchor.iter().copied()))
+        .map(|(index, _)| index)
+        .min_by_key(|index| index.abs_diff(expected))
+}
+
+/// Normalize CRLF/LF newlines to CR when pasting text directly into a serial line discipline.
 #[must_use]
 pub fn normalize_paste_bytes(text: &str) -> Vec<u8> {
     text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
 }
 
-/// Render all rows of a [`ScreenSnapshot`] with 24-bit ANSI colors, cursor highlight,
-/// and optional search highlighting.
+/// Sanitize clipboard text for serial paste and wrap with bracketed paste escapes when active.
+#[must_use]
+pub fn prepare_paste_bytes(raw: &str, bracketed_paste: bool) -> Option<Vec<u8>> {
+    let mut text = raw.replace("\r\n", "\r").replace('\n', "\r");
+    text.retain(|ch| !ch.is_control() || matches!(ch, '\r' | '\t'));
+    if text.is_empty() {
+        return None;
+    }
+    if bracketed_paste {
+        text = format!("\x1b[200~{text}\x1b[201~");
+    }
+    Some(text.into_bytes())
+}
+
+/// Configured keyboard Enter sequence (`None` = CR, or LF / CRLF).
+#[must_use]
+pub const fn serial_enter_bytes(ending: Option<SerialEnterEnding>) -> &'static [u8] {
+    match ending {
+        Some(SerialEnterEnding::Lf) => b"\n",
+        Some(SerialEnterEnding::Crlf) => b"\r\n",
+        _ => b"\r",
+    }
+}
+
+/// Configured keyboard Backspace byte (`None` = `0x7f` DEL, or `CtrlH` = `0x08`).
+#[must_use]
+pub const fn serial_backspace_byte(mode: Option<SerialBackspace>) -> u8 {
+    match mode {
+        Some(SerialBackspace::CtrlH) => 0x08,
+        _ => 0x7f,
+    }
+}
+
+/// Escape prefix for arrows / Home / End (`SS3` `'O'` in application cursor mode, else `'['`).
+#[must_use]
+pub const fn arrow_escape_prefix(application_cursor: bool) -> u8 {
+    if application_cursor { b'O' } else { b'[' }
+}
+
+/// Snapped row height matching `legacy` `DEFAULT_TERMINAL_FONT_SIZE` proportions.
+#[must_use]
+pub fn terminal_row_height(font_size: Pixels, window: &Window) -> Pixels {
+    window.pixel_snap(font_size * (20.6 / DEFAULT_TERMINAL_FONT_SIZE))
+}
+
+/// Measure available terminal column and row counts from the window viewport and open sidebars.
+#[must_use]
+pub fn terminal_grid_for(
+    window: &Window,
+    side_width: Pixels,
+    cell_width: Pixels,
+    row_height: Pixels,
+) -> (usize, usize) {
+    let size = window.viewport_size();
+    let (w, h) = (f32::from(size.width), f32::from(size.height));
+    let cols_f = ((w - f32::from(side_width) - 46.0) / f32::from(cell_width)).clamp(20.0, 500.0);
+    let rows_f = ((h - 190.0) / f32::from(row_height)).clamp(8.0, 200.0);
+    let mut cols = 80usize;
+    let mut rows = 24usize;
+    for candidate in 20..=500usize {
+        if f32::from(u16::try_from(candidate).unwrap_or(u16::MAX)) <= cols_f {
+            cols = candidate;
+        }
+    }
+    for candidate in 8..=200usize {
+        if f32::from(u16::try_from(candidate).unwrap_or(u16::MAX)) <= rows_f {
+            rows = candidate;
+        }
+    }
+    (cols, rows)
+}
+
+/// Map a horizontal pixel coordinate inside a row to a character index via GPUI's shaper.
+#[must_use]
+pub fn terminal_col_for_x(
+    row_text: &str,
+    rel_x: Pixels,
+    font_family: &SharedString,
+    font_size: Pixels,
+    closest: bool,
+    window: &Window,
+) -> usize {
+    if row_text.is_empty() || rel_x <= px(0.) {
+        return 0;
+    }
+    let clean: Cow<'_, str> = if row_text.contains('\n') {
+        Cow::Owned(row_text.replace('\n', " "))
+    } else {
+        Cow::Borrowed(row_text)
+    };
+    let shaped = window.text_system().shape_line(
+        SharedString::from(clean.as_ref().to_owned()),
+        font_size,
+        &[TextRun {
+            len: clean.len(),
+            font: gpui_kit::font(font_family.to_string()),
+            color: Hsla::default(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }],
+        None,
+    );
+    let byte_idx = if closest {
+        shaped.closest_index_for_x(rel_x)
+    } else {
+        shaped.index_for_x(rel_x).unwrap_or(clean.len())
+    };
+    let clamped = byte_idx.min(clean.len());
+    clean[..clamped].chars().count()
+}
+
+/// Active selection highlight color matching `legacy` dark/light contrast.
+#[must_use]
+pub fn terminal_selection_bg(p: &Palette, mode: ThemeMode) -> Rgba {
+    let alpha = match mode {
+        ThemeMode::Dark => 0.36,
+        ThemeMode::Light => 0.24,
+    };
+    Rgba {
+        r: p.blue.r,
+        g: p.blue.g,
+        b: p.blue.b,
+        a: alpha,
+    }
+}
+
+/// Build one virtualized snapshot row item with prompt rules, cursor cell, search hits, and selection.
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "virtualized row builder receives row metadata, match highlights, selection range, font metrics, and palette"
+)]
+pub fn render_snapshot_row_item(
+    row: &ScreenRow,
+    cursor_char: Option<u32>,
+    rules: &[CompiledRule],
+    selection: Option<(usize, usize)>,
+    selection_bg: Rgba,
+    search: RowMatches<'_>,
+    row_height: Pixels,
+    font_size: Pixels,
+    p: &Palette,
+) -> AnyElement {
+    let default_fg = row.fg.map_or(p.term_fg, theme::rgba_hex);
+    let mut el = div()
+        .h(row_height)
+        .pr(px(19.))
+        .line_height(row_height)
+        .text_size(font_size)
+        .whitespace_nowrap()
+        .text_color(default_fg);
+    if let Some(bg) = row.bg {
+        el = el.bg(theme::rgba_hex(bg));
+    }
+    let segments = row_segments_with_selection(&row.text, rules, cursor_char, selection, search);
+    if segments.is_empty() {
+        return el.child(" ").into_any_element();
+    }
+    if segments.len() == 1
+        && !segments[0].is_cursor
+        && segments[0].search_match.is_none()
+        && !segments[0].selected
+        && segments[0].color.is_none()
+    {
+        return el
+            .child(SharedString::from(segments[0].text.clone()))
+            .into_any_element();
+    }
+    el.flex()
+        .children(segments.into_iter().map(|seg| {
+            let mut cell = div().flex_shrink_0().whitespace_nowrap();
+            if seg.is_cursor {
+                cell = cell.bg(p.accent).text_color(p.term);
+            } else {
+                let fg = seg
+                    .color
+                    .as_deref()
+                    .and_then(theme::parse_hex_color)
+                    .unwrap_or(default_fg);
+                cell = cell.text_color(fg);
+                if seg.selected {
+                    cell = cell.bg(selection_bg);
+                } else if let Some(style) = seg.search_match {
+                    cell = match style {
+                        SearchStyle::Current => cell
+                            .bg(p.current_match)
+                            .text_color(p.current_match_fg)
+                            .underline(),
+                        SearchStyle::Ordinary => cell.bg(p.match_).text_color(p.match_fg),
+                    };
+                }
+            }
+            cell.child(SharedString::from(seg.text))
+        }))
+        .into_any_element()
+}
+
+/// Build one virtualized chunk/annotation row item supporting selection and search hits.
+#[must_use]
+pub fn render_chunk_line_item(
+    chunk: &SerialChunkDto,
+    selection: Option<(usize, usize)>,
+    selection_bg: Rgba,
+    search: RowMatches<'_>,
+    row_height: Pixels,
+    font_size: Pixels,
+    p: &Palette,
+) -> AnyElement {
+    let fg = match chunk.style.as_str() {
+        "error" => p.red,
+        "mark" => p.warn,
+        "good" | "prompt" => p.accent,
+        "dim" => p.muted,
+        _ => p.term_fg,
+    };
+    let el = div()
+        .h(row_height)
+        .pr(px(19.))
+        .line_height(row_height)
+        .text_size(font_size)
+        .whitespace_nowrap()
+        .text_color(fg);
+    let segments = row_segments_with_selection(&chunk.text, &[], None, selection, search);
+    if segments.is_empty() {
+        return el.child(" ").into_any_element();
+    }
+    if segments.len() == 1 && !segments[0].selected && segments[0].search_match.is_none() {
+        return el
+            .child(SharedString::from(segments[0].text.clone()))
+            .into_any_element();
+    }
+    el.flex()
+        .children(segments.into_iter().map(|seg| {
+            let mut cell = div().flex_shrink_0().whitespace_nowrap().text_color(fg);
+            if seg.selected {
+                cell = cell.bg(selection_bg);
+            } else if let Some(style) = seg.search_match {
+                cell = match style {
+                    SearchStyle::Current => cell
+                        .bg(p.current_match)
+                        .text_color(p.current_match_fg)
+                        .underline(),
+                    SearchStyle::Ordinary => cell.bg(p.match_).text_color(p.match_fg),
+                };
+            }
+            cell.child(SharedString::from(seg.text))
+        }))
+        .into_any_element()
+}
+
+/// Render [`ScreenSnapshot`] rows directly as elements (helper used by compact previews).
 #[must_use]
 pub fn render_snapshot_rows(
-    snap: &ScreenSnapshot,
+    snapshot: &ScreenSnapshot,
+    rules: &[CompiledRule],
     p: &Palette,
     font_size: f32,
     find_query: &str,
-) -> Vec<gpui_kit::AnyElement> {
-    let needle = find_query.trim().to_ascii_lowercase();
-    let cursor_row = snap.cursor_row.and_then(|r| usize::try_from(r).ok());
-    let cursor_char = snap.cursor_char.and_then(|c| usize::try_from(c).ok());
+) -> Vec<AnyElement> {
+    let search_re = (!find_query.is_empty())
+        .then(|| terminal_search(find_query, false).ok())
+        .flatten();
+    let row_height = px((font_size * 1.42).max(16.0));
+    let font_px = px(font_size);
 
-    snap.rows
+    snapshot
+        .rows
         .iter()
         .enumerate()
         .map(|(row_idx, row)| {
-            let cursor_col = if cursor_row == Some(row_idx) {
-                cursor_char
-            } else {
-                None
+            let cursor_char = snapshot
+                .cursor_row
+                .and_then(|r| usize::try_from(r).ok())
+                .filter(|&r| r == row_idx)
+                .and(snapshot.cursor_char);
+            let mut hits = Vec::new();
+            if let Some(re) = &search_re {
+                let _ = search_row(re, &row.text, row_idx, &mut hits);
+            }
+            let matches = RowMatches {
+                hits: &hits,
+                current: None,
             };
-            render_single_row(row, p, font_size, cursor_col, &needle).into_any_element()
+            render_snapshot_row_item(
+                row,
+                cursor_char,
+                rules,
+                None,
+                Rgba::default(),
+                matches,
+                row_height,
+                font_px,
+                p,
+            )
         })
         .collect()
-}
-
-fn render_single_row(
-    row: &ScreenRow,
-    p: &Palette,
-    font_size: f32,
-    cursor_col: Option<usize>,
-    needle: &str,
-) -> gpui_kit::Div {
-    let line_height = (font_size * 1.42).max(16.0);
-    let fg = row.fg.map_or(p.term_fg, theme::rgba_hex);
-    let bg = row.bg.map(theme::rgba_hex);
-    let is_match = !needle.is_empty() && row.text.to_ascii_lowercase().contains(needle);
-
-    let mut line = div()
-        .w_full()
-        .min_h(px(line_height))
-        .flex()
-        .flex_row()
-        .items_center();
-
-    if let Some(bg_col) = bg {
-        line = line.bg(bg_col);
-    }
-
-    let Some(col) = cursor_col else {
-        let mut text_div =
-            div()
-                .text_size(px(font_size))
-                .text_color(if is_match { p.match_fg } else { fg });
-        if is_match {
-            text_div = text_div.bg(p.match_);
-        }
-        return line.child(text_div.child(SharedString::from(if row.text.is_empty() {
-            " ".to_owned()
-        } else {
-            row.text.clone()
-        })));
-    };
-
-    let chars: Vec<char> = row.text.chars().collect();
-    let before: String = chars.iter().take(col).collect();
-    let cursor_ch: String = chars
-        .get(col)
-        .map_or_else(|| " ".to_owned(), std::string::ToString::to_string);
-    let after: String = chars.iter().skip(col.saturating_add(1)).collect();
-
-    if !before.is_empty() {
-        line = line.child(
-            div()
-                .text_size(px(font_size))
-                .text_color(fg)
-                .child(SharedString::from(before)),
-        );
-    }
-    line = line.child(
-        div()
-            .text_size(px(font_size))
-            .bg(p.accent)
-            .text_color(p.term)
-            .child(SharedString::from(cursor_ch)),
-    );
-    if !after.is_empty() {
-        line = line.child(
-            div()
-                .text_size(px(font_size))
-                .text_color(fg)
-                .child(SharedString::from(after)),
-        );
-    }
-    line
 }
 
 /// Render status / diagnostic / raw fallback [`SerialChunkDto`] lines.
@@ -225,42 +745,128 @@ pub fn render_chunk_lines(
     chunks: &[SerialChunkDto],
     p: &Palette,
     font_size: f32,
-) -> Vec<gpui_kit::AnyElement> {
-    let line_height = (font_size * 1.42).max(16.0);
+) -> Vec<AnyElement> {
+    let row_height = px((font_size * 1.42).max(16.0));
+    let font_px = px(font_size);
     chunks
         .iter()
         .map(|chunk| {
-            let color = match chunk.style.as_str() {
-                "error" => p.red,
-                "mark" => p.warn,
-                "good" | "prompt" => p.accent,
-                "dim" => p.muted,
-                _ => p.term_fg,
-            };
-            div()
-                .w_full()
-                .min_h(px(line_height))
-                .text_size(px(font_size))
-                .text_color(color)
-                .child(SharedString::from(chunk.text.clone()))
-                .into_any_element()
+            render_chunk_line_item(
+                chunk,
+                None,
+                Rgba::default(),
+                RowMatches::default(),
+                row_height,
+                font_px,
+                p,
+            )
         })
         .collect()
 }
 
+/// Quick convenience builder for bold monospace terminal metric chips.
+#[must_use]
+pub fn mono_badge(label: &str, color: Rgba, bg: Rgba, border: Rgba) -> Div {
+    div()
+        .px(px(6.0))
+        .py(px(2.0))
+        .rounded(px(4.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .font_family(theme::MONO_FONT)
+        .text_color(color)
+        .child(SharedString::from(label.to_owned()))
+}
+
+/// Track measured character cell width cache per font family + pixel size.
+pub type CellWidthCache = HashMap<(String, u32), Pixels>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal_selection::TextPoint;
+
+    fn make_rows(range: std::ops::Range<usize>) -> Vec<ScreenRow> {
+        range
+            .map(|i| ScreenRow {
+                text: format!("{i}"),
+                fg: None,
+                bg: None,
+            })
+            .collect()
+    }
 
     #[test]
-    fn paste_normalization_collapses_crlf_and_lf_to_cr() {
+    fn paste_normalization_and_bracketed_sanitization() {
         assert_eq!(normalize_paste_bytes("a\r\nb\nc"), b"a\rb\rc");
+        assert_eq!(
+            prepare_paste_bytes("a\r\nb\nc", true).as_deref(),
+            Some(&b"\x1b[200~a\rb\rc\x1b[201~"[..])
+        );
+        assert_eq!(
+            prepare_paste_bytes("a\x07b\tc", false).as_deref(),
+            Some(&b"ab\tc"[..])
+        );
+        assert_eq!(prepare_paste_bytes("\x07\x1b", true), None);
+    }
+
+    #[test]
+    fn ansi_key_modes_follow_settings_and_snapshot() {
+        assert_eq!(serial_enter_bytes(None), b"\r");
+        assert_eq!(serial_enter_bytes(Some(SerialEnterEnding::Lf)), b"\n");
+        assert_eq!(serial_enter_bytes(Some(SerialEnterEnding::Crlf)), b"\r\n");
+        assert_eq!(serial_backspace_byte(None), 0x7f);
+        assert_eq!(serial_backspace_byte(Some(SerialBackspace::CtrlH)), 0x08);
+        assert_eq!(arrow_escape_prefix(false), b'[');
+        assert_eq!(arrow_escape_prefix(true), b'O');
+    }
+
+    #[test]
+    fn prepend_scrollback_shifts_selection_and_follow_tail_honors_drag() {
+        let mut buf = TerminalBuffer::new();
+        buf.update_snapshot(
+            1,
+            ScreenSnapshot {
+                rows: make_rows(100..180),
+                cursor_row: Some(79),
+                cursor_char: Some(2),
+                ..ScreenSnapshot::default()
+            },
+        );
+        let mut sel = TerminalSelection::start_char(TextPoint { row: 10, col: 0 });
+        sel.update(TextPoint { row: 12, col: 2 }, "112");
+        sel.dragging = false;
+        buf.selection = Some(sel);
+
+        let added = buf.prepend_terminal_history(
+            ScreenSnapshot {
+                rows: make_rows(50..190),
+                ..ScreenSnapshot::default()
+            },
+            0,
+            50,
+        );
+        assert_eq!(added, 50);
+        assert_eq!(buf.displayed_rows_len(), 130);
+        assert_eq!(
+            buf.selection.unwrap().normalized(),
+            (TextPoint { row: 60, col: 0 }, TextPoint { row: 62, col: 2 })
+        );
+
+        // New output does not snap while dragging
+        let mut dragging = TerminalSelection::start_char(TextPoint { row: 5, col: 0 });
+        dragging.dragging = true;
+        buf.selection = Some(dragging);
+        assert!(!buf.follow_terminal_tail(false, true));
     }
 
     #[test]
     fn buffer_deduplicates_chunks_and_counts_find_matches() {
         let mut buf = TerminalBuffer::new();
-        buf.push_chunk(1, "[serial] COM8 @ 115200 opened".into(), ChunkStyle::Dim);
+        buf.push_chunk(1, "Connecting to COM8 @ 115200...".into(), ChunkStyle::Dim);
         buf.push_chunk(1, "duplicate".into(), ChunkStyle::Dim);
         buf.push_chunk(2, "U-Boot SPL ready on COM8".into(), ChunkStyle::Normal);
         assert_eq!(buf.chunks.len(), 2);

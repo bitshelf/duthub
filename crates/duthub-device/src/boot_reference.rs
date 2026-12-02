@@ -611,4 +611,16 @@ mod tests {
         assert_eq!(data, b"echo DDR Version 1\nDDR Version 2\n");
         assert_eq!(boundaries, vec![19]);
     }
+
+    #[test]
+    fn boot_learn_rpc_timeout_exceeds_worst_case_cycle_budget() {
+        let worst_case_cycle = POWER_OFF_DELAY + QUIET_WAIT_CAP + CAPTURE_WINDOW;
+        let worst_case_total =
+            worst_case_cycle * u32::try_from(LEARN_CYCLES).expect("small cycle count");
+        let rpc_timeout = Duration::from_secs(duthub_core::model::BOOT_LEARN_RPC_TIMEOUT_SECS);
+        assert!(
+            rpc_timeout >= worst_case_total + Duration::from_secs(60),
+            "RPC timeout {rpc_timeout:?} must leave >= 60s headroom over worst-case cycle total {worst_case_total:?}"
+        );
+    }
 }

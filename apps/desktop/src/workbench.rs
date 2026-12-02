@@ -8,11 +8,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use duthub_core::alerts::{AlertItem, AlertSource};
-use duthub_core::ipc::UiEvent;
+use duthub_core::alerts::{AlertItem, AlertLevel, AlertSource};
+use duthub_core::ipc::{
+    GarbleLevel, SERIAL_CONNECTED_NOTICE, SERIAL_OPEN_FAILED_REASON_PREFIX, UiEvent,
+};
 use duthub_core::keys::default_secret_store;
-use duthub_core::model::{DownloadProxyMode, DutConfig, DutsFile, SettingsFile};
-use duthub_core::node::{DutNodeSummary, ResourceConflict};
+use duthub_core::model::{DutConfig, DutsFile, SettingsFile};
+use duthub_core::node::DutNodeSummary;
 use duthub_proto::ServerEvent;
 use duthub_proto::dto::{
     AgentSessionSummaryDto, ExportedClientConfigDto, McpStatusDto, PortInfoDto, SessionSummaryDto,
@@ -22,38 +24,49 @@ use duthub_remote::{
     ConnectionState, HostsFile, ReconnectBackoff, RemoteHostEntry, SecretString, SshCredentials,
     delete_host_secrets, load_host_password, load_hosts, save_host_password, save_hosts,
 };
+use gpui_kit::component::Disableable;
+use gpui_kit::component::WindowExt;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::command::{Command, CommandItem, CommandState};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    ClipboardItem, Context, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, WindowControlArea, div, img, px,
+    AnyWindowHandle, AppContext, Context, DragMoveEvent, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled,
+    UniformListScrollHandle, Window, WindowControlArea, div, img, px,
 };
 use serde_json::Value;
 use tokio::sync::broadcast;
 use zeroize::Zeroizing;
 
 use crate::alert_text::localize_alert;
-use crate::connection_modal::{ConnectionDraft, ConnectionField, STANDARD_BAUDS};
 use crate::core_handle::{CoreHandle, TargetIdentity};
+use crate::find::TerminalFind;
+use crate::highlight::{CompiledRule, compile_prompt_rules};
 use crate::i18n::{self, Lang};
-use crate::icons::icon;
+use crate::icons::{icon, kit_icon};
+use crate::inputs::{FormInputs, In};
+use crate::monitor_window::{FloatWindow, FramePump};
+use crate::pages::{
+    CENTER_PANE_MIN_WIDTH, ConnectionUiState, PaneDivider, SettingsUiState, render_connection,
+    workspace_pane_widths,
+};
+use crate::prewarm::{PrewarmKey, PrewarmState};
 use crate::remote_ui::{
     HostFormDraft, RemoteModal, auth_badge, build_connect_options, can_auto_reconnect,
-    compute_node_conflicts, masked_secret, next_backoff_ms, resolve_non_interactive_credentials,
-    shell_badge,
+    masked_secret, next_backoff_ms, resolve_non_interactive_credentials, shell_badge,
 };
 use crate::settings_overlay::{SettingsPage, render_settings_overlay};
+use crate::side_panel::{SidePanelState, ToolPanel, bound_sources};
 use crate::switcher::{SwitcherItem, SwitcherState, local_computer_name};
-use crate::terminal_view::{
-    TerminalBuffer, normalize_paste_bytes, render_chunk_lines, render_snapshot_rows,
-};
+use crate::terminal_view::{CellWidthCache, TerminalBuffer};
 use crate::theme::{self, Palette, ThemeMode};
 use crate::tray::{
     TrayEvent, TrayHandle, TrayNotification, TrayOptions, install_for_window,
     notify_level_for_alert,
 };
-
-const QUICK_BAUDS: &[u32] = &[9_600, 115_200, 921_600, 1_500_000];
+use crate::tray_ui::{CloseDisposition, CloseStep, close_disposition, close_plan};
 
 /// Thin GPUI desktop workbench view.
 #[expect(
@@ -63,24 +76,32 @@ const QUICK_BAUDS: &[u32] = &[9_600, 115_200, 921_600, 1_500_000];
 pub struct Workbench {
     pub(crate) core: Arc<CoreHandle>,
     events: Option<broadcast::Receiver<ServerEvent>>,
-    focus: FocusHandle,
-    focus_pending: bool,
+    pub(crate) focus: FocusHandle,
+    pub(crate) focus_pending: bool,
     frames: Arc<AtomicUsize>,
     pub(crate) theme_mode: ThemeMode,
+    pub(crate) applied_theme_mode: Option<ThemeMode>,
     pub(crate) lang: Lang,
     pub(crate) settings: SettingsFile,
     settings_revision: u64,
     pub(crate) duts_file: DutsFile,
     pub(crate) duts: Vec<DutConfig>,
-    duts_revision: u64,
-    node_conflicts: Vec<ResourceConflict>,
+    pub(crate) duts_revision: u64,
     sessions: Vec<SessionSummaryDto>,
-    ports: Vec<PortInfoDto>,
+    pub(crate) ports: Vec<PortInfoDto>,
     /// Open DUT tabs in the titlebar; `active_tab_dut == None` shows the clean Home canvas.
-    open_tabs: Vec<String>,
-    active_tab_dut: Option<String>,
+    pub(crate) open_tabs: Vec<String>,
+    pub(crate) active_tab_dut: Option<String>,
     pub(crate) selected_dut_id: Option<String>,
-    terminals: HashMap<String, TerminalBuffer>,
+    pub(crate) terminals: HashMap<String, TerminalBuffer>,
+    pub(crate) compiled_highlight_rules: Vec<CompiledRule>,
+    pub(crate) find: TerminalFind,
+    pub(crate) form: FormInputs,
+    pub(crate) conn: ConnectionUiState,
+    pub(crate) terminal_scroll: UniformListScrollHandle,
+    pub(crate) term_grid: Option<(usize, usize)>,
+    pub(crate) terminal_ctx: Option<(f32, f32)>,
+    pub(crate) cell_width_cache: std::cell::RefCell<CellWidthCache>,
     node_summary: Option<DutNodeSummary>,
     pub(crate) mcp_status: Option<McpStatusDto>,
     pub(crate) mcp_export: Option<ExportedClientConfigDto>,
@@ -89,19 +110,19 @@ pub struct Workbench {
     pub(crate) adb_devices: Vec<Value>,
     pub(crate) tools_status: Vec<ToolStatusDto>,
     alerts: Vec<AlertItem>,
+    pub(crate) active_alert_dialog: Option<(String, AlertSource)>,
+    pub(crate) pending_toasts: Vec<String>,
     pub(crate) holding_relay: Option<(String, String)>,
     pub(crate) status_toast: Option<String>,
     // Full-window Settings overlay
-    settings_overlay: Option<SettingsPage>,
+    pub(crate) settings_overlay: Option<SettingsPage>,
+    pub(crate) settings_ui: SettingsUiState,
     pub(crate) settings_search: String,
-    pub(crate) settings_search_focused: bool,
-    // Create / Edit DUT connection modal
-    connection_modal: Option<ConnectionDraft>,
     // Herdr-style Local / Remote target switcher & client-local host registry
     pub(crate) local_hostname: String,
     pub(crate) hosts_file: HostsFile,
     active_remote_entry: Option<RemoteHostEntry>,
-    switcher: SwitcherState,
+    pub(crate) switcher: SwitcherState,
     pub(crate) host_form: HostFormDraft,
     pub(crate) host_form_open: bool,
     remote_modal: Option<RemoteModal>,
@@ -109,12 +130,20 @@ pub struct Workbench {
     next_reconnect_at: Option<Instant>,
     // System tray & taskbar flash lifecycle
     self_test: bool,
+    pub(crate) main_window: Option<AnyWindowHandle>,
+    pub(crate) frame_pump: FramePump,
+    pub(crate) prewarm: PrewarmState,
+    pub(crate) float_window: Option<FloatWindow>,
+    pub(crate) monitor_topmost: bool,
+    pub(crate) side_panel: SidePanelState,
     tray: Option<TrayHandle>,
     tray_failed: bool,
     tray_tooltip: String,
     close_hook_installed: bool,
     hidden_to_tray: bool,
-    quitting: bool,
+    pub(crate) quitting: bool,
+    menu_open: bool,
+    pub(crate) media_recording_active: bool,
 }
 
 impl std::fmt::Debug for Workbench {
@@ -138,6 +167,7 @@ impl Workbench {
         self_test: bool,
     ) -> Self {
         let events = core.subscribe_events();
+        let event_notify = core.event_notify();
         let focus = cx.focus_handle();
         let hosts_file = load_hosts(core.local_config_dir()).unwrap_or_default();
         let local_hostname = core
@@ -150,19 +180,27 @@ impl Workbench {
             focus_pending: true,
             frames,
             theme_mode: ThemeMode::Dark,
+            applied_theme_mode: None,
             lang: Lang::current(),
             settings: duthub_core::store::default_settings(),
             settings_revision: 0,
             duts_file: duthub_core::store::default_duts(),
             duts: Vec::new(),
             duts_revision: 0,
-            node_conflicts: Vec::new(),
             sessions: Vec::new(),
             ports: Vec::new(),
             open_tabs: Vec::new(),
             active_tab_dut: None,
             selected_dut_id: None,
             terminals: HashMap::new(),
+            compiled_highlight_rules: compile_prompt_rules(&[]),
+            find: TerminalFind::default(),
+            form: FormInputs::default(),
+            conn: ConnectionUiState::default(),
+            terminal_scroll: UniformListScrollHandle::new(),
+            term_grid: None,
+            terminal_ctx: None,
+            cell_width_cache: std::cell::RefCell::new(HashMap::new()),
             node_summary: None,
             mcp_status: None,
             mcp_export: None,
@@ -171,12 +209,13 @@ impl Workbench {
             adb_devices: Vec::new(),
             tools_status: Vec::new(),
             alerts: initial_alerts,
+            active_alert_dialog: None,
+            pending_toasts: Vec::new(),
             holding_relay: None,
             status_toast: None,
             settings_overlay: None,
+            settings_ui: SettingsUiState::default(),
             settings_search: String::new(),
-            settings_search_focused: false,
-            connection_modal: None,
             local_hostname,
             hosts_file,
             active_remote_entry: None,
@@ -187,24 +226,53 @@ impl Workbench {
             reconnect_backoff: ReconnectBackoff::default(),
             next_reconnect_at: None,
             self_test,
+            main_window: None,
+            frame_pump: FramePump::default(),
+            prewarm: PrewarmState::default(),
+            float_window: None,
+            monitor_topmost: true,
+            side_panel: SidePanelState::default(),
             tray: None,
             tray_failed: false,
             tray_tooltip: String::new(),
             close_hook_installed: false,
             hidden_to_tray: false,
             quitting: false,
+            menu_open: false,
+            media_recording_active: false,
         };
         view.refresh_all();
+        view.sync_brand_theme(cx);
 
+        // Task A: Wake the UI immediately whenever daemon events (including serial echo) arrive.
+        cx.spawn(async move |weak, cx| {
+            loop {
+                event_notify.notified().await;
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        if this.drain_daemon_events(cx) {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Task B: 33 ms housekeeping loop for tray polling, reconnect timers, and media/side-panel tasks.
         cx.spawn(async move |weak, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(120))
+                    .timer(Duration::from_millis(33))
                     .await;
                 let keep_going = weak
                     .update(cx, |this, cx| {
-                        this.poll_tick(cx);
-                        cx.notify();
+                        if this.poll_housekeeping(cx) {
+                            cx.notify();
+                        }
                     })
                     .is_ok();
                 if !keep_going {
@@ -217,11 +285,18 @@ impl Workbench {
         view
     }
 
-    fn palette(&self) -> &'static Palette {
+    pub(crate) fn palette(&self) -> &'static Palette {
         self.theme_mode.palette()
     }
 
-    fn is_live(&self) -> bool {
+    pub(crate) fn sync_brand_theme(&mut self, cx: &mut Context<Self>) {
+        if self.applied_theme_mode != Some(self.theme_mode) {
+            theme::apply_brand(cx, self.theme_mode);
+            self.applied_theme_mode = Some(self.theme_mode);
+        }
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
         matches!(self.core.connection_state(), ConnectionState::Live { .. })
     }
 
@@ -233,7 +308,7 @@ impl Workbench {
             .clamp(9.0, 24.0)
     }
 
-    fn effective_font_family(&self) -> SharedString {
+    pub(crate) fn effective_font_family(&self) -> SharedString {
         SharedString::from(
             self.settings
                 .terminal
@@ -245,11 +320,14 @@ impl Workbench {
 
     pub(crate) fn open_settings_page(&mut self, page: SettingsPage) {
         self.release_active_hold();
+        // Deferred dropdown popups paint above this overlay, so dismiss them before covering the workbench.
+        self.form.close_dropdown();
         self.switcher.close();
-        self.connection_modal = None;
         self.settings_overlay = Some(page);
-        self.settings_search_focused = false;
         self.host_form_open = false;
+        // Move focus off the terminal so Escape closes the overlay instead of
+        // being forwarded to the device.
+        self.focus_pending = true;
         match page {
             SettingsPage::Agent => {
                 self.refresh_mcp();
@@ -272,11 +350,25 @@ impl Workbench {
 
     pub(crate) fn close_settings(&mut self) {
         self.release_active_hold();
+        self.form.close_dropdown();
         self.settings_overlay = None;
-        self.settings_search.clear();
-        self.settings_search_focused = false;
+        self.clear_settings_search();
         self.host_form_open = false;
         self.focus_pending = true;
+    }
+
+    /// Clear the Settings sidebar search and its draft so reopening starts clean.
+    pub(crate) fn clear_settings_search(&mut self) {
+        self.settings_search.clear();
+        self.form.drafts.remove(&In::CfgSearch);
+    }
+
+    /// Open the first matching Settings entry for the current query.
+    pub(crate) fn open_first_setting_search_result(&mut self, cx: &mut Context<Self>) {
+        if let Some(entry) = crate::settings_search::search(&self.settings_search).first() {
+            self.open_settings_page(entry.page);
+            cx.notify();
+        }
     }
 
     /// Refresh all state from the connected `duthubd`.
@@ -292,18 +384,27 @@ impl Workbench {
         self.refresh_usb_and_tools();
     }
 
-    fn refresh_config(&mut self) {
+    pub(crate) fn refresh_config(&mut self) {
         match self.core.config_get() {
             Ok(snap) => {
                 self.theme_mode = ThemeMode::from_setting(&snap.settings.appearance.theme);
                 self.lang = Lang::from_setting(&snap.settings.appearance.language);
                 self.lang.activate();
                 self.settings = snap.settings;
+                if self.settings.tools.capture.pre_warm_on_start {
+                    self.prewarm.request();
+                }
+                self.compiled_highlight_rules =
+                    compile_prompt_rules(&self.settings.serial.highlight_rules);
                 self.settings_revision = snap.settings_revision;
-                self.node_conflicts = compute_node_conflicts(&snap.duts);
                 self.duts.clone_from(&snap.duts.duts);
                 self.duts_file = snap.duts;
                 self.duts_revision = snap.duts_revision;
+                self.conn.agents = snap.agents;
+                self.conn.agents_revision = snap.agents_revision;
+                self.conn.bindings = snap.bindings;
+                self.conn.bindings_revision = snap.bindings_revision;
+                self.conn.dut_mcp_export_cache.clear();
                 if self.selected_dut_id.is_none()
                     || !self
                         .duts
@@ -311,6 +412,13 @@ impl Workbench {
                         .any(|d| Some(d.id.as_str()) == self.selected_dut_id.as_deref())
                 {
                     self.selected_dut_id = self.duts.first().map(|d| d.id.clone());
+                }
+                if !self.conn.dirty {
+                    self.conn.editing_dut = self
+                        .selected_dut_id
+                        .as_deref()
+                        .and_then(|id| self.duts.iter().find(|d| d.id == id))
+                        .cloned();
                 }
             }
             Err(err) => {
@@ -361,7 +469,8 @@ impl Workbench {
         self.node_summary = self.core.node_describe(&dut_id).ok();
     }
 
-    fn refresh_mcp(&mut self) {
+    pub(crate) fn refresh_mcp(&mut self) {
+        self.conn.dut_mcp_export_cache.clear();
         self.mcp_status = self.core.mcp_status().ok();
         self.mcp_export = self
             .core
@@ -389,29 +498,63 @@ impl Workbench {
         }
     }
 
-    fn poll_tick(&mut self, cx: &mut Context<Self>) {
+    fn poll_housekeeping(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
+
         // Drain system-tray events (Show / Quit / IconLost).
         if let Some(tray) = self.tray.as_ref() {
             let events = tray.drain_events();
+            if !events.is_empty() {
+                changed = true;
+            }
             for ev in events {
                 match ev {
                     TrayEvent::Show | TrayEvent::IconLost => {
                         let _ = tray.show_main();
                         tray.stop_taskbar_flash();
-                        tray.set_alert(false);
                         self.hidden_to_tray = false;
                         self.focus_pending = true;
                     }
                     TrayEvent::Quit => {
-                        self.quitting = true;
-                        tray.remove();
-                        cx.quit();
-                        return;
+                        self.quit_application(cx);
+                        return false;
                     }
                 }
             }
         }
 
+        if let Some(when) = self.next_reconnect_at
+            && Instant::now() >= when
+        {
+            self.next_reconnect_at = None;
+            changed = true;
+            if let Some(entry) = self.active_remote_entry.clone() {
+                let cached = Self::load_cached_secret(&entry);
+                if can_auto_reconnect(&entry, &self.core.connection_state(), cached.is_some())
+                    && let Some(creds) = resolve_non_interactive_credentials(&entry, cached)
+                {
+                    let _ = self.finish_remote_connect(&entry, creds, false, cx);
+                }
+            }
+        }
+
+        changed |= self.drain_daemon_events(cx);
+
+        if self.is_live() {
+            self.tick_prewarm(cx);
+            self.sync_float_notice(cx);
+            self.tick_side_panel_tasks(cx);
+        }
+
+        changed
+            || self.self_test
+            || self.frame_pump.key().is_some()
+            || self.side_panel.visible.is_some()
+            || self.holding_relay.is_some()
+    }
+
+    fn drain_daemon_events(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
         let mut need_screen_duts: Vec<String> = Vec::new();
         let mut need_sessions = false;
         let mut need_config = false;
@@ -419,11 +562,13 @@ impl Workbench {
         let mut need_tools = false;
         let mut need_reconnect = false;
         let mut new_alerts: Vec<AlertItem> = Vec::new();
+        let mut pending_usb_shell: Option<(String, duthub_core::ipc::ScreenSnapshot)> = None;
 
         if let Some(rx) = self.events.as_mut() {
             loop {
                 match rx.try_recv() {
                     Ok(ServerEvent::Serial(env)) => {
+                        changed = true;
                         if let Some(dut_id) = env.dut_id.clone() {
                             let buf = self.terminals.entry(dut_id.clone()).or_default();
                             if buf.line_ending.is_empty() {
@@ -435,16 +580,26 @@ impl Workbench {
                                     buf.disconnected_reason = None;
                                 }
                                 UiEvent::SerialChunk { text, style } => {
+                                    if style == duthub_core::ipc::ChunkStyle::Dim
+                                        && text.trim() == SERIAL_CONNECTED_NOTICE
+                                    {
+                                        buf.disconnected_reason = None;
+                                    }
                                     buf.push_chunk(env.seq, text, style);
                                 }
                                 UiEvent::SerialDisconnected { reason } => {
-                                    buf.push_chunk(
-                                        env.seq,
-                                        format!("[serial] disconnected: {reason}"),
-                                        duthub_core::ipc::ChunkStyle::Error,
-                                    );
+                                    // The driver already printed the console-style
+                                    // failure line; do not duplicate it or raise a
+                                    // right-side notification for an open failure.
+                                    if !reason.starts_with(SERIAL_OPEN_FAILED_REASON_PREFIX) {
+                                        buf.push_chunk(
+                                            env.seq,
+                                            format!("[serial] disconnected: {reason}"),
+                                            duthub_core::ipc::ChunkStyle::Error,
+                                        );
+                                        self.status_toast = Some(format!("{dut_id}: {reason}"));
+                                    }
                                     buf.disconnected_reason = Some(reason.clone());
-                                    self.status_toast = Some(format!("{dut_id}: {reason}"));
                                     need_sessions = true;
                                 }
                                 _ => {
@@ -454,9 +609,11 @@ impl Workbench {
                         }
                     }
                     Ok(ServerEvent::ConfigChanged { .. }) => {
+                        changed = true;
                         need_config = true;
                     }
                     Ok(ServerEvent::Alert { item }) => {
+                        changed = true;
                         new_alerts.push(item.clone());
                         if let Some(existing) = self
                             .alerts
@@ -469,30 +626,59 @@ impl Workbench {
                         }
                     }
                     Ok(ServerEvent::AlertResolved { dut_id, source }) => {
+                        changed = true;
                         self.alerts
                             .retain(|a| !(a.dut_id == dut_id && a.source == source));
                         if self.alerts.is_empty()
                             && let Some(tray) = self.tray.as_ref()
                         {
-                            tray.set_alert(false);
                             tray.stop_taskbar_flash();
                         }
                     }
                     Ok(ServerEvent::Agent { .. }) => {
+                        changed = true;
                         need_agent = true;
                     }
                     Ok(ServerEvent::ToolProgress {
-                        tool_id, message, ..
+                        tool_id,
+                        ok,
+                        message,
                     }) => {
-                        self.status_toast = Some(format!("{tool_id}: {message}"));
+                        changed = true;
+                        if !ok
+                            || message.to_ascii_lowercase().contains("cancel")
+                            || message.to_ascii_lowercase().contains("fail")
+                            || message.to_ascii_lowercase().contains("done")
+                        {
+                            self.settings_ui.tool_progress.remove(&tool_id);
+                        }
+                        self.pending_toasts.push(format!("{tool_id}: {message}"));
                         need_tools = true;
                     }
+                    Ok(ServerEvent::ToolDownloadBytes {
+                        tool_id,
+                        bytes_received,
+                        bytes_total,
+                    }) => {
+                        changed = true;
+                        self.settings_ui
+                            .tool_progress
+                            .insert(tool_id, (bytes_received, bytes_total));
+                    }
+                    Ok(ServerEvent::UsbShellScreen { dut_id, screen }) => {
+                        changed = true;
+                        pending_usb_shell = Some((dut_id, screen));
+                    }
                     Ok(ServerEvent::DaemonStopping) => {
+                        changed = true;
                         self.core.mark_stale("daemon stopping");
                         need_reconnect = true;
                     }
-                    Ok(_) => {}
+                    Ok(_) => {
+                        changed = true;
+                    }
                     Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                        changed = true;
                         need_config = true;
                         need_sessions = true;
                         if let Some(id) = self.active_tab_dut.clone() {
@@ -501,6 +687,7 @@ impl Workbench {
                     }
                     Err(broadcast::error::TryRecvError::Empty) => break,
                     Err(broadcast::error::TryRecvError::Closed) => {
+                        changed = true;
                         self.core.mark_stale("IPC connection closed");
                         need_reconnect = true;
                         break;
@@ -509,13 +696,19 @@ impl Workbench {
             }
         }
 
-        // Trigger taskbar flash, tray blink, and balloon notifications for new alerts.
+        if let Some((dut_id, screen)) = pending_usb_shell
+            && self.side_panel.visible == Some(crate::side_panel::ToolPanel::UsbShell)
+            && self.side_panel.dut_id.as_deref() == Some(dut_id.as_str())
+        {
+            self.apply_usb_shell_screen(screen, false);
+        }
+
+        // Trigger taskbar jump (no tray blinking) and balloon notifications for new alerts.
         if !new_alerts.is_empty()
             && !self.settings.alerts.mute_taskbar_alerts
             && let Some(tray) = self.tray.as_ref()
         {
             tray.flash_taskbar();
-            tray.set_alert(true);
             if self.hidden_to_tray || tray.main_minimized() {
                 for item in &new_alerts {
                     let (title, detail) = localize_alert(item, self.lang);
@@ -533,22 +726,8 @@ impl Workbench {
             self.schedule_reconnect_if_allowed();
         }
 
-        if let Some(when) = self.next_reconnect_at
-            && Instant::now() >= when
-        {
-            self.next_reconnect_at = None;
-            if let Some(entry) = self.active_remote_entry.clone() {
-                let cached = Self::load_cached_secret(&entry);
-                if can_auto_reconnect(&entry, &self.core.connection_state(), cached.is_some())
-                    && let Some(creds) = resolve_non_interactive_credentials(&entry, cached)
-                {
-                    let _ = self.finish_remote_connect(&entry, creds, false);
-                }
-            }
-        }
-
         if !self.is_live() {
-            return;
+            return changed;
         }
         if need_config {
             self.refresh_config();
@@ -557,17 +736,150 @@ impl Workbench {
         } else if need_sessions {
             self.refresh_sessions_and_ports();
         }
-        if let Some(active) = self.active_tab_dut.clone()
-            && (need_screen_duts.iter().any(|d| d == &active) || self.is_dut_open(&active))
-        {
-            self.refresh_screen_for(&active);
+        if let Some(active) = self.active_tab_dut.clone() {
+            let needs_initial = self.is_dut_open(&active)
+                && self
+                    .terminals
+                    .get(&active)
+                    .is_none_or(|b| b.snapshot.is_none() && b.chunks.is_empty());
+            if need_screen_duts.iter().any(|d| d == &active) || needs_initial {
+                self.refresh_screen_for(&active);
+                changed = true;
+            }
         }
-        if need_agent && self.settings_overlay == Some(SettingsPage::Agent) {
+        if need_agent
+            && (self.settings_overlay == Some(SettingsPage::Agent)
+                || self.side_panel.visible == Some(ToolPanel::Agent))
+        {
             self.refresh_agent();
         }
         if need_tools && self.settings_overlay == Some(SettingsPage::ToolDownloads) {
             self.refresh_usb_and_tools();
         }
+        let _ = cx;
+        changed
+    }
+
+    /// Open the active DUT's first capture source ahead of the monitor when
+    /// `tools.capture.preWarmOnStart` is enabled.
+    fn tick_prewarm(&mut self, cx: &mut Context<Self>) {
+        if self.self_test || !self.settings.tools.capture.pre_warm_on_start {
+            self.release_prewarm();
+            return;
+        }
+        if self.prewarm.inflight.is_some() {
+            return;
+        }
+        let Some(dut) = self.active_pane_dut().cloned() else {
+            self.prewarm.pending = false;
+            return;
+        };
+        let Some((source, _)) = bound_sources(&dut).into_iter().next() else {
+            self.prewarm.pending = false;
+            return;
+        };
+        let key = PrewarmKey {
+            target_epoch: self.core.generation(),
+            target_id: self.core.target().id.clone(),
+            dut_id: dut.id.clone(),
+            source,
+        };
+        if self.frame_pump.key().is_some() {
+            // A visible preview already owns a stream; do not open a second one.
+            self.prewarm.pending = false;
+            return;
+        }
+        if self.prewarm.warm.as_ref() == Some(&key) {
+            self.prewarm.pending = false;
+            return;
+        }
+        if !self.prewarm.pending {
+            return;
+        }
+        if let Some(previous) = self.prewarm.warm.take()
+            && previous != key
+        {
+            self.release_prewarm_key(&previous);
+        }
+        self.prewarm.pending = false;
+        self.prewarm.inflight = Some(key.clone());
+        let task = match self.core.spawn_media_start(&key.dut_id, Some(&key.source)) {
+            Ok(task) => task,
+            Err(err) => {
+                self.prewarm.inflight = None;
+                tracing::warn!(
+                    dut_id = %key.dut_id,
+                    source = %key.source,
+                    %err,
+                    "capture prewarm failed"
+                );
+                return;
+            }
+        };
+        let core = self.core.clone();
+        let request = key.clone();
+        cx.spawn(async move |weak, cx| {
+            let result = match task.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(err)) => Err(err.to_string()),
+                Err(err) => Err(format!("media.start task failed: {err}")),
+            };
+            let stop = weak
+                .update(cx, |this, _cx| {
+                    if this.quitting
+                        || this.core.generation() != request.target_epoch
+                        || this.core.target().id != request.target_id
+                    {
+                        return false;
+                    }
+                    if this.prewarm.inflight.as_ref() != Some(&request) {
+                        // The request was abandoned while in flight (flag off,
+                        // explicit release): release whatever the daemon made.
+                        return true;
+                    }
+                    this.prewarm.inflight = None;
+                    match result {
+                        Ok(()) => {
+                            this.prewarm.warm = Some(request.clone());
+                            false
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                dut_id = %request.dut_id,
+                                source = %request.source,
+                                %err,
+                                "capture prewarm failed"
+                            );
+                            true
+                        }
+                    }
+                })
+                .unwrap_or(false);
+            if stop {
+                let _ = core.spawn_media_stop(&request.dut_id, Some(&request.source), false);
+            }
+        })
+        .detach();
+    }
+
+    /// Release any pre-warmed capture that the visible monitor does not own.
+    fn release_prewarm(&mut self) {
+        if let Some(key) = self.prewarm.warm.take() {
+            self.release_prewarm_key(&key);
+        }
+        self.prewarm.clear();
+    }
+
+    fn release_prewarm_key(&mut self, key: &PrewarmKey) {
+        if self.frame_pump.key() == Some(&(key.dut_id.clone(), key.source.clone())) {
+            return;
+        }
+        if self.core.generation() != key.target_epoch || self.core.target().id != key.target_id {
+            return;
+        }
+        let _ = self
+            .core
+            .spawn_media_stop(&key.dut_id, Some(&key.source), false);
     }
 
     fn load_cached_secret(entry: &RemoteHostEntry) -> Option<String> {
@@ -588,22 +900,32 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn switch_to_local(&mut self) {
+    pub(crate) fn switch_to_local(&mut self, cx: &mut Context<Self>) {
         self.release_active_hold();
         self.switcher.close();
         self.remote_modal = None;
         self.active_remote_entry = None;
         self.next_reconnect_at = None;
         self.reconnect_backoff.reset();
+        self.prewarm.clear();
         match self.core.connect_local(self.lang.code()) {
             Ok(alerts) => {
+                self.close_float_window(cx);
+                self.release_monitor(None, cx);
+                self.side_panel.reset_for_target_switch(cx);
                 self.alerts = alerts;
                 self.events = self.core.subscribe_events();
                 self.open_tabs.clear();
                 self.active_tab_dut = None;
                 self.selected_dut_id = None;
                 self.terminals.clear();
+                self.find.close();
+                self.form.clear_for_target_switch();
+                self.conn.reset_for_target_switch();
+                self.settings_ui.reset_for_target_switch();
+                self.active_alert_dialog = None;
                 self.refresh_all();
+                self.frame_pump.set_notice(None);
                 self.status_toast = Some(i18n::label("remoteLocalTarget").to_owned());
             }
             Err(err) => {
@@ -613,25 +935,30 @@ impl Workbench {
     }
 
     /// Restart the local `duthubd` server in place (no Stop Server action exposed).
-    pub(crate) fn restart_local_server(&mut self) {
+    pub(crate) fn restart_local_server(&mut self, cx: &mut Context<Self>) {
         self.release_active_hold();
         self.switcher.close();
         self.remote_modal = None;
         self.active_remote_entry = None;
         self.next_reconnect_at = None;
         self.reconnect_backoff.reset();
+        self.prewarm.clear();
         if !self.core.target().is_remote {
             let _ = self.core.daemon_shutdown();
             std::thread::sleep(Duration::from_millis(250));
         }
         match self.core.connect_local(self.lang.code()) {
             Ok(alerts) => {
+                self.close_float_window(cx);
+                self.release_monitor(None, cx);
+                self.side_panel.reset_for_target_switch(cx);
                 self.alerts = alerts;
                 self.events = self.core.subscribe_events();
                 self.open_tabs.clear();
                 self.active_tab_dut = None;
                 self.terminals.clear();
                 self.refresh_all();
+                self.frame_pump.set_notice(None);
                 self.status_toast = Some(i18n::label("localServerRestarted").to_owned());
             }
             Err(err) => {
@@ -640,12 +967,16 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn initiate_remote_connect(&mut self, entry: RemoteHostEntry) {
+    pub(crate) fn initiate_remote_connect(
+        &mut self,
+        entry: RemoteHostEntry,
+        cx: &mut Context<Self>,
+    ) {
         self.release_active_hold();
         self.switcher.close();
         let cached = Self::load_cached_secret(&entry);
         if let Some(creds) = resolve_non_interactive_credentials(&entry, cached) {
-            let _ = self.finish_remote_connect(&entry, creds, true);
+            let _ = self.finish_remote_connect(&entry, creds, true, cx);
         } else {
             self.remote_modal = Some(RemoteModal::PasswordPrompt {
                 remember: entry.remember_secret,
@@ -663,11 +994,16 @@ impl Workbench {
         entry: &RemoteHostEntry,
         credentials: SshCredentials,
         interactive: bool,
+        cx: &mut Context<Self>,
     ) -> bool {
-        let opts = build_connect_options(entry, credentials, self.core.local_config_dir());
+        let opts = build_connect_options(entry, credentials.clone(), self.core.local_config_dir());
         let target = TargetIdentity::remote(&entry.id, &entry.label, &entry.address);
+        self.prewarm.clear();
         match self.core.connect_remote_target(target, opts) {
             Ok(alerts) => {
+                self.close_float_window(cx);
+                self.release_monitor(None, cx);
+                self.side_panel.reset_for_target_switch(cx);
                 self.active_remote_entry = Some(entry.clone());
                 self.remote_modal = None;
                 self.reconnect_backoff.reset();
@@ -678,20 +1014,45 @@ impl Workbench {
                 self.active_tab_dut = None;
                 self.selected_dut_id = None;
                 self.terminals.clear();
+                self.find.close();
+                self.form.clear_for_target_switch();
+                self.conn.reset_for_target_switch();
+                self.settings_ui.reset_for_target_switch();
+                self.active_alert_dialog = None;
                 self.refresh_all();
+                self.frame_pump.set_notice(None);
                 self.status_toast = Some(format!("Connected to {}", entry.label));
                 true
             }
             Err(err) => {
-                let msg = err.to_string();
-                if msg.contains("host key mismatch") {
+                if let Some(duthub_remote::RemoteError::HostKeyMismatch {
+                    host_id,
+                    expected,
+                    presented,
+                }) = err.downcast_ref::<duthub_remote::RemoteError>()
+                {
                     self.remote_modal = Some(RemoteModal::HostKeyMismatch {
-                        host: entry.address.clone(),
-                        expected: "recorded fingerprint".to_owned(),
-                        presented: msg,
+                        host: host_id.clone(),
+                        expected: expected.clone(),
+                        presented: presented.clone(),
                     });
+                } else if let Some(duthub_remote::RemoteError::HostKeyUntrusted {
+                    host_id,
+                    algorithm,
+                    fingerprint,
+                }) = err.downcast_ref::<duthub_remote::RemoteError>()
+                {
+                    if interactive {
+                        self.remote_modal = Some(RemoteModal::TofuPrompt {
+                            entry: entry.clone(),
+                            credentials,
+                            host_id: host_id.clone(),
+                            algorithm: algorithm.clone(),
+                            fingerprint: fingerprint.clone(),
+                        });
+                    }
                 } else if interactive {
-                    self.status_toast = Some(format!("SSH connect failed: {msg}"));
+                    self.status_toast = Some(format!("SSH connect failed: {err}"));
                 } else {
                     self.schedule_reconnect_if_allowed();
                 }
@@ -700,7 +1061,32 @@ impl Workbench {
         }
     }
 
-    fn submit_password_modal(&mut self) {
+    fn trust_tofu_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(RemoteModal::TofuPrompt {
+            entry,
+            credentials,
+            host_id,
+            algorithm,
+            fingerprint,
+        }) = self.remote_modal.take()
+        else {
+            return;
+        };
+        let mut store = match duthub_remote::KnownHostsStore::load(self.core.local_config_dir()) {
+            Ok(store) => store,
+            Err(err) => {
+                self.status_toast = Some(format!("Failed to open known_hosts: {err}"));
+                return;
+            }
+        };
+        if let Err(err) = store.trust(&host_id, &algorithm, &fingerprint) {
+            self.status_toast = Some(format!("Failed to record host key: {err}"));
+            return;
+        }
+        let _ = self.finish_remote_connect(&entry, credentials, true, cx);
+    }
+
+    fn submit_password_modal(&mut self, cx: &mut Context<Self>) {
         let Some(RemoteModal::PasswordPrompt {
             entry,
             is_passphrase,
@@ -714,10 +1100,14 @@ impl Workbench {
 
         if remember {
             let store = default_secret_store();
-            let _ = save_host_password(store.as_ref(), &entry.id, &secret);
-            if let Some(saved) = self.hosts_file.hosts.iter_mut().find(|h| h.id == entry.id) {
+            if let Err(err) = save_host_password(store.as_ref(), &entry.id, &secret) {
+                self.status_toast = Some(format!("Failed saving host credential: {err}"));
+            } else if let Some(saved) = self.hosts_file.hosts.iter_mut().find(|h| h.id == entry.id)
+            {
                 saved.remember_secret = true;
-                let _ = save_hosts(self.core.local_config_dir(), &self.hosts_file);
+                if let Err(err) = save_hosts(self.core.local_config_dir(), &self.hosts_file) {
+                    self.status_toast = Some(format!("Failed saving hosts.json: {err}"));
+                }
             }
         }
 
@@ -736,7 +1126,7 @@ impl Workbench {
             }
         };
 
-        if !self.finish_remote_connect(&entry, creds, true) && self.remote_modal.is_none() {
+        if !self.finish_remote_connect(&entry, creds, true, cx) && self.remote_modal.is_none() {
             self.remote_modal = Some(RemoteModal::PasswordPrompt {
                 entry,
                 is_passphrase,
@@ -777,20 +1167,29 @@ impl Workbench {
         let _ = save_hosts(self.core.local_config_dir(), &self.hosts_file);
     }
 
-    fn is_dut_open(&self, dut_id: &str) -> bool {
+    pub(crate) fn is_dut_open(&self, dut_id: &str) -> bool {
         self.sessions.iter().any(|s| s.dut_id == dut_id)
     }
 
-    fn open_dut_tab(&mut self, dut_id: &str, auto_connect: bool) {
+    pub(crate) fn open_dut_tab(&mut self, dut_id: &str, auto_connect: bool) {
         self.release_active_hold();
         self.switcher.close();
         self.settings_overlay = None;
-        self.connection_modal = None;
+        self.clear_settings_search();
         if !self.open_tabs.iter().any(|id| id == dut_id) {
             self.open_tabs.push(dut_id.to_owned());
         }
         self.active_tab_dut = Some(dut_id.to_owned());
         self.selected_dut_id = Some(dut_id.to_owned());
+        self.prewarm.request();
+        self.term_grid = None;
+        self.terminal_ctx = None;
+        self.find.reset_results();
+        if let Some(buf) = self.terminals.get_mut(dut_id)
+            && buf.scrollback.is_none()
+        {
+            buf.scroll_to_bottom_pending = true;
+        }
         self.focus_pending = true;
 
         if auto_connect && self.is_live() && !self.is_dut_open(dut_id) {
@@ -829,124 +1228,18 @@ impl Workbench {
             Ok(_) => {
                 let buf = self.terminals.entry(dut_id.to_owned()).or_default();
                 buf.disconnected_reason = None;
-                self.status_toast = Some(format!(
-                    "Opening {} ({})",
-                    dut.as_ref().map_or(dut_id, |d| d.name.as_str()),
-                    dut.as_ref().map_or("DEMO", |d| d.serial.port.as_str())
-                ));
             }
             Err(err) => {
-                self.status_toast = Some(format!("Open failed: {err}"));
+                tracing::warn!(
+                    dut_id = %dut_id,
+                    %err,
+                    "serial session open request failed"
+                );
             }
         }
         self.refresh_sessions_and_ports();
         self.refresh_screen_for(dut_id);
         self.focus_pending = true;
-    }
-
-    fn toggle_active_session(&mut self) {
-        if !self.is_live() {
-            return;
-        }
-        let Some(dut_id) = self.active_tab_dut.clone() else {
-            return;
-        };
-        if self.is_dut_open(&dut_id) {
-            match self.core.session_close(&dut_id) {
-                Ok(()) => {
-                    self.status_toast = Some(format!("Closed session {dut_id}"));
-                }
-                Err(err) => self.status_toast = Some(format!("Close failed: {err}")),
-            }
-            self.refresh_sessions_and_ports();
-        } else {
-            self.open_session_for(&dut_id);
-        }
-    }
-
-    fn cycle_active_baud(&mut self) {
-        let Some(dut_id) = self.active_tab_dut.clone() else {
-            return;
-        };
-        let current = self
-            .duts
-            .iter()
-            .find(|d| d.id == dut_id)
-            .map_or(115_200, |d| d.serial.baud);
-        let pos = QUICK_BAUDS
-            .iter()
-            .position(|&b| b == current)
-            .map_or(0, |idx| (idx + 1) % QUICK_BAUDS.len());
-        let next_baud = QUICK_BAUDS[pos];
-        if self.is_dut_open(&dut_id) {
-            let _ = self.core.session_set_baud(&dut_id, next_baud);
-        }
-        if let Some(mut dut) = self.duts.iter().find(|d| d.id == dut_id).cloned() {
-            dut.serial.baud = next_baud;
-            let _ = self.core.config_upsert_dut(&dut, Some(self.duts_revision));
-            self.refresh_config();
-        }
-        self.status_toast = Some(format!("Baud: {next_baud}"));
-    }
-
-    fn cycle_active_ending(&mut self) {
-        let Some(dut_id) = self.active_tab_dut.clone() else {
-            return;
-        };
-        let buf = self.terminals.entry(dut_id.clone()).or_default();
-        let next = match buf.line_ending {
-            "lf" => "crlf",
-            "crlf" => "off",
-            _ => "lf",
-        };
-        buf.line_ending = next;
-        if self.is_dut_open(&dut_id) {
-            let _ = self.core.session_set_ending(&dut_id, next);
-        }
-    }
-
-    fn begin_create_connection(&mut self) {
-        self.switcher.close();
-        self.settings_overlay = None;
-        self.refresh_sessions_and_ports();
-        let default_port = self.ports.first().map(|p| p.port_name.as_str());
-        self.connection_modal = Some(ConnectionDraft::new_blank(default_port));
-        self.focus_pending = true;
-    }
-
-    fn begin_edit_connection(&mut self, dut: &DutConfig) {
-        self.switcher.close();
-        self.settings_overlay = None;
-        self.refresh_sessions_and_ports();
-        self.connection_modal = Some(ConnectionDraft::from_dut(dut));
-        self.focus_pending = true;
-    }
-
-    fn submit_connection_modal(&mut self) {
-        let Some(draft) = self.connection_modal.clone() else {
-            return;
-        };
-        match draft.build() {
-            Ok(dut) => match self.core.config_upsert_dut(&dut, Some(self.duts_revision)) {
-                Ok(()) => {
-                    self.connection_modal = None;
-                    self.selected_dut_id = Some(dut.id.clone());
-                    self.refresh_config();
-                    self.refresh_mcp();
-                    self.status_toast = Some(format!("Saved DUT {}", dut.name));
-                }
-                Err(err) => {
-                    if let Some(m) = self.connection_modal.as_mut() {
-                        m.error = Some(err.to_string());
-                    }
-                }
-            },
-            Err(err) => {
-                if let Some(m) = self.connection_modal.as_mut() {
-                    m.error = Some(err);
-                }
-            }
-        }
     }
 
     fn delete_dut(&mut self, dut_id: &str) {
@@ -969,76 +1262,288 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn run_recipe(&mut self, recipe: &str) {
-        if !self.is_live() {
+    pub(crate) fn start_hold_channel(&mut self, dut_id: &str, binding: &'static str, channel: u8) {
+        if !self.is_live() || self.holding_relay.is_some() {
             return;
         }
-        let Some(dut_id) = self.selected_dut_id.clone() else {
+        // The daemon resolves the hold target from saved configuration, so an
+        // unsaved relay draft would test a stale board/channel.
+        if self.relay_binding_unsaved(dut_id) {
+            self.status_toast = Some(i18n::label("relaySaveBeforeTest").to_owned());
             return;
-        };
-        match self.core.node_run_recipe(&dut_id, recipe) {
-            Ok(_) => self.status_toast = Some(format!("Executed recipe '{recipe}' on {dut_id}")),
-            Err(err) => self.status_toast = Some(format!("Recipe '{recipe}' failed: {err}")),
+        }
+        match self.core.relay_hold_start_channel(dut_id, channel) {
+            Ok(()) => {
+                self.holding_relay = Some((dut_id.to_owned(), binding.to_owned()));
+                self.conn.holding_relay_binding = Some((dut_id.to_owned(), binding));
+            }
+            Err(err) => {
+                self.status_toast = Some(format!("{}: {err}", i18n::label("relayWorkerFailed")));
+            }
         }
     }
 
-    pub(crate) fn start_hold(&mut self, role: &str) {
-        if !self.is_live() {
-            return;
-        }
-        let Some(dut_id) = self.selected_dut_id.clone() else {
-            return;
+    /// Whether the selected DUT's relay binding differs from the saved config.
+    fn relay_binding_unsaved(&self, dut_id: &str) -> bool {
+        let Some(selected) = self.selected_dut_view() else {
+            return false;
         };
-        if self.core.relay_hold_start(&dut_id, role).is_ok() {
-            self.holding_relay = Some((dut_id, role.to_owned()));
+        if selected.id != dut_id {
+            return false;
         }
+        self.duts
+            .iter()
+            .find(|saved| saved.id == dut_id)
+            .is_some_and(|saved| saved.relay != selected.relay)
     }
 
     pub(crate) fn release_active_hold(&mut self) {
-        if let Some((dut_id, role)) = self.holding_relay.take() {
-            let _ = self.core.relay_hold_stop(&dut_id, &role);
+        self.conn.holding_relay_binding = None;
+        if let Some((dut_id, role)) = self.holding_relay.take()
+            && let Err(err) = self.core.relay_hold_stop(&dut_id, &role)
+        {
+            self.status_toast = Some(format!("{}: {err}", i18n::label("relayWorkerFailed")));
         }
     }
 
-    fn persist_settings(&mut self, next: SettingsFile) {
-        self.settings = next;
-        if self.is_live() {
-            if let Err(err) = self
-                .core
-                .config_save_settings(&self.settings, Some(self.settings_revision))
-            {
-                self.status_toast = Some(format!("Save settings failed: {err}"));
-            } else {
-                self.refresh_config();
-                self.refresh_mcp();
+    pub(crate) fn active_pane_widths(&self, viewport: Pixels) -> (Pixels, Pixels) {
+        let left =
+            (self.conn.open && !self.conn.editing_new_connection).then_some(self.conn.pane_width);
+        let right = self
+            .side_panel
+            .visible
+            .is_some()
+            .then_some(self.side_panel.pane_width);
+        workspace_pane_widths(viewport, left, right)
+    }
+
+    pub(crate) fn drag_pane(&mut self, event: &DragMoveEvent<PaneDivider>, cx: &mut Context<Self>) {
+        let viewport = event.bounds.size.width;
+        let (left, right) = self.active_pane_widths(viewport);
+        let x = event.event.position.x - event.bounds.origin.x;
+        let divider = *event.drag(cx);
+        match divider {
+            PaneDivider::Connection => {
+                let next = x.min(viewport - CENTER_PANE_MIN_WIDTH - right);
+                self.conn.pane_width = next;
+                self.conn.pane_width = self.active_pane_widths(viewport).0;
             }
+            PaneDivider::Tools => {
+                let next = (viewport - x).min(viewport - CENTER_PANE_MIN_WIDTH - left);
+                self.side_panel.pane_width = next;
+                self.side_panel.pane_width = self.active_pane_widths(viewport).1;
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn show_dut_connections(&mut self, dut_id: &str, cx: &mut Context<Self>) {
+        self.release_active_hold();
+        self.switcher.close();
+        self.settings_overlay = None;
+        self.clear_settings_search();
+        self.selected_dut_id = Some(dut_id.to_owned());
+        self.conn.editing_dut = self.duts.iter().find(|d| d.id == dut_id).cloned();
+        self.conn.editing_new_connection = false;
+        self.conn.dirty = false;
+        self.conn.scoped_dut_id = None;
+        self.conn.open = true;
+        self.refresh_connection_caches(cx);
+    }
+
+    pub(crate) fn persist_settings(&mut self, next: SettingsFile) {
+        if !self.is_live() {
+            return;
+        }
+        self.settings = next;
+        if let Err(err) = self
+            .core
+            .config_save_settings(&self.settings, Some(self.settings_revision))
+        {
+            self.status_toast = Some(format!("Save settings failed: {err}"));
+        } else {
+            self.refresh_config();
+            self.refresh_mcp();
         }
     }
 
     pub(crate) fn toggle_lan_access(&mut self) {
         let mut next = self.settings.clone();
         next.agent_access.lan_access = !next.agent_access.lan_access;
+        if next.agent_access.lan_access {
+            next.agent_access.enabled = true;
+        }
         self.persist_settings(next);
     }
 
-    pub(crate) fn toggle_theme(&mut self) {
-        let mut next = self.settings.clone();
-        let new_theme = match self.theme_mode {
-            ThemeMode::Dark => "light",
-            ThemeMode::Light => "dark",
+    /// Return the `.mcp.json` export for `dut_id`, fetching once on miss.
+    ///
+    /// The daemon provisions the dedicated listener and credential on demand,
+    /// and `mcp.export_config` is the only IPC that carries the plaintext
+    /// Bearer token (`config.get` redacts tokens).
+    pub(crate) fn ensure_dut_mcp_export_cached(
+        &mut self,
+        dut_id: &str,
+    ) -> Option<ExportedClientConfigDto> {
+        if let Some(cached) = self.conn.dut_mcp_export_cache.get(dut_id) {
+            return Some(cached.clone());
+        }
+        let dto = self.core.mcp_export_config(Some(dut_id)).ok()?;
+        self.conn
+            .dut_mcp_export_cache
+            .insert(dut_id.to_owned(), dto.clone());
+        Some(dto)
+    }
+
+    #[must_use]
+    pub(crate) fn mcp_port_is_free(&self, port: u16, loopback_only: bool) -> bool {
+        if self.core.target().address.is_some() {
+            return true;
+        }
+        let ip = if loopback_only {
+            std::net::Ipv4Addr::LOCALHOST
+        } else {
+            std::net::Ipv4Addr::UNSPECIFIED
         };
-        new_theme.clone_into(&mut next.appearance.theme);
-        self.theme_mode = ThemeMode::from_setting(new_theme);
-        self.persist_settings(next);
+        std::net::TcpListener::bind((ip, port)).is_ok()
     }
 
-    pub(crate) fn toggle_language(&mut self) {
-        let next_lang = self.lang.toggled();
-        next_lang.activate();
-        self.lang = next_lang;
+    /// Resolve the per-DUT MCP bind mode, honoring an unsaved draft.
+    #[must_use]
+    pub(crate) fn dut_mcp_loopback_only(&self, dut_id: &str) -> bool {
+        self.conn
+            .mcp_loopback_draft
+            .as_ref()
+            .filter(|(id, _)| id == dut_id)
+            .map_or_else(
+                || self.duts_file.mcp_loopback_only_duts.contains(dut_id),
+                |(_, on)| *on,
+            )
+    }
+
+    pub(crate) fn randomize_dut_mcp_port(&mut self, dut_id: &str) {
+        if self
+            .settings
+            .agent_access
+            .listener_for_dut(dut_id)
+            .is_none()
+        {
+            let _ = self.core.mcp_export_config(Some(dut_id));
+            self.refresh_config();
+        }
+        let listener = self.settings.agent_access.listener_for_dut(dut_id).cloned();
+        let current_draft = self
+            .conn_input_value(In::DutMcpPort)
+            .trim()
+            .parse::<u16>()
+            .ok();
+        let ignore_id = listener.as_ref().map(|l| l.id.as_str());
+        let current_port = listener.as_ref().map(|l| l.port);
+        let mut chosen = None;
+        for _ in 0..128 {
+            let bytes = uuid::Uuid::new_v4().into_bytes();
+            let raw = u16::from_le_bytes([bytes[0], bytes[1]]);
+            let candidate = 10_000 + (raw % 50_000);
+            if Some(candidate) == current_draft || Some(candidate) == current_port {
+                continue;
+            }
+            if !mcp_port_configured(&self.settings, &self.duts, candidate, ignore_id)
+                && self.mcp_port_is_free(
+                    candidate,
+                    self.dut_mcp_loopback_only(dut_id) || !self.settings.agent_access.lan_access,
+                )
+            {
+                chosen = Some(candidate);
+                break;
+            }
+        }
+        if let Some(port) = chosen {
+            self.form.drafts.insert(In::DutMcpPort, port.to_string());
+            self.form.reset_field(In::DutMcpPort);
+        } else {
+            self.status_toast = Some(i18n::label("mcpRandomPortFailed").to_owned());
+        }
+    }
+
+    pub(crate) fn save_dut_mcp_port(&mut self, dut_id: &str) {
+        if self
+            .settings
+            .agent_access
+            .listener_for_dut(dut_id)
+            .is_none()
+        {
+            let _ = self.core.mcp_export_config(Some(dut_id));
+            self.refresh_config();
+        }
+        let Some(listener) = self.settings.agent_access.listener_for_dut(dut_id).cloned() else {
+            self.status_toast = Some(i18n::label("noAvailableMcpPort").to_owned());
+            return;
+        };
+        let raw = self.conn_input_value(In::DutMcpPort);
+        let Ok(port @ 1..=u16::MAX) = raw.trim().parse::<u16>() else {
+            self.status_toast = Some(i18n::label("mcpListenerInvalidPort").to_owned());
+            return;
+        };
+        if port == listener.port {
+            self.form.drafts.remove(&In::DutMcpPort);
+            self.form.reset_field(In::DutMcpPort);
+            return;
+        }
+        if mcp_port_configured(&self.settings, &self.duts, port, Some(&listener.id))
+            || !self.mcp_port_is_free(
+                port,
+                self.dut_mcp_loopback_only(dut_id) || !self.settings.agent_access.lan_access,
+            )
+        {
+            self.status_toast = Some(i18n::label("mcpListenerPortInUse").to_owned());
+            return;
+        }
         let mut next = self.settings.clone();
-        next_lang.code().clone_into(&mut next.appearance.language);
+        if let Some(target) = next
+            .agent_access
+            .listeners
+            .iter_mut()
+            .find(|target| target.id == listener.id)
+        {
+            target.port = port;
+        }
         self.persist_settings(next);
+        self.form.drafts.remove(&In::DutMcpPort);
+        self.form.reset_field(In::DutMcpPort);
+        self.status_toast = Some(i18n::label("mcpPortSavedRestart").to_owned());
+    }
+
+    pub(crate) fn regenerate_dut_mcp_token(&mut self, dut_id: &str) {
+        // The export endpoint provisions a missing listener/credential and is
+        // the only IPC that returns the plaintext token.
+        self.conn.dut_mcp_export_cache.remove(dut_id);
+        let _ = self.ensure_dut_mcp_export_cached(dut_id);
+        self.refresh_config();
+        let credential_id = self
+            .settings
+            .agent_access
+            .listener_for_dut(dut_id)
+            .and_then(|listener| {
+                self.settings
+                    .agent_access
+                    .credential_for_listener(&listener.id)
+            })
+            .map(|cred| cred.id.clone());
+        let Some(cred_id) = credential_id else {
+            self.status_toast = Some(i18n::label("mcpSyncEndpointsFailed").to_owned());
+            return;
+        };
+        match self.core.mcp_credential_rotate(&cred_id) {
+            Ok(_) => {
+                self.refresh_config();
+                self.refresh_mcp();
+                self.status_toast = Some(i18n::label("mcpTokenRegenerated").to_owned());
+            }
+            Err(err) => {
+                self.conn.dut_mcp_export_cache.remove(dut_id);
+                self.status_toast = Some(format!("MCP token rotate failed: {err}"));
+            }
+        }
     }
 
     pub(crate) fn toggle_show_command_bar(&mut self) {
@@ -1050,17 +1555,6 @@ impl Workbench {
     pub(crate) fn toggle_taskbar_alerts(&mut self) {
         let mut next = self.settings.clone();
         next.alerts.mute_taskbar_alerts = !next.alerts.mute_taskbar_alerts;
-        self.persist_settings(next);
-    }
-
-    pub(crate) fn cycle_terminal_font(&mut self, choices: &[(&str, Option<&str>)]) {
-        let current = self.settings.terminal.font_family.as_deref();
-        let idx = choices
-            .iter()
-            .position(|(_, fam)| *fam == current)
-            .map_or(0, |i| (i + 1) % choices.len());
-        let mut next = self.settings.clone();
-        next.terminal.font_family = choices[idx].1.map(str::to_owned);
         self.persist_settings(next);
     }
 
@@ -1078,38 +1572,17 @@ impl Workbench {
         self.persist_settings(next);
     }
 
-    pub(crate) fn adjust_scrollback(&mut self, delta: i32) {
-        let current =
-            i32::try_from(self.settings.serial.scrollback_rows.unwrap_or(1000)).unwrap_or(1000);
-        let updated = u32::try_from((current + delta).clamp(200, 20_000)).unwrap_or(1000);
+    pub(crate) fn reset_highlight_rules(&mut self) {
         let mut next = self.settings.clone();
-        next.serial.scrollback_rows = Some(updated);
-        self.persist_settings(next);
-    }
-
-    pub(crate) fn toggle_copy_on_select(&mut self) {
-        let mut next = self.settings.clone();
-        next.serial.copy_on_select = !next.serial.copy_on_select;
-        self.persist_settings(next);
-    }
-
-    pub(crate) fn toggle_paste_on_right_click(&mut self) {
-        let mut next = self.settings.clone();
-        next.serial.paste_on_right_click = !next.serial.paste_on_right_click;
-        self.persist_settings(next);
-    }
-
-    pub(crate) fn cycle_download_proxy(&mut self) {
-        let mut next = self.settings.clone();
-        next.tools.download.proxy.mode = match next.tools.download.proxy.mode {
-            DownloadProxyMode::Env => DownloadProxyMode::Off,
-            DownloadProxyMode::Off => DownloadProxyMode::Custom,
-            DownloadProxyMode::Custom => DownloadProxyMode::Env,
-        };
+        next.serial.highlight_rules = duthub_core::model::default_highlight_rules();
+        self.compiled_highlight_rules = compile_prompt_rules(&next.serial.highlight_rules);
         self.persist_settings(next);
     }
 
     pub(crate) fn install_tool(&mut self, tool_id: &str, force: bool) {
+        if !self.is_live() {
+            return;
+        }
         match self.core.tools_install(tool_id, force) {
             Ok(()) => {
                 self.status_toast = Some(format!("Started downloading {tool_id}"));
@@ -1122,42 +1595,113 @@ impl Workbench {
     }
 
     fn ack_alert(&mut self, dut_id: &str, source: AlertSource) {
+        if !self.is_live() {
+            return;
+        }
         if self.core.alert_ack(dut_id, source).is_ok() {
             self.alerts
                 .retain(|a| !(a.dut_id == dut_id && a.source == source));
             if self.alerts.is_empty()
                 && let Some(tray) = self.tray.as_ref()
             {
-                tray.set_alert(false);
                 tray.stop_taskbar_flash();
             }
         }
     }
 
-    fn handle_window_should_close(&mut self) -> bool {
-        if self.self_test || self.quitting {
-            if let Some(tray) = self.tray.as_ref() {
-                tray.remove();
+    fn run_close_steps(&mut self, steps: &[CloseStep], cx: &mut Context<Self>) -> bool {
+        let mut allow_destroy = false;
+        for step in steps {
+            match step {
+                CloseStep::ReleaseRelay => {
+                    self.release_active_hold();
+                }
+                CloseStep::CloseFloat => {
+                    self.close_float_window(cx);
+                }
+                CloseStep::StopPreview => {
+                    self.release_prewarm();
+                    self.release_monitor(None, cx);
+                    self.close_tool_panel(None, cx);
+                    for dut_id in self.open_tabs.clone() {
+                        let _ = self.core.session_close(&dut_id);
+                    }
+                    self.media_recording_active = false;
+                }
+                CloseStep::HideWindow => {
+                    if let Some(tray) = self.tray.as_ref()
+                        && tray.hide_main()
+                    {
+                        self.hidden_to_tray = true;
+                        allow_destroy = false;
+                    } else {
+                        self.quitting = true;
+                        for dut_id in self.open_tabs.clone() {
+                            let _ = self.core.session_close(&dut_id);
+                        }
+                        if !self.self_test {
+                            self.core.shutdown_local_daemon();
+                        }
+                        allow_destroy = true;
+                    }
+                }
+                CloseStep::ShutdownDaemonAndDestroyMain => {
+                    self.quitting = true;
+                    if !self.self_test {
+                        self.core.shutdown_local_daemon();
+                    }
+                    if let Some(tray) = self.tray.as_ref() {
+                        tray.remove();
+                    }
+                    allow_destroy = true;
+                }
             }
+        }
+        allow_destroy
+    }
+
+    fn quit_application(&mut self, cx: &mut Context<Self>) {
+        if self.quitting {
+            return;
+        }
+        self.quitting = true;
+        let _ = self.run_close_steps(close_plan(CloseDisposition::Quit), cx);
+        cx.quit();
+    }
+
+    fn handle_window_should_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.self_test || self.quitting {
+            let _ = self.run_close_steps(close_plan(CloseDisposition::Quit), cx);
             return true;
         }
-        if let Some(tray) = self.tray.as_ref()
-            && tray.hide_main()
-        {
-            self.hidden_to_tray = true;
-            return false;
-        }
-        true
+        let disposition = close_disposition(self.tray.is_some(), self.quitting);
+        self.run_close_steps(close_plan(disposition), cx)
     }
 
-    fn activate_switcher_item(&mut self, item: SwitcherItem) {
+    fn activate_switcher_item(&mut self, item: SwitcherItem, cx: &mut Context<Self>) {
         match item {
-            SwitcherItem::Local { .. } => self.switch_to_local(),
-            SwitcherItem::Remote(entry) => self.initiate_remote_connect(entry),
+            SwitcherItem::Local { .. } => self.switch_to_local(cx),
+            SwitcherItem::Remote(entry) => self.initiate_remote_connect(entry, cx),
         }
     }
 
-    fn handle_key_event(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    pub(crate) fn overlay_blocks_terminal(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.settings_overlay.is_some()
+            || self.remote_modal.is_some()
+            || self.switcher.open
+            || window.has_active_dialog(cx)
+    }
+
+    fn handle_key_event(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let key = event.keystroke.key.as_str();
         let key_char = event.keystroke.key_char.as_deref();
         let ctrl = event.keystroke.modifiers.control;
@@ -1165,6 +1709,8 @@ impl Workbench {
 
         // Global shortcut: Ctrl+Shift+K toggles the Herdr-style Local/Remote switcher.
         if ctrl && shift && key.eq_ignore_ascii_case("k") {
+            // Dismiss deferred dropdowns before the switcher popover covers them.
+            self.form.close_dropdown();
             self.switcher.toggle();
             self.focus_pending = true;
             return;
@@ -1177,7 +1723,7 @@ impl Workbench {
                     if key == "escape" {
                         self.remote_modal = None;
                     } else if key == "enter" {
-                        self.submit_password_modal();
+                        self.submit_password_modal(cx);
                     } else if key == "backspace" {
                         secret.pop();
                     } else if let Some(ch) = key_char
@@ -1207,7 +1753,7 @@ impl Workbench {
                 "down" => self.switcher.move_selection(1, items.len()),
                 "enter" => {
                     if let Some(chosen) = items.get(self.switcher.selected).cloned() {
-                        self.activate_switcher_item(chosen);
+                        self.activate_switcher_item(chosen, cx);
                     }
                 }
                 _ => self.switcher.apply_text_key(key, key_char),
@@ -1215,145 +1761,49 @@ impl Workbench {
             return;
         }
 
-        // Priority 3: Create / Edit DUT connection modal
-        if let Some(draft) = self.connection_modal.as_mut() {
-            if key == "escape" {
-                self.connection_modal = None;
-            } else if key == "enter" {
-                self.submit_connection_modal();
-            } else {
-                draft.apply_key(key, key_char);
+        // Priority 3: Connection split pane / Create view Escape handling
+        if self.conn.open && key == "escape" {
+            self.form.close_dropdown();
+            if !self.conn.dirty && !window.has_active_dialog(cx) {
+                self.release_active_hold();
+                self.conn.open = false;
+                self.conn.editing_new_connection = false;
+                self.conn.new_connection = None;
+                self.conn.scoped_dut_id = None;
+                return;
             }
-            return;
         }
 
-        // Priority 4: Settings overlay keyboard handling
-        if let Some(page) = self.settings_overlay {
-            if key == "escape" {
-                self.close_settings();
-                return;
-            }
-            if self.settings_search_focused {
-                if key == "backspace" {
-                    self.settings_search.pop();
-                } else if let Some(ch) = key_char
-                    && !ch.is_empty()
-                    && !ch.chars().any(char::is_control)
-                {
-                    self.settings_search.push_str(ch);
-                }
-                return;
-            }
-            if page == SettingsPage::RemoteHosts && self.host_form_open {
-                if key == "enter" {
-                    self.save_host_form();
+        // Priority 4: Settings overlay Escape handling (gpui-kit Input handles text entry)
+        if self.settings_overlay.is_some() {
+            if key == "escape" && !window.has_active_dialog(cx) {
+                if self.settings_search.trim().is_empty() {
+                    self.close_settings();
                 } else {
-                    self.host_form.apply_key(key, key_char);
+                    self.clear_settings_search();
                 }
-                return;
+                cx.notify();
             }
             return;
         }
 
-        // Priority 5: Active serial terminal tab shortcuts & keyboard forwarding
+        // Priority 5: Focused USB debug shell consumes its own keyboard events.
+        if self.side_panel.visible == Some(crate::side_panel::ToolPanel::UsbShell)
+            && !self.side_panel.adb_preview_active
+            && self
+                .side_panel
+                .shell_focus
+                .as_ref()
+                .is_some_and(|f| f.is_focused(window))
+        {
+            return;
+        }
+
+        // Priority 6: Active serial terminal tab shortcuts & keyboard forwarding
         let Some(dut_id) = self.active_tab_dut.clone() else {
             return;
         };
-
-        // Ctrl+F toggles terminal find bar
-        if ctrl && !shift && key.eq_ignore_ascii_case("f") {
-            let buf = self.terminals.entry(dut_id).or_default();
-            buf.find_open = !buf.find_open;
-            if !buf.find_open {
-                buf.find_query.clear();
-            }
-            return;
-        }
-
-        // Ctrl + / - / 0 terminal font zoom
-        if ctrl && (key == "=" || key == "+") {
-            self.adjust_font_size(0.5);
-            return;
-        }
-        if ctrl && key == "-" {
-            self.adjust_font_size(-0.5);
-            return;
-        }
-        if ctrl && key == "0" {
-            self.reset_font_size();
-            return;
-        }
-
-        // Find bar text input when open
-        if let Some(buf) = self.terminals.get_mut(&dut_id)
-            && buf.find_open
-        {
-            if key == "escape" {
-                buf.find_open = false;
-                buf.find_query.clear();
-            } else if key == "backspace" {
-                buf.find_query.pop();
-            } else if let Some(ch) = key_char
-                && !ch.is_empty()
-                && !ch.chars().any(char::is_control)
-            {
-                buf.find_query.push_str(ch);
-            }
-            return;
-        }
-
-        // Ctrl+Shift+C copy terminal text
-        if ctrl && shift && key.eq_ignore_ascii_case("c") {
-            if let Some(buf) = self.terminals.get(&dut_id) {
-                let text = buf.plain_text();
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                self.status_toast = Some("Copied terminal buffer".to_owned());
-            }
-            return;
-        }
-
-        // Ctrl+V paste normalized text into open serial port
-        if ctrl && key.eq_ignore_ascii_case("v") {
-            if self.is_live()
-                && self.is_dut_open(&dut_id)
-                && let Some(item) = cx.read_from_clipboard()
-                && let Some(text) = item.text()
-            {
-                let bytes = normalize_paste_bytes(&text);
-                let _ = self.core.session_write_bytes(&dut_id, &bytes);
-            }
-            return;
-        }
-
-        if !self.is_live() || !self.is_dut_open(&dut_id) {
-            return;
-        }
-
-        let bytes: Option<Vec<u8>> = match key {
-            "enter" => Some(vec![b'\r']),
-            "backspace" => Some(vec![0x7f]),
-            "tab" => Some(vec![b'\t']),
-            "escape" => Some(vec![0x1b]),
-            "up" => Some(b"\x1b[A".to_vec()),
-            "down" => Some(b"\x1b[B".to_vec()),
-            "right" => Some(b"\x1b[C".to_vec()),
-            "left" => Some(b"\x1b[D".to_vec()),
-            _ if ctrl && key.len() == 1 => {
-                let b = key.as_bytes()[0].to_ascii_lowercase();
-                if b.is_ascii_lowercase() {
-                    Some(vec![b - b'a' + 1])
-                } else {
-                    None
-                }
-            }
-            _ => key_char
-                .filter(|s| !s.is_empty())
-                .map(|s| s.as_bytes().to_vec()),
-        };
-        if let Some(raw) = bytes {
-            let _ = self.core.session_write_bytes(&dut_id, &raw);
-            self.refresh_screen_for(&dut_id);
-        }
+        self.handle_terminal_key_event(&dut_id, event, window, cx);
     }
 
     // ------------------------------------------------------------------
@@ -1388,6 +1838,20 @@ impl Workbench {
         for dut_id in &self.open_tabs {
             let active = self.active_tab_dut.as_deref() == Some(dut_id.as_str());
             let open = self.is_dut_open(dut_id);
+            let buf = self.terminals.get(dut_id);
+            let link_red = !open || buf.is_some_and(|b| b.disconnected_reason.is_some());
+            let garbled = buf
+                .and_then(|b| b.snapshot.as_ref())
+                .is_some_and(|snap| snap.garbled.level == GarbleLevel::Garbled);
+            let dot_color = if link_red {
+                p.red
+            } else if garbled {
+                p.warn
+            } else if active {
+                p.accent
+            } else {
+                p.faint
+            };
             let title = self
                 .duts
                 .iter()
@@ -1409,11 +1873,7 @@ impl Workbench {
                     .flex()
                     .items_center()
                     .gap(px(7.0))
-                    .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(if open {
-                        p.accent
-                    } else {
-                        p.faint
-                    }))
+                    .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(dot_color))
                     .child(icon("terminal").size(px(13.0)).text_color(p.muted))
                     .child(
                         div()
@@ -1464,7 +1924,7 @@ impl Workbench {
             .gap(px(4.0))
             .window_control_area(WindowControlArea::Drag)
             .child(
-                // Hamburger menu -> Settings center
+                // Hamburger menu -> Settings / Tools / Agent dropdown
                 div()
                     .id("tb-menu")
                     .w(px(28.0))
@@ -1472,6 +1932,7 @@ impl Workbench {
                     .rounded(px(6.0))
                     .cursor_pointer()
                     .occlude()
+                    .bg(if self.menu_open { p.raised } else { p.rail })
                     .hover(|s| s.bg(p.hover))
                     .flex()
                     .items_center()
@@ -1480,40 +1941,12 @@ impl Workbench {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                            this.open_settings_page(SettingsPage::General);
+                            this.menu_open = !this.menu_open;
+                            this.form.close_dropdown();
                             cx.notify();
                         }),
                     ),
             )
-            .child(
-                // Home / Tabs icon
-                div()
-                    .id("tb-home")
-                    .w(px(28.0))
-                    .h(px(26.0))
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .occlude()
-                    .bg(if self.active_tab_dut.is_none() {
-                        p.raised
-                    } else {
-                        p.rail
-                    })
-                    .hover(|s| s.bg(p.hover))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon("tab-search").size(px(15.0)).text_color(p.muted))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                            this.active_tab_dut = None;
-                            this.settings_overlay = None;
-                            cx.notify();
-                        }),
-                    ),
-            )
-            .child(div().w(px(1.0)).h(px(16.0)).mx(px(3.0)).bg(p.border))
             .child(
                 // Herdr-style compact 2-line target switcher trigger (Screenshot 3 red arrow!)
                 div()
@@ -1551,11 +1984,31 @@ impl Workbench {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                            this.form.close_dropdown();
                             this.switcher.toggle();
                             this.focus_pending = true;
                             cx.notify();
                         }),
                     ),
+            )
+            .child(
+                // Tab picker (fuzzy Command dialog across open tabs + Home)
+                div().flex_none().occlude().child(
+                    crate::components::icon_btn("tab-picker", "tab-search", p)
+                        .tooltip(i18n::label("allTabs"))
+                        .disabled(self.open_tabs.is_empty() && self.duts.is_empty())
+                        .when(self.active_tab_dut.is_none(), |b| b.bg(p.raised))
+                        .on_click(cx.listener(|this, _ev, window, cx| {
+                            if this.open_tabs.is_empty() {
+                                this.active_tab_dut = None;
+                                this.settings_overlay = None;
+                                this.clear_settings_search();
+                            } else {
+                                this.open_tab_picker(window, cx);
+                            }
+                            cx.notify();
+                        })),
+                ),
             )
             .child(tabs_row)
             .child(
@@ -1575,58 +2028,278 @@ impl Workbench {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                            this.begin_create_connection();
+                            this.menu_open = false;
+                            this.begin_new_connection(true, cx);
                             cx.notify();
                         }),
                     ),
             )
             .child(div().flex_1())
+            .when(self.media_recording_active, |el| {
+                el.child(
+                    div()
+                        .px(px(6.0))
+                        .text_size(px(10.0))
+                        .font_family(theme::MONO_FONT)
+                        .text_color(p.red)
+                        .child("● REC"),
+                )
+            })
             .child(
-                // Right-side Windows window controls (-, [], X)
+                // Windows-style window controls (46px width matching Win32)
                 div()
                     .flex()
                     .items_center()
+                    .h_full()
+                    .flex_shrink_0()
+                    .ml(px(6.0))
                     .occlude()
-                    .child(
-                        div()
-                            .id("win-min")
-                            .w(px(36.0))
-                            .h(px(30.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(p.hover))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .window_control_area(WindowControlArea::Min)
-                            .child(icon("minus").size(px(12.0)).text_color(p.muted)),
-                    )
-                    .child(
-                        div()
-                            .id("win-max")
-                            .w(px(36.0))
-                            .h(px(30.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(p.hover))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .window_control_area(WindowControlArea::Max)
-                            .child(icon("maximize").size(px(11.0)).text_color(p.muted)),
-                    )
-                    .child(
-                        div()
-                            .id("win-close")
-                            .w(px(36.0))
-                            .h(px(30.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(p.red))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .window_control_area(WindowControlArea::Close)
-                            .child(icon("x").size(px(12.0)).text_color(p.muted)),
-                    ),
+                    .child(Self::win_btn(
+                        "win-min",
+                        "window-minimize",
+                        WindowControlArea::Min,
+                        p,
+                        false,
+                    ))
+                    .child(Self::win_btn(
+                        "win-max",
+                        "window-maximize",
+                        WindowControlArea::Max,
+                        p,
+                        false,
+                    ))
+                    .child(Self::win_btn(
+                        "win-close",
+                        "window-close",
+                        WindowControlArea::Close,
+                        p,
+                        true,
+                    )),
             )
+    }
+
+    fn win_btn(
+        id: &'static str,
+        icon_name: &'static str,
+        area: WindowControlArea,
+        p: &Palette,
+        close: bool,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let hover_fg = if close { p.bg } else { p.text };
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(46.0))
+            .h_full()
+            .text_color(p.muted)
+            .window_control_area(area)
+            .hover(move |s| {
+                s.bg(if close { p.red } else { p.hover })
+                    .text_color(hover_fg)
+            })
+            .child(kit_icon(icon_name).size(px(16.0)))
+    }
+
+    fn render_workspace_menu(p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let item = |id: &'static str, icon_name: &'static str, text: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .text_size(px(12.5))
+                .text_color(p.text)
+                .hover(|s| s.bg(p.hover))
+                .child(icon(icon_name).size(px(14.0)).text_color(p.muted))
+                .child(text)
+        };
+        div()
+            .id("ws-menu-popup")
+            .absolute()
+            .top(px(42.0))
+            .left(px(8.0))
+            .w(px(200.0))
+            .p(px(6.0))
+            .rounded(px(8.0))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _: &MouseDownEvent, _w, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                item("menu-agent-model", "spark", i18n::label("agent")).on_click(cx.listener(
+                    |this, _ev, _win, cx| {
+                        this.menu_open = false;
+                        this.open_settings_page(SettingsPage::Agent);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                item("menu-devtools", "cpu", i18n::label("deviceTools")).on_click(cx.listener(
+                    |this, _ev, _win, cx| {
+                        this.menu_open = false;
+                        this.open_settings_page(SettingsPage::Flash);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                item("menu-settings", "settings", i18n::label("settings")).on_click(cx.listener(
+                    |this, _ev, _win, cx| {
+                        this.menu_open = false;
+                        this.open_settings_page(SettingsPage::General);
+                        cx.notify();
+                    },
+                )),
+            )
+    }
+
+    pub(crate) fn open_tab_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) || self.open_tabs.is_empty() {
+            return;
+        }
+        self.menu_open = false;
+        self.form.close_dropdown();
+        let p = self.palette();
+        let state = cx.new(|cx| CommandState::new(window, cx));
+        let focus = state.clone();
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let query = state.read(cx).query(cx);
+            let mut choices: Vec<(String, String, bool)> = view.upgrade().map_or_default(|view| {
+                let this = view.read(cx);
+                let mut out = Vec::with_capacity(this.open_tabs.len());
+                for dut_id in &this.open_tabs {
+                    let name = this
+                        .duts
+                        .iter()
+                        .find(|d| &d.id == dut_id)
+                        .map_or_else(|| dut_id.clone(), |d| d.name.clone());
+                    let active = this.active_tab_dut.as_deref() == Some(dut_id.as_str());
+                    out.push((dut_id.clone(), name, active));
+                }
+                out
+            });
+
+            let needle = query.trim().to_ascii_lowercase();
+            if !needle.is_empty() {
+                choices.retain(|(_, title, _)| fuzzy_subsequence_match(&needle, title));
+            }
+            let targets: Vec<String> = choices.iter().map(|(id, _, _)| id.clone()).collect();
+            let view = view.clone();
+            let palette = Command::new(&state)
+                .bordered(false)
+                .placeholder("")
+                .filterable(false)
+                .items(
+                    choices
+                        .into_iter()
+                        .map(|(_, title, active)| CommandItem::new().label(title).checked(active)),
+                )
+                .on_query(|_, window, _| window.refresh())
+                .on_confirm(move |choice, window, cx| {
+                    let Some(dut_id) = targets.get(choice.row).cloned() else {
+                        return;
+                    };
+                    window.close_dialog(cx);
+                    let _ = view.update(cx, |this, cx| {
+                        this.open_dut_tab(&dut_id, false);
+                        cx.notify();
+                    });
+                });
+            dialog
+                .margin_top((window.viewport_size().height / 6.).clamp(px(64.), px(96.)))
+                .width(px(540.))
+                .close_button(false)
+                .p(px(8.))
+                .bg(p.surface)
+                .text_color(p.text)
+                .border_color(p.border)
+                .child(palette)
+        });
+        window.defer(cx, move |window, cx| {
+            focus.update(cx, |state, cx| state.focus(window, cx));
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_remove_dut_dialog(
+        dut_id: &str,
+        dut_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let target_id = dut_id.to_owned();
+        let target_name = dut_name.to_owned();
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let p = view
+                .upgrade()
+                .map_or_else(|| ThemeMode::Dark.palette(), |v| v.read(cx).palette());
+            let view_confirm = view.clone();
+            let delete_id = target_id.clone();
+            let body = div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .child(i18n::label("deleteConnection")),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(p.muted)
+                        .child(format!("{target_name}?")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .pt(px(8.0))
+                        .child(
+                            Button::new("confirm-remove-dut-cancel")
+                                .label(i18n::label("cancel"))
+                                .on_click(|_ev, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("confirm-remove-dut-ok")
+                                .danger()
+                                .label(i18n::label("delete"))
+                                .on_click(move |_ev, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = view_confirm.update(cx, |this, cx| {
+                                        this.delete_dut(&delete_id);
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                );
+            dialog.width(px(400.0)).close_button(true).child(body)
+        });
+        cx.notify();
     }
 
     // ------------------------------------------------------------------
@@ -1703,7 +2376,7 @@ impl Workbench {
                             MouseButton::Left,
                             cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
                                 cx.stop_propagation();
-                                this.activate_switcher_item(chosen.clone());
+                                this.activate_switcher_item(chosen.clone(), cx);
                                 cx.notify();
                             }),
                         ),
@@ -1836,7 +2509,13 @@ impl Workbench {
             let dut_open_id = dut.id.clone();
             let dut_edit = dut.clone();
             let dut_del_id = dut.id.clone();
+            let dut_del_name = dut.name.clone();
             let adb_enabled = dut.adb.mode != "disabled" && !dut.adb.mode.is_empty();
+            let usb_badge = if dut.adb.tool.eq_ignore_ascii_case("hdc") {
+                "HDC"
+            } else {
+                "ADB"
+            };
 
             cards = cards.child(
                 div()
@@ -1911,7 +2590,7 @@ impl Workbench {
                                                 cx.listener(
                                                     move |this, _: &MouseDownEvent, _w, cx| {
                                                         cx.stop_propagation();
-                                                        this.begin_edit_connection(&dut_edit);
+                                                        this.show_dut_connections(&dut_edit.id, cx);
                                                         cx.notify();
                                                     },
                                                 ),
@@ -1931,9 +2610,14 @@ impl Workbench {
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(
-                                                    move |this, _: &MouseDownEvent, _w, cx| {
+                                                    move |_this, _: &MouseDownEvent, window, cx| {
                                                         cx.stop_propagation();
-                                                        this.delete_dut(&dut_del_id);
+                                                        Self::open_remove_dut_dialog(
+                                                            &dut_del_id,
+                                                            &dut_del_name,
+                                                            window,
+                                                            cx,
+                                                        );
                                                         cx.notify();
                                                     },
                                                 ),
@@ -1978,7 +2662,7 @@ impl Workbench {
                                         .bg(p.raised)
                                         .text_size(px(10.5))
                                         .text_color(p.muted)
-                                        .child("ADB"),
+                                        .child(usb_badge),
                                 )
                             }),
                     )
@@ -2056,622 +2740,13 @@ impl Workbench {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                                    this.begin_create_connection();
+                                    this.begin_new_connection(true, cx);
                                     cx.notify();
                                 }),
                             ),
                     ),
             )
-            .when(!self.node_conflicts.is_empty(), |el| {
-                let count = self.node_conflicts.len().to_string();
-                el.child(
-                    div()
-                        .mt(px(14.0))
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
-                        .bg(p.warn)
-                        .text_xs()
-                        .text_color(p.accent_contrast)
-                        .child(i18n::message("nodeConflictsBadge", &[("count", &count)])),
-                )
-            })
             .child(cards)
-    }
-
-    // ------------------------------------------------------------------
-    // Working Real ANSI Colored Serial Terminal View
-    // ------------------------------------------------------------------
-
-    fn render_terminal_tab(
-        &self,
-        dut_id: &str,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let open = self.is_dut_open(dut_id);
-        let dut = self.duts.iter().find(|d| d.id == dut_id);
-        let port_label = dut.map_or("DEMO", |d| d.serial.port.as_str());
-        let baud_label = dut.map_or(115_200, |d| d.serial.baud);
-        let buf = self.terminals.get(dut_id);
-        let seq = buf.map_or(0, |b| b.seq);
-        let ending_label = match buf.map_or("lf", |b| b.line_ending) {
-            "crlf" => "\\r\\n",
-            "off" => "OFF",
-            _ => "\\n",
-        };
-        let find_open = buf.is_some_and(|b| b.find_open);
-        let find_query = buf.map_or_else(String::new, |b| b.find_query.clone());
-        let find_count = buf.map_or(0, TerminalBuffer::find_match_count);
-        let font_size = self.effective_font_size();
-        let font_family = self.effective_font_family();
-
-        let mut viewport_content = div().flex().flex_col().w_full().gap(px(1.0));
-        let has_snapshot_rows = buf
-            .and_then(|b| b.snapshot.as_ref())
-            .is_some_and(|s| !s.rows.is_empty());
-
-        if let Some(b) = buf {
-            if has_snapshot_rows && let Some(snap) = &b.snapshot {
-                // Always show recent error/status chunks at top if disconnected,
-                // then render the full colored ANSI terminal screen.
-                if b.disconnected_reason.is_some() && !b.chunks.is_empty() {
-                    let tail_start = b.chunks.len().saturating_sub(4);
-                    viewport_content = viewport_content.children(render_chunk_lines(
-                        &b.chunks[tail_start..],
-                        p,
-                        font_size,
-                    ));
-                }
-                viewport_content = viewport_content.children(render_snapshot_rows(
-                    snap,
-                    p,
-                    font_size,
-                    &find_query,
-                ));
-            } else if !b.chunks.is_empty() {
-                viewport_content =
-                    viewport_content.children(render_chunk_lines(&b.chunks, p, font_size));
-            } else if !b.screen_text.trim().is_empty() {
-                viewport_content = viewport_content.child(
-                    div()
-                        .text_size(px(font_size))
-                        .text_color(p.term_fg)
-                        .child(b.screen_text.clone()),
-                );
-            } else {
-                viewport_content = viewport_content.child(
-                    div()
-                        .text_size(px(font_size))
-                        .text_color(p.muted)
-                        .child(if open {
-                            i18n::label("terminalWaiting")
-                        } else {
-                            i18n::label("terminalSelectHint")
-                        }),
-                );
-            }
-        } else {
-            viewport_content =
-                viewport_content.child(div().text_size(px(font_size)).text_color(p.muted).child(
-                    if open {
-                        i18n::label("terminalWaiting")
-                    } else {
-                        i18n::label("terminalSelectHint")
-                    },
-                ));
-        }
-
-        let dut_id_for_find = dut_id.to_owned();
-        div()
-            .flex_1()
-            .w_full()
-            .min_h(px(0.0))
-            .flex()
-            .flex_col()
-            .child(
-                // Compact terminal control bar
-                div()
-                    .h(px(36.0))
-                    .flex_none()
-                    .px(px(12.0))
-                    .bg(p.surface)
-                    .border_b_1()
-                    .border_color(p.line)
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .id("term-toggle-open")
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(5.0))
-                            .bg(if open { p.red } else { p.accent })
-                            .text_xs()
-                            .text_color(p.accent_contrast)
-                            .cursor_pointer()
-                            .child(if open {
-                                i18n::label("terminalClose")
-                            } else {
-                                i18n::label("terminalOpen")
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                                    this.toggle_active_session();
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text)
-                            .child(port_label.to_owned()),
-                    )
-                    .child(
-                        div()
-                            .id("term-baud-btn")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
-                            .bg(p.raised)
-                            .border_1()
-                            .border_color(p.border)
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(p.text)
-                            .child(format!("{baud_label} ▾"))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                                    this.cycle_active_baud();
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("term-ending-btn")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
-                            .bg(p.raised)
-                            .border_1()
-                            .border_color(p.border)
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child(ending_label)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                                    this.cycle_active_ending();
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("term-reboot-btn")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
-                            .bg(p.raised)
-                            .border_1()
-                            .border_color(p.border)
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(p.text)
-                            .child("Reboot")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                                    this.run_recipe("reboot");
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("term-hold-pkey")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
-                            .bg(if self.holding_relay.is_some() {
-                                p.warn
-                            } else {
-                                p.raised
-                            })
-                            .border_1()
-                            .border_color(p.border)
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(p.text)
-                            .child("Hold Power")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                                    this.start_hold("power_key");
-                                    cx.notify();
-                                }),
-                            )
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(|this, _: &MouseUpEvent, _w, cx| {
-                                    this.release_active_hold();
-                                    cx.notify();
-                                }),
-                            )
-                            .on_mouse_up_out(
-                                MouseButton::Left,
-                                cx.listener(|this, _: &MouseUpEvent, _w, cx| {
-                                    this.release_active_hold();
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("term-find-btn")
-                            .ml_auto()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
-                            .bg(if find_open { p.accent_weak } else { p.raised })
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(icon("search").size(px(12.0)).text_color(p.muted))
-                            .child(div().text_xs().text_color(p.muted).child("Ctrl+F"))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
-                                    let b =
-                                        this.terminals.entry(dut_id_for_find.clone()).or_default();
-                                    b.find_open = !b.find_open;
-                                    this.focus_pending = true;
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.faint)
-                            .child(format!("seq {seq}")),
-                    ),
-            )
-            .when(find_open, |el| {
-                el.child(
-                    div()
-                        .h(px(32.0))
-                        .flex_none()
-                        .px(px(12.0))
-                        .bg(p.raised)
-                        .border_b_1()
-                        .border_color(p.border)
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(icon("search").size(px(12.0)).text_color(p.accent))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(if find_query.is_empty() {
-                                    p.muted
-                                } else {
-                                    p.text
-                                })
-                                .child(if find_query.is_empty() {
-                                    "Type to search terminal (Esc to close)...".to_owned()
-                                } else {
-                                    find_query
-                                }),
-                        )
-                        .child(
-                            div()
-                                .ml_auto()
-                                .text_xs()
-                                .text_color(p.muted)
-                                .child(format!("{find_count} matches")),
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .id("serial-viewport")
-                    .flex_1()
-                    .w_full()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .p(px(12.0))
-                    .bg(p.term)
-                    .font_family(font_family)
-                    .cursor_text()
-                    .child(viewport_content)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                            window.focus(&this.focus, cx);
-                            cx.notify();
-                        }),
-                    ),
-            )
-    }
-
-    // ------------------------------------------------------------------
-    // Create / Edit DUT Connection Modal
-    // ------------------------------------------------------------------
-
-    fn render_connection_modal(
-        &self,
-        draft: &ConnectionDraft,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let title = if draft.editing_id.is_some() {
-            i18n::label("connectionEditTitle")
-        } else {
-            i18n::label("connectionCreateTitle")
-        };
-
-        let field_box =
-            |id: &'static str, label: &'static str, val: String, field: ConnectionField| {
-                let active = draft.active_field == field;
-                div()
-                    .id(id)
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(6.0))
-                    .bg(p.term)
-                    .border_1()
-                    .border_color(if active { p.accent } else { p.border })
-                    .cursor_pointer()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(div().text_xs().text_color(p.faint).child(label))
-                    .child(div().text_xs().text_color(p.text).child(if val.is_empty() {
-                        "…".to_owned()
-                    } else {
-                        val
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
-                            cx.stop_propagation();
-                            if let Some(d) = this.connection_modal.as_mut() {
-                                d.active_field = field;
-                            }
-                            cx.notify();
-                        }),
-                    )
-            };
-
-        let mut port_chips = div().flex().flex_wrap().gap(px(6.0));
-        for port in &self.ports {
-            let port_name = port.port_name.clone();
-            let selected = draft.port == port_name;
-            port_chips = port_chips.child(
-                div()
-                    .id(SharedString::from(format!("pick-port-{port_name}")))
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(5.0))
-                    .bg(if selected { p.accent_weak } else { p.raised })
-                    .border_1()
-                    .border_color(if selected { p.accent } else { p.border })
-                    .cursor_pointer()
-                    .text_xs()
-                    .text_color(if selected { p.accent } else { p.text })
-                    .child(port_name.clone())
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
-                            cx.stop_propagation();
-                            if let Some(d) = this.connection_modal.as_mut() {
-                                d.port.clone_from(&port_name);
-                            }
-                            cx.notify();
-                        }),
-                    ),
-            );
-        }
-        port_chips = port_chips.child(
-            div()
-                .id("pick-port-demo")
-                .px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(5.0))
-                .bg(if draft.port.eq_ignore_ascii_case("demo") {
-                    p.accent_weak
-                } else {
-                    p.raised
-                })
-                .border_1()
-                .border_color(p.border)
-                .cursor_pointer()
-                .text_xs()
-                .text_color(p.muted)
-                .child("DEMO")
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                        cx.stop_propagation();
-                        if let Some(d) = this.connection_modal.as_mut() {
-                            "DEMO".clone_into(&mut d.port);
-                        }
-                        cx.notify();
-                    }),
-                ),
-        );
-
-        let mut baud_chips = div().flex().flex_wrap().gap(px(6.0));
-        for &b in STANDARD_BAUDS {
-            let b_str = b.to_string();
-            let selected = draft.baud_text == b_str;
-            baud_chips = baud_chips.child(
-                div()
-                    .id(SharedString::from(format!("pick-baud-{b}")))
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(5.0))
-                    .bg(if selected { p.accent_weak } else { p.raised })
-                    .border_1()
-                    .border_color(if selected { p.accent } else { p.border })
-                    .cursor_pointer()
-                    .text_xs()
-                    .text_color(if selected { p.accent } else { p.text })
-                    .child(b_str.clone())
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
-                            cx.stop_propagation();
-                            if let Some(d) = this.connection_modal.as_mut() {
-                                d.baud_text.clone_from(&b_str);
-                            }
-                            cx.notify();
-                        }),
-                    ),
-            );
-        }
-
-        div()
-            .id("conn-modal-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(p.backdrop)
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                    this.connection_modal = None;
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .id("conn-modal-card")
-                    .w(px(460.0))
-                    .p(px(18.0))
-                    .rounded(px(10.0))
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(p.border)
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_this, _: &MouseDownEvent, _w, cx| {
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(15.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text)
-                            .child(title),
-                    )
-                    .child(field_box(
-                        "conn-field-name",
-                        i18n::label("connectionNameLabel"),
-                        draft.name.clone(),
-                        ConnectionField::Name,
-                    ))
-                    .child(field_box(
-                        "conn-field-port",
-                        i18n::label("connectionPortLabel"),
-                        draft.port.clone(),
-                        ConnectionField::Port,
-                    ))
-                    .child(port_chips)
-                    .child(field_box(
-                        "conn-field-baud",
-                        i18n::label("connectionBaudLabel"),
-                        draft.baud_text.clone(),
-                        ConnectionField::Baud,
-                    ))
-                    .child(baud_chips)
-                    .child(
-                        div()
-                            .id("conn-toggle-adb")
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child(format!(
-                                "[{}] ADB / USB Debug",
-                                if draft.adb_enabled { "x" } else { " " }
-                            ))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(d) = this.connection_modal.as_mut() {
-                                        d.adb_enabled = !d.adb_enabled;
-                                    }
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .when_some(draft.error.clone(), |el, err| {
-                        el.child(div().text_xs().text_color(p.red).child(err))
-                    })
-                    .child(
-                        div()
-                            .pt(px(6.0))
-                            .flex()
-                            .justify_end()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .id("conn-cancel")
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
-                                    .bg(p.raised)
-                                    .text_xs()
-                                    .text_color(p.text)
-                                    .cursor_pointer()
-                                    .child(i18n::label("remoteCancel"))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                                            cx.stop_propagation();
-                                            this.connection_modal = None;
-                                            cx.notify();
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("conn-save")
-                                    .px(px(14.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
-                                    .bg(p.accent)
-                                    .text_xs()
-                                    .text_color(p.accent_contrast)
-                                    .cursor_pointer()
-                                    .child(i18n::label("connectionSave"))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                                            cx.stop_propagation();
-                                            this.submit_connection_modal();
-                                            cx.notify();
-                                        }),
-                                    ),
-                            ),
-                    ),
-            )
     }
 
     // ------------------------------------------------------------------
@@ -2716,7 +2791,7 @@ impl Workbench {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                                    this.switch_to_local();
+                                    this.switch_to_local(cx);
                                     cx.notify();
                                 }),
                             ),
@@ -2751,9 +2826,9 @@ impl Workbench {
                                 MouseButton::Left,
                                 cx.listener(|this, _: &MouseDownEvent, _w, cx| {
                                     if let Some(entry) = this.active_remote_entry.clone() {
-                                        this.initiate_remote_connect(entry);
+                                        this.initiate_remote_connect(entry, cx);
                                     } else {
-                                        this.switch_to_local();
+                                        this.switch_to_local(cx);
                                     }
                                     cx.notify();
                                 }),
@@ -2765,48 +2840,282 @@ impl Workbench {
         stack
     }
 
-    fn render_alerts(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut bar = div().flex().flex_col();
-        for item in &self.alerts {
-            let (title, detail) = localize_alert(item, self.lang);
-            let dut_id = item.dut_id.clone();
-            let source = item.source;
-            bar = bar.child(
+    fn flush_notifications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(msg) = self.status_toast.take() {
+            window.push_notification(Notification::info(msg), cx);
+        }
+        for msg in self.pending_toasts.drain(..) {
+            window.push_notification(Notification::info(msg), cx);
+        }
+    }
+
+    fn maybe_open_next_alert_dialog(
+        &mut self,
+        p: &'static Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let minimized = self
+            .tray
+            .as_ref()
+            .is_some_and(crate::tray::TrayHandle::main_minimized);
+        if self.active_alert_dialog.is_some() && !window.has_active_dialog(cx) {
+            self.active_alert_dialog = None;
+        }
+        let blocked = self.hidden_to_tray
+            || minimized
+            || self.settings_overlay.is_some()
+            || self.remote_modal.is_some()
+            || self.switcher.open
+            || self.active_alert_dialog.is_some()
+            || window.has_active_dialog(cx);
+        if blocked {
+            return;
+        }
+        let Some(item) = self.alerts.first().cloned() else {
+            return;
+        };
+        self.active_alert_dialog = Some((item.dut_id.clone(), item.source));
+        Self::open_alert_dialog(item, p, window, cx);
+        if !self.settings.alerts.mute_taskbar_alerts
+            && let Some(tray) = self.tray.as_ref()
+        {
+            tray.flash_taskbar();
+        }
+    }
+
+    fn open_alert_dialog(
+        item: AlertItem,
+        p: &'static Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.entity();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let body = view.update(cx, |this, cx| {
+                Self::render_alert_dialog_body(&item, this.lang, p, cx)
+            });
+            dialog
+                .w(px(440.))
+                .overlay_closable(false)
+                .keyboard(false)
+                .close_button(false)
+                .child(body)
+        });
+    }
+
+    fn render_alert_dialog_body(
+        item: &AlertItem,
+        lang: Lang,
+        p: &'static Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let (title, detail_text) = localize_alert(item, lang);
+        let source = item.source;
+        let dut_id = item.dut_id.clone();
+        let alert_id = item.id;
+        let (glyph, tone) = match source {
+            AlertSource::Relay | AlertSource::Control => ("bolt", p.warn),
+            _ => {
+                let glyph = match source {
+                    AlertSource::Agent | AlertSource::AgentNotice => "spark",
+                    AlertSource::Media => "eye",
+                    AlertSource::UsbDebug => "usb",
+                    AlertSource::DutDirectory => "folder",
+                    _ => "alert",
+                };
+                let tone = match item.level {
+                    AlertLevel::Error => p.red,
+                    AlertLevel::Warning => p.warn,
+                    AlertLevel::Info => p.accent,
+                };
+                (glyph, tone)
+            }
+        };
+        let detail_trimmed = detail_text.trim();
+        let show_detail = !detail_trimmed.is_empty() && detail_trimmed != title;
+
+        let close = crate::components::icon_btn("alert-close", "x", p)
+            .accessibility_label(i18n::label("close"))
+            .tooltip(i18n::label("close"))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.active_alert_dialog = None;
+                window.close_dialog(cx);
+                cx.notify();
+            }));
+
+        let header = div()
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .min_h(px(56.))
+            .pr(px(34.))
+            .child(
                 div()
-                    .px(px(12.0))
-                    .py(px(5.0))
-                    .bg(p.red)
-                    .text_color(p.accent_contrast)
+                    .w(px(42.))
+                    .h(px(42.))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .child(format!("[{}] {} — {}", item.dut_id, title, detail)),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("ack-{}", item.id)))
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(p.bg)
-                            .text_color(p.text)
-                            .text_xs()
-                            .cursor_pointer()
-                            .child("Ack")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
-                                    this.ack_alert(&dut_id, source);
-                                    cx.notify();
-                                }),
-                            ),
-                    ),
-            );
-        }
-        bar
+                    .justify_center()
+                    .rounded(px(12.))
+                    .bg(gpui_kit::Rgba { a: 0.20, ..tone })
+                    .border_1()
+                    .border_color(gpui_kit::Rgba { a: 0.40, ..tone })
+                    .child(icon(glyph).size(px(22.)).text_color(tone)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight(650.0))
+                    .line_height(px(24.))
+                    .text_color(p.text)
+                    .whitespace_normal()
+                    .child(title),
+            )
+            .child(div().absolute().top(px(0.)).right(px(0.)).child(close));
+
+        // Footer buttons share one shape; `primary` marks the recommended action.
+        let button = |id: &'static str, primary: bool| {
+            let padding = if primary { px(18.) } else { px(14.) };
+            let background = if primary { p.accent } else { p.raised };
+            let color = if primary { p.accent_contrast } else { p.muted };
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(34.))
+                .px(padding)
+                .rounded(px(8.))
+                .bg(background)
+                .when(!primary, |btn| btn.border_1().border_color(p.border))
+                .when(primary, |btn| btn.font_weight(FontWeight(650.0)))
+                .text_size(px(13.))
+                .text_color(color)
+                .cursor_pointer()
+                .hover(move |style| {
+                    if primary {
+                        style.opacity(0.92)
+                    } else {
+                        style.bg(p.hover).text_color(p.text)
+                    }
+                })
+                .gap(px(6.))
+        };
+
+        let mute_dut = dut_id.clone();
+        let mute_btn = button("alert-suppress", false)
+            .child(i18n::label("muteAlertType"))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.duts.iter().any(|d| d.id == mute_dut) {
+                    this.edit_dut_alerts(&mute_dut, |cfg| {
+                        if !cfg.suppressed_sources.iter().any(|key| key == source.key()) {
+                            cfg.suppressed_sources.push(source.key().into());
+                        }
+                    });
+                } else {
+                    this.suppress_alert_source_globally(source);
+                }
+                let _ = this.core.alert_ack_id(alert_id);
+                this.alerts
+                    .retain(|a| !(a.dut_id == mute_dut && a.source == source));
+                this.active_alert_dialog = None;
+                window.close_dialog(cx);
+                cx.notify();
+            }));
+
+        // A folder-ownership alert waits for a decision, so it offers the
+        // takeover in place of the plain acknowledgement.
+        let needs_decision = source == AlertSource::DutDirectory;
+        let takeover_dut = dut_id.clone();
+        let dismiss_btn = button("alert-ack", !needs_decision)
+            .when(!needs_decision, |btn| {
+                btn.child(icon("check").size(px(15.)).text_color(p.accent_contrast))
+            })
+            .child(i18n::label(if needs_decision {
+                "dutDirDecideLater"
+            } else {
+                "acknowledgeAlert"
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let _ = this.core.alert_ack_id(alert_id);
+                this.ack_alert(&dut_id, source);
+                this.active_alert_dialog = None;
+                window.close_dialog(cx);
+                cx.notify();
+            }));
+
+        let takeover_btn = button("alert-takeover-dir", true)
+            .child(icon("folder").size(px(15.)).text_color(p.accent_contrast))
+            .child(i18n::label("dutDirTakeover"))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                match this.core.dut_dir_takeover(&takeover_dut) {
+                    Ok(directory) => {
+                        this.alerts.retain(|alert| {
+                            !(alert.dut_id == takeover_dut
+                                && alert.source == AlertSource::DutDirectory)
+                        });
+                        this.active_alert_dialog = None;
+                        window.close_dialog(cx);
+                        let folder = directory.or_else(|| {
+                            this.duts
+                                .iter()
+                                .find(|dut| dut.id == takeover_dut)
+                                .map(|dut| dut.name.clone())
+                        });
+                        this.status_toast = Some(match folder {
+                            Some(folder) => {
+                                i18n::message("dutDirTakeoverDone", &[("directory", &folder)])
+                            }
+                            None => i18n::label("dutDirTakeoverDone").to_owned(),
+                        });
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        // The dialog stays open: the decision is still pending.
+                        this.status_toast =
+                            Some(format!("{}: {err:#}", i18n::label("dutDirTakeoverFailed")));
+                        cx.notify();
+                    }
+                }
+            }));
+
+        let footer = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap(px(8.))
+            .pt(px(12.))
+            .border_t_1()
+            .border_color(p.line)
+            .child(mute_btn)
+            .child(dismiss_btn)
+            .when(needs_decision, |footer| footer.child(takeover_btn));
+
+        let detail_block = show_detail.then(|| {
+            div()
+                .pl(px(56.))
+                .text_size(px(13.))
+                .line_height(px(19.))
+                .text_color(p.muted)
+                .whitespace_normal()
+                .child(detail_trimmed.to_owned())
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .child(header)
+            .when_some(detail_block, gpui_kit::ParentElement::child)
+            .child(footer)
+            .into_any_element()
     }
 
     fn render_remote_modal(&self, p: &Palette, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -2926,7 +3235,7 @@ impl Workbench {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                                            this.submit_password_modal();
+                                            this.submit_password_modal(cx);
                                             cx.notify();
                                         }),
                                     ),
@@ -2981,13 +3290,15 @@ impl Workbench {
                     )
                     .into_any_element()
             }
-            RemoteModal::TofuPrompt { entry, fingerprint } => {
+            RemoteModal::TofuPrompt {
+                entry, fingerprint, ..
+            } => {
                 let detail = i18n::message(
                     "remoteTofuDetail",
                     &[("host", &entry.address), ("fingerprint", fingerprint)],
                 );
                 div()
-                    .w(px(440.0))
+                    .w(px(460.0))
                     .p(px(16.0))
                     .rounded(px(10.0))
                     .bg(p.surface)
@@ -3005,21 +3316,46 @@ impl Workbench {
                     .child(div().text_xs().text_color(p.text).child(detail))
                     .child(
                         div()
-                            .id("btn-tofu-close")
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(p.raised)
-                            .text_xs()
-                            .text_color(p.text)
-                            .cursor_pointer()
-                            .child(i18n::label("remoteCancel"))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                                    this.remote_modal = None;
-                                    cx.notify();
-                                }),
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("btn-tofu-close")
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(p.raised)
+                                    .text_xs()
+                                    .text_color(p.text)
+                                    .cursor_pointer()
+                                    .child(i18n::label("remoteCancel"))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                                            this.remote_modal = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-tofu-trust")
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(p.accent)
+                                    .text_xs()
+                                    .text_color(p.accent_contrast)
+                                    .cursor_pointer()
+                                    .child(i18n::label("remoteTofuTrust"))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                                            this.trust_tofu_modal(cx);
+                                            cx.notify();
+                                        }),
+                                    ),
                             ),
                     )
                     .into_any_element()
@@ -3038,7 +3374,7 @@ impl Workbench {
         )
     }
 
-    fn render_bottom_bar(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_bottom_bar(&self, p: &'static Palette, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .h(px(36.0))
             .flex_none()
@@ -3064,58 +3400,23 @@ impl Workbench {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                            this.begin_create_connection();
+                            this.toggle_connection_dock(cx);
                             cx.notify();
                         }),
                     ),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .text_xs()
-                    .text_color(p.faint)
-                    .child(self.status_toast.clone().unwrap_or_default()),
-            )
-            .child(
-                div()
-                    .id("bb-agent")
-                    .w(px(26.0))
-                    .h(px(26.0))
-                    .rounded(px(5.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(p.hover))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon("spark").size(px(14.0)).text_color(p.muted))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                            this.open_settings_page(SettingsPage::Agent);
-                            cx.notify();
-                        }),
-                    ),
-            )
-            .child(
-                div()
-                    .id("bb-shield")
-                    .w(px(26.0))
-                    .h(px(26.0))
-                    .rounded(px(5.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(p.hover))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon("shield").size(px(14.0)).text_color(p.muted))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                            this.open_settings_page(SettingsPage::RemoteHosts);
-                            cx.notify();
-                        }),
-                    ),
-            )
+            .child(self.render_command_dock(p, cx))
+            .when_some(self.status_toast.clone(), |el, toast| {
+                el.child(
+                    div()
+                        .max_w(px(280.0))
+                        .truncate()
+                        .text_xs()
+                        .text_color(p.faint)
+                        .child(toast),
+                )
+            })
+            .child(self.render_side_strip(p, cx))
     }
 }
 
@@ -3128,11 +3429,13 @@ impl Focusable for Workbench {
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frames.fetch_add(1, Ordering::Relaxed);
+        self.main_window = Some(window.window_handle());
+        self.sync_brand_theme(cx);
         if !self.close_hook_installed {
             self.close_hook_installed = true;
             let weak = cx.weak_entity();
             window.on_window_should_close(cx, move |_window, cx| {
-                weak.update(cx, |this, _cx| this.handle_window_should_close())
+                weak.update(cx, Workbench::handle_window_should_close)
                     .unwrap_or(true)
             });
         }
@@ -3168,13 +3471,163 @@ impl Render for Workbench {
             self.focus_pending = false;
             window.focus(&self.focus, cx);
         }
-        let p = self.palette();
+        if self.holding_relay.is_some()
+            && (!window.is_window_active()
+                || (!self.conn.open && self.settings_overlay != Some(SettingsPage::Relay)))
+        {
+            self.release_active_hold();
+        }
+        if let Some(scoped_id) = self.conn.scoped_dut_id.as_deref()
+            && !self.conn.editing_new_connection
+            && self.active_tab_dut.as_deref() != Some(scoped_id)
+        {
+            self.conn.scoped_dut_id = None;
+            self.conn.open = false;
+            self.form.close_dropdown();
+        }
 
-        let main_area = if let Some(dut_id) = self.active_tab_dut.clone() {
-            self.render_terminal_tab(&dut_id, p, cx).into_any_element()
+        let p = self.palette();
+        self.flush_notifications(window, cx);
+        self.maybe_open_next_alert_dialog(p, window, cx);
+        let creating = self.conn.open && self.conn.editing_new_connection;
+        let scoped = self.conn.scoped_dut_id.is_some() || creating;
+        let (conn_w, tools_w) = self.active_pane_widths(window.viewport_size().width);
+
+        let center_area = if creating {
+            None
+        } else if let Some(dut_id) = self.active_tab_dut.clone() {
+            Some(self.render_terminal_tab_full(&dut_id, p, window, cx))
         } else {
-            self.render_home_canvas(p, cx).into_any_element()
+            Some(self.render_home_canvas(p, cx).into_any_element())
         };
+
+        let mut split = div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h_0()
+            .on_drag_move(cx.listener(|this, event, _, cx| this.drag_pane(event, cx)));
+
+        if creating {
+            let width = (window.viewport_size().width - px(36.)).clamp(px(240.), px(690.));
+            let create_panel = render_connection(self, p, window, cx, true);
+            split = split.child(
+                div().flex_1().flex().justify_center().py(px(14.)).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .w(width)
+                        .min_h_0()
+                        .bg(p.surface)
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(p.border)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px(px(16.))
+                                .py(px(12.))
+                                .border_b_1()
+                                .border_color(p.line)
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child(i18n::label("createConnection")),
+                                )
+                                .child(
+                                    crate::components::icon_btn("conn-close-create", "x", p)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.conn.open = false;
+                                            this.conn.editing_new_connection = false;
+                                            this.conn.new_connection = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(create_panel),
+                ),
+            );
+        } else if self.conn.open {
+            let conn_panel = render_connection(self, p, window, cx, scoped);
+            split = split.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .w(conn_w)
+                    .min_h_0()
+                    .relative()
+                    .bg(p.surface)
+                    .border_r_1()
+                    .border_color(p.line)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(14.))
+                            .py(px(10.))
+                            .border_b_1()
+                            .border_color(p.line)
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(i18n::label("connectionTitle")),
+                            )
+                            .child(
+                                crate::components::icon_btn("conn-dock-close", "x", p).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toggle_connection_dock(cx);
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    )
+                    .child(conn_panel)
+                    .child(PaneDivider::Connection.handle()),
+            );
+        }
+
+        if let Some(center) = center_area {
+            split = split.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(center),
+            );
+        }
+        if !creating && tools_w > px(0.) {
+            let side = self.render_side_content(p, window, cx);
+            split = split.child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .w(tools_w)
+                    .h_full()
+                    .min_h_0()
+                    .border_l_1()
+                    .border_color(p.line)
+                    .bg(p.surface)
+                    .overflow_hidden()
+                    .child(PaneDivider::Tools.handle())
+                    .child(side),
+            );
+        }
+        let main_area = split.into_any_element();
 
         div()
             .id("workbench-root")
@@ -3186,14 +3639,21 @@ impl Render for Workbench {
             .font_family(theme::UI_FONT)
             .flex()
             .flex_col()
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _w, cx| {
-                this.handle_key_event(event, cx);
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_key_event(event, window, cx);
                 cx.notify();
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                let left_pressed = ev.pressed_button == Some(MouseButton::Left);
+                this.update_terminal_selection(ev.position, left_pressed, window, cx);
+                this.update_shell_selection(ev.position, left_pressed, window, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _w, cx| {
                     this.release_active_hold();
+                    this.finish_terminal_selection(cx);
+                    this.finish_shell_selection(cx);
                     cx.notify();
                 }),
             )
@@ -3201,19 +3661,36 @@ impl Render for Workbench {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _w, cx| {
                     this.release_active_hold();
+                    this.finish_terminal_selection(cx);
+                    this.finish_shell_selection(cx);
                     cx.notify();
                 }),
             )
             .child(self.render_titlebar(p, cx))
             .child(self.render_remote_banners(p, cx))
-            .child(self.render_alerts(p, cx))
             .child(main_area)
             .child(self.render_bottom_bar(p, cx))
-            .when_some(self.settings_overlay, |el, page| {
-                el.child(render_settings_overlay(self, page, p, cx))
+            .when_some(self.terminal_ctx, |el, (x, y)| {
+                el.child(self.render_terminal_ctx_menu(x, y, p, cx))
             })
-            .when_some(self.connection_modal.as_ref(), |el, draft| {
-                el.child(self.render_connection_modal(draft, p, cx))
+            .when(self.menu_open, |el| {
+                el.child(
+                    div()
+                        .id("menu-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                                this.menu_open = false;
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(Self::render_workspace_menu(p, cx))
+            })
+            .when_some(self.settings_overlay, |el, page| {
+                el.child(render_settings_overlay(self, page, p, window, cx))
             })
             .when(self.switcher.open, |el| {
                 el.child(self.render_switcher_popover(p, cx))
@@ -3222,5 +3699,107 @@ impl Render for Workbench {
                 self.render_remote_modal(p, cx),
                 gpui_kit::ParentElement::child,
             )
+    }
+}
+
+fn fuzzy_subsequence_match(needle: &str, haystack: &str) -> bool {
+    let hay = haystack.to_ascii_lowercase();
+    if hay.contains(needle) {
+        return true;
+    }
+    let mut hay_chars = hay.chars();
+    for ch in needle.chars() {
+        if !hay_chars.any(|c| c == ch) {
+            return false;
+        }
+    }
+    true
+}
+
+#[must_use]
+pub(crate) fn mcp_port_configured(
+    settings: &SettingsFile,
+    duts: &[DutConfig],
+    port: u16,
+    ignore_listener: Option<&str>,
+) -> bool {
+    if settings.agent_access.http_port == port {
+        return true;
+    }
+    if settings
+        .agent_access
+        .listeners
+        .iter()
+        .any(|listener| listener.port == port && Some(listener.id.as_str()) != ignore_listener)
+    {
+        return true;
+    }
+    duts.iter()
+        .any(|dut| dut.a2a.enabled && dut.a2a.port == port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mcp_port_configured;
+    use duthub_core::agent_access::AgentListener;
+    use duthub_core::model::{
+        AdbConfig, DutA2aConfig, DutConfig, DutMediaConfig, FlashConfig, HidConfig, McpConfig,
+        OpenOcdConfig, RelayConfig, SerialConfig,
+    };
+
+    fn test_dut(id: &str, a2a_enabled: bool, a2a_port: u16) -> DutConfig {
+        DutConfig {
+            id: id.into(),
+            name: id.into(),
+            serial: SerialConfig {
+                host: "local".into(),
+                port: "COM1".into(),
+                baud: 115_200,
+                format: "8N1".into(),
+                reference_log: None,
+                reference_similarity: None,
+                split_logs: false,
+            },
+            adb: AdbConfig::default(),
+            relay: RelayConfig::Disabled,
+            mcp: McpConfig::StreamableHttp { url: String::new() },
+            a2a: DutA2aConfig {
+                enabled: a2a_enabled,
+                port: a2a_port,
+                ..DutA2aConfig::default()
+            },
+            flash: FlashConfig::default(),
+            media: DutMediaConfig::default(),
+            heartbeat: duthub_core::heartbeat::HeartbeatConfig::default(),
+            openocd: OpenOcdConfig::default(),
+            hid: HidConfig::default(),
+        }
+    }
+
+    #[test]
+    fn mcp_port_configured_checks_main_listeners_and_enabled_a2a() {
+        let mut settings = duthub_core::store::default_settings();
+        settings.agent_access.http_port = 8797;
+        settings.agent_access.listeners.push(AgentListener {
+            id: "l-a".into(),
+            port: 12000,
+            dut_id: Some("dut-a".into()),
+        });
+        settings.agent_access.listeners.push(AgentListener {
+            id: "l-b".into(),
+            port: 12001,
+            dut_id: Some("dut-b".into()),
+        });
+        let duts = vec![
+            test_dut("dut-a", true, 8790),
+            test_dut("dut-b", false, 8791),
+        ];
+
+        assert!(mcp_port_configured(&settings, &duts, 8797, None));
+        assert!(mcp_port_configured(&settings, &duts, 12000, Some("l-b")));
+        assert!(!mcp_port_configured(&settings, &duts, 12000, Some("l-a")));
+        assert!(mcp_port_configured(&settings, &duts, 8790, None));
+        assert!(!mcp_port_configured(&settings, &duts, 8791, None));
+        assert!(!mcp_port_configured(&settings, &duts, 23456, None));
     }
 }

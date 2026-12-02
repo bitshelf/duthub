@@ -10,8 +10,8 @@ use std::time::Duration;
 use gpui_kit::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 
 use crate::core_handle::CoreHandle;
-use crate::i18n::Lang;
-use crate::tray::acquire_desktop_instance;
+use crate::i18n::{self, Lang};
+use crate::tray::{acquire_desktop_instance, show_already_running};
 use crate::workbench::Workbench;
 
 /// Launch the GPUI desktop client.
@@ -37,6 +37,11 @@ pub fn run_desktop_app(args: &[String], embedded_daemon: bool) -> ExitCode {
     } else if let Ok(guard) = acquire_desktop_instance() {
         Some(guard)
     } else {
+        Lang::current().activate();
+        show_already_running(
+            i18n::label("alreadyRunningTitle"),
+            i18n::label("alreadyRunningBody"),
+        );
         eprintln!("duthub-desktop: another instance is already running");
         return ExitCode::SUCCESS;
     };
@@ -51,14 +56,26 @@ pub fn run_desktop_app(args: &[String], embedded_daemon: bool) -> ExitCode {
         (cfg, dir.clone(), Some(dir.clone()), Some(dir))
     } else {
         let exe_dir = duthub_core::store::exe_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cfg = duthub_core::store::config_dir_in(&exe_dir);
+        let saved_ws = duthub_core::store::load_settings(&cfg)
+            .ok()
+            .and_then(|s| s.workspace_dir);
         let explicit =
             duthub_core::store::explicit_workspace(&exe_dir, std::env::args_os().skip(1))
                 .ok()
                 .flatten();
-        let root = explicit.clone().unwrap_or(exe_dir);
-        let cfg = root.join(".duthub");
+        let cli_ws = explicit.as_ref().map(|p| p.to_string_lossy().into_owned());
+        let root = duthub_core::store::resolve_portable_work_dir_in(
+            &exe_dir,
+            saved_ws.as_deref(),
+            cli_ws.as_deref(),
+        );
         (cfg, root, explicit, None)
     };
+
+    duthub_core::keys::install_default_secret_store(
+        duthub_platform::secrets::default_secret_store(&config_dir),
+    );
 
     Lang::from_setting("system").activate();
 
@@ -128,6 +145,7 @@ pub fn run_desktop_app(args: &[String], embedded_daemon: bool) -> ExitCode {
         .run(move |cx: &mut gpui_kit::App| {
         tracing::info!("entering GPUI application callback");
         gpui_kit::init(cx);
+        crate::theme::apply_brand(cx, crate::theme::ThemeMode::Dark);
         let bounds = Bounds::centered(None, size(px(1200.0), px(760.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -194,6 +212,10 @@ pub fn run_desktop_app(args: &[String], embedded_daemon: bool) -> ExitCode {
             .detach();
         }
     });
+
+    // Guarantee the local companion daemon and all hardware resources (serial COM
+    // ports, relays, MCP/A2A listeners) are released on every desktop exit path.
+    core.shutdown_local_daemon();
 
     if failed.load(Ordering::Acquire) {
         ExitCode::from(1)

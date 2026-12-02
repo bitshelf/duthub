@@ -18,8 +18,8 @@ pub mod probe_host;
 
 pub use config::{ConfigError, ConfigKind, ConfigRevisions, ConfigSnapshot, ConfigStore};
 pub use core::{
-    DAEMON_EVENT_CAPACITY, DaemonCore, DaemonError, DaemonEvent, DaemonOptions, DaemonStatus,
-    SCHEDULER_INTERVAL, TakeoverDirError, ToolStatusSnapshot, TranscriptEventEntry,
+    BootLearnError, DAEMON_EVENT_CAPACITY, DaemonCore, DaemonError, DaemonEvent, DaemonOptions,
+    DaemonStatus, SCHEDULER_INTERVAL, TakeoverDirError, ToolStatusSnapshot, TranscriptEventEntry,
 };
 pub use duthub_device::{LineEnding, SerialLogOptions, SessionKind};
 pub use duthub_mcp::state::McpState;
