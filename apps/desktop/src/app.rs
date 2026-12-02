@@ -123,7 +123,9 @@ pub fn run_desktop_app(args: &[String], embedded_daemon: bool) -> ExitCode {
     let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let failed_for_app = failed.clone();
 
-    gpui_kit::application().run(move |cx: &mut gpui_kit::App| {
+    gpui_kit::application()
+        .with_assets(crate::icons::IconAssets)
+        .run(move |cx: &mut gpui_kit::App| {
         tracing::info!("entering GPUI application callback");
         gpui_kit::init(cx);
         let bounds = Bounds::centered(None, size(px(1200.0), px(760.0)), cx);
@@ -141,7 +143,9 @@ pub fn run_desktop_app(args: &[String], embedded_daemon: bool) -> ExitCode {
         let core_in_view = core_for_app.clone();
         let alerts_in_view = initial_alerts.clone();
         let opened = gpui_kit::open_window(options, cx, move |_window, cx| {
-            cx.new(|cx| Workbench::new(cx, core_in_view, alerts_in_view, frames_in_view))
+            cx.new(|cx| {
+                Workbench::new(cx, core_in_view, alerts_in_view, frames_in_view, self_test)
+            })
         });
 
         if let Err(err) = opened {
