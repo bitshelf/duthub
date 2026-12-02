@@ -2,30 +2,39 @@
 //!
 //! Zero `unsafe` code: every platform FFI boundary is encapsulated in `duthub-platform`.
 
+pub use duthub_platform::single_instance::show_already_running;
 use duthub_platform::single_instance::{AlreadyRunning, InstanceGuard, acquire_for_current_exe};
 pub use duthub_platform::tray::{
     TrayError, TrayEvent, TrayHandle, TrayNotification, TrayNotifyLevel, TrayOptions,
     identity_guid_bytes, install_with_handle,
 };
-use duthub_platform::window::WindowHandle;
+use duthub_platform::window::{WindowHandle, set_topmost};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+/// Extract the platform window handle from a GPUI `Window`.
+fn gpui_window_handle(window: &gpui_kit::Window) -> Result<WindowHandle, String> {
+    let raw = HasWindowHandle::window_handle(window)
+        .map_err(|err| err.to_string())?
+        .as_raw();
+    match raw {
+        RawWindowHandle::Win32(handle) => Ok(WindowHandle::from_raw(handle.hwnd.get())),
+        _ => Err("window handle is not backed by Win32".to_owned()),
+    }
+}
 
 /// Install the platform notification-area (system tray) icon bound to a GPUI `Window`.
 pub fn install_for_window(
     window: &gpui_kit::Window,
     options: TrayOptions,
 ) -> Result<TrayHandle, TrayError> {
-    let raw = HasWindowHandle::window_handle(window)
-        .map_err(|err| TrayError::WindowCreate(err.to_string()))?
-        .as_raw();
-    match raw {
-        RawWindowHandle::Win32(handle) => {
-            install_with_handle(WindowHandle::from_raw(handle.hwnd.get()), options)
-        }
-        _ => Err(TrayError::WindowCreate(
-            "system tray is not supported on this window backend".to_owned(),
-        )),
-    }
+    let handle = gpui_window_handle(window).map_err(TrayError::WindowCreate)?;
+    install_with_handle(handle, options)
+}
+
+/// Toggle `WS_EX_TOPMOST` (on Windows) for a GPUI window (used by floating HDMI preview).
+pub fn set_window_topmost(window: &gpui_kit::Window, topmost: bool) -> Result<(), String> {
+    let handle = gpui_window_handle(window)?;
+    set_topmost(handle, topmost)
 }
 
 /// High-level visual state of the tray indicator.

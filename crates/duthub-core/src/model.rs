@@ -281,11 +281,10 @@ pub struct PromptRule {
 }
 
 impl PromptRule {
-    pub const USER_HOST_PATTERN: &str = r"[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+";
+    pub const USER_HOST_PATTERN: &str = r"^(?:\([^)\s]+\)[ \t]+)?\[?(?P<highlight>[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+)(?::[~/][^\s\]$#]*\]?[ \t]*|:[^\s\]$#]+\]?|[ \t]+[^\s\]$#]+\][ \t]*|\]?)[$#](?:\s|$)";
     pub(crate) const OLD_ANDROID_HOST_PATTERN: &str = r"^[0-9]+\|[A-Za-z0-9_.-]+";
-    pub const ANDROID_HOST_PATTERN: &str =
-        r"^(?P<highlight>(?:[0-9]+\|)?[A-Za-z0-9_.-]+):[~/][^\s$#]*[ \t]*[$#](?:\s|$)";
-    pub const PATH_PATTERN: &str = r":[~/][^\s$#]*";
+    pub const ANDROID_HOST_PATTERN: &str = r"^(?P<highlight>(?:[0-9]+\|)?[A-Za-z0-9_.-]+):(?:~[^\s$#]*|/(?:[^/\s$#][^\s$#]*)?)[ \t]*[$#](?:\s|$)";
+    pub const PATH_PATTERN: &str = r"^(?:\([^)\s]+\)[ \t]+)?\[?(?:[A-Za-z0-9_.-]+@|[0-9]+\|)?[A-Za-z0-9_.-]+(?P<highlight>:(?:~[^\s\]$#]*|/(?:[^/\s\]$#][^\s\]$#]*)?))\]?[ \t]*[$#](?:\s|$)";
     pub const SUFFIX_PATTERN: &str = r"[$#]\s*$";
 }
 
@@ -302,11 +301,12 @@ impl Default for PromptRule {
 
 /// Built-in prompt highlight rules, modelled on sermcp's semantic overlay:
 /// `user@host` green, Android `status|host` green, the prompt path blue and the
-/// trailing `$`/`#` sigil near-white. The rule engine is the plain `regex`
-/// crate (no look-around), so the path rule includes the colon and the sigil
-/// rule anchors at the end of the row. Callers seed these only when the user
-/// has no rules configured; every entry stays editable, disableable and
-/// deletable like a hand-written one.
+/// trailing `$`/`#` sigil near-white. Host and path rules anchor at row start
+/// (`^`) and highlight only the `(?P<highlight>...)` capture group while staying
+/// within the linear-time non-backtracking regex subset so ordinary output
+/// containing `@`, `:/`, or URLs is not miscolored; the suffix rule anchors at
+/// row end. Callers seed these only when the user has no rules configured; every
+/// entry stays editable, disableable and deletable like a hand-written one.
 #[must_use]
 pub fn default_highlight_rules() -> Vec<PromptRule> {
     vec![
@@ -1021,6 +1021,12 @@ pub const DEFAULT_BOOT_SIMILARITY: u8 =
         Ok(percent @ 1..=100) => percent,
         _ => panic!("Default boot similarity must be an integer between 1 and 100"),
     };
+
+/// Client RPC timeout for `boot_learn.start` in seconds.
+///
+/// Covers three reboot cycles (power-off drain, quiet wait, and full boot
+/// capture window) plus relay I/O and persistence headroom.
+pub const BOOT_LEARN_RPC_TIMEOUT_SECS: u64 = 240;
 
 fn default_baud() -> u32 {
     115_200

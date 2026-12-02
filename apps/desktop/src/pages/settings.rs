@@ -1,0 +1,1576 @@
+//! General Settings page matching `legacy`:
+//! Appearance & language, terminal font, workspace dir & storage quota, quick commands CRUD,
+//! MCP Access (LAN `0.0.0.0` + real server LAN IP, Bearer credential grant matrix, `.mcp.json` &
+//! `SKILL.md` export), A2A global & peer management, Global Alerts suppression, and Config Import/Export.
+
+use duthub_core::agent_access::{AgentCredential, AgentListener, DutAction, DutGrant};
+use duthub_core::alerts::AlertSource;
+use duthub_core::model::{A2aConfig, A2aPeer, QuickCommand};
+use gpui_kit::component::WindowExt;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    AppContext, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
+};
+
+use crate::components::{
+    BtnVariant, btn, chip, copy_text, field, icon_btn, panel_head, subtle, toggle,
+};
+use crate::i18n::{self, Lang};
+use crate::inputs::In;
+use crate::theme::{MONO_FONT, Palette};
+use crate::workbench::Workbench;
+
+use super::{
+    alert_source_label_key, config_block, detected_lan_ip, listener_endpoint_label, setting_row,
+    settings_panel, settings_panel_with_header,
+};
+
+const FONT_FAMILIES: &[(&str, Option<&str>)] = &[
+    ("Default", None),
+    ("Cascadia Mono", Some("Cascadia Mono")),
+    ("JetBrains Mono", Some("JetBrains Mono")),
+    ("Consolas", Some("Consolas")),
+];
+
+const GRANT_ACTIONS: [(DutAction, &str); 8] = [
+    (DutAction::Read, "agentAccessGrantRead"),
+    (DutAction::Capture, "agentAccessGrantCapture"),
+    (DutAction::SerialWrite, "agentAccessGrantSerialWrite"),
+    (DutAction::Reset, "agentAccessGrantReset"),
+    (DutAction::Power, "agentAccessGrantPower"),
+    (DutAction::Relay, "agentAccessGrantRelay"),
+    (DutAction::Adb, "agentAccessGrantAdb"),
+    (DutAction::Flash, "agentAccessGrantFlash"),
+];
+
+/// Render the full General Settings page (`ConfigPage::Settings` parity).
+pub fn render_settings(
+    w: &mut Workbench,
+    p: &'static Palette,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .min_h_0()
+        .max_w(px(980.))
+        .mx_auto()
+        .w_full()
+        .pb(px(24.))
+        .child(
+            div().pb(px(10.)).child(
+                div()
+                    .text_size(px(21.))
+                    .font_weight(FontWeight(650.0))
+                    .text_color(p.text)
+                    .child(i18n::label("settings")),
+            ),
+        )
+        .child(appearance_panel(w, p, cx))
+        .child(terminal_font_panel(w, p, cx))
+        .child(workspace_dir_panel(w, p, window, cx))
+        .child(commands_panel(w, p, window, cx))
+        .child(agent_access_panel(w, p, window, cx))
+        .child(a2a_panel(w, p, window, cx))
+        .child(global_alerts_panel(w, p, cx))
+        .child(config_files_panel(w, p, window, cx))
+}
+
+fn appearance_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Workbench>) -> Div {
+    let lang_options = vec![
+        ("System".to_owned(), 0),
+        ("简体中文".to_owned(), 1),
+        ("English".to_owned(), 2),
+    ];
+    let lang_idx = match w.settings.appearance.language.as_str() {
+        "zh-CN" => 1,
+        "en-US" => 2,
+        _ => 0,
+    };
+    let lang_select = w.settings_select_field(
+        "set-lang-select",
+        lang_options[lang_idx].0.clone(),
+        lang_options,
+        Some(lang_idx),
+        std::sync::Arc::new(|this, idx, _, cx| {
+            let setting = match idx {
+                1 => "zh-CN",
+                2 => "en-US",
+                _ => "system",
+            };
+            let resolved = Lang::from_setting(setting);
+            resolved.activate();
+            this.lang = resolved;
+            let mut next = this.settings.clone();
+            setting.clone_into(&mut next.appearance.language);
+            this.persist_settings(next);
+            cx.notify();
+        }),
+        p,
+        cx,
+    );
+
+    let theme_options = vec![
+        (i18n::label("themeDark").to_owned(), 0),
+        (i18n::label("themeLight").to_owned(), 1),
+    ];
+    let theme_idx = usize::from(matches!(w.theme_mode, crate::theme::ThemeMode::Light));
+    let theme_select = w.settings_select_field(
+        "set-theme-select",
+        theme_options[theme_idx].0.clone(),
+        theme_options,
+        Some(theme_idx),
+        std::sync::Arc::new(|this, idx, _, cx| {
+            let new_theme = if idx == 1 { "light" } else { "dark" };
+            let mut next = this.settings.clone();
+            new_theme.clone_into(&mut next.appearance.theme);
+            this.theme_mode = crate::theme::ThemeMode::from_setting(new_theme);
+            this.sync_brand_theme(cx);
+            this.persist_settings(next);
+            cx.notify();
+        }),
+        p,
+        cx,
+    );
+
+    let show_cmd = toggle("set-show-cmd-bar", w.settings.terminal.show_command_bar, p).on_click(
+        cx.listener(|this, _, _, cx| {
+            this.toggle_show_command_bar();
+            cx.notify();
+        }),
+    );
+
+    let tray_alerts = toggle(
+        "set-taskbar-alerts",
+        !w.settings.alerts.mute_taskbar_alerts,
+        p,
+    )
+    .on_click(cx.listener(|this, _, _, cx| {
+        this.toggle_taskbar_alerts();
+        cx.notify();
+    }));
+
+    let body = div()
+        .child(setting_row(
+            i18n::label("language"),
+            i18n::label("languageDesc"),
+            div().w(px(160.)).child(lang_select),
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("theme"),
+            i18n::label("themeDesc"),
+            div().w(px(160.)).child(theme_select),
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("showCustomCommands"),
+            i18n::label("showCustomCommandsDesc"),
+            show_cmd,
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("taskbarAlerts"),
+            i18n::label("taskbarAlertsDesc"),
+            tray_alerts,
+            p,
+        ));
+    settings_panel(
+        "settings",
+        i18n::label("displayAndInteraction"),
+        None,
+        body,
+        p,
+    )
+}
+
+fn terminal_font_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Workbench>) -> Div {
+    let current = w.settings.terminal.font_family.as_deref();
+    let idx = FONT_FAMILIES
+        .iter()
+        .position(|(_, fam)| *fam == current)
+        .unwrap_or(0);
+    let font_select = w.settings_select_field(
+        "set-font-family",
+        FONT_FAMILIES[idx].0.to_owned(),
+        FONT_FAMILIES
+            .iter()
+            .enumerate()
+            .map(|(i, (name, _))| ((*name).to_owned(), i))
+            .collect(),
+        Some(idx),
+        std::sync::Arc::new(|this, choice, _, cx| {
+            let mut next = this.settings.clone();
+            next.terminal.font_family = FONT_FAMILIES
+                .get(choice)
+                .and_then(|(_, fam)| (*fam).map(str::to_owned));
+            this.persist_settings(next);
+            cx.notify();
+        }),
+        p,
+        cx,
+    );
+    let font_size = w.effective_font_size();
+
+    let size_ctrl = div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child(
+            btn("set-font-dec", "-", BtnVariant::Tiny, p).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.adjust_font_size(-0.5);
+                    cx.notify();
+                },
+            )),
+        )
+        .child(
+            div()
+                .px(px(8.))
+                .text_xs()
+                .font_family(MONO_FONT)
+                .text_color(p.text)
+                .child(format!("{font_size:.1} px")),
+        )
+        .child(
+            btn("set-font-inc", "+", BtnVariant::Tiny, p).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.adjust_font_size(0.5);
+                    cx.notify();
+                },
+            )),
+        )
+        .child(
+            btn(
+                "set-font-reset",
+                i18n::label("restoreDefault"),
+                BtnVariant::Tiny,
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.reset_font_size();
+                cx.notify();
+            })),
+        );
+
+    let body = div()
+        .child(setting_row(
+            i18n::label("fontFamilyLabel"),
+            i18n::label("fontFamilyDesc"),
+            div().w(px(180.)).child(font_select),
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("fontSizeLabel"),
+            i18n::label("fontSizeDesc"),
+            size_ctrl,
+            p,
+        ));
+    settings_panel("terminal", i18n::label("terminalFont"), None, body, p)
+}
+
+fn workspace_dir_panel(
+    w: &mut Workbench,
+    p: &'static Palette,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let dir_val = w.settings_input_value(In::WorkDir);
+    let dir_field = w.settings_text_field(
+        In::WorkDir,
+        &dir_val,
+        &w.core.local_workdir().display().to_string(),
+        true,
+        p,
+        window,
+        cx,
+    );
+    let gib_val = w.settings_input_value(In::DutStorageGib);
+    let gib_field = w.settings_text_field(In::DutStorageGib, &gib_val, "10", true, p, window, cx);
+
+    let body = div()
+        .child(setting_row(
+            i18n::label("workspaceDirTitle"),
+            i18n::label("workspaceDirHint"),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(div().w(px(280.)).child(dir_field))
+                .child(
+                    btn(
+                        "save-work-dir",
+                        i18n::label("save"),
+                        BtnVariant::TinyPrimary,
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let val = this.settings_input_value(In::WorkDir).trim().to_owned();
+                        let mut next = this.settings.clone();
+                        next.workspace_dir = (!val.is_empty()).then_some(val);
+                        this.persist_settings(next);
+                        this.form.drafts.remove(&In::WorkDir);
+                        this.status_toast = Some(i18n::label("saved").to_owned());
+                        cx.notify();
+                    })),
+                ),
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("dutStorageGibTitle"),
+            i18n::label("dutStorageGibHint"),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(div().w(px(100.)).child(gib_field))
+                .child(
+                    btn("save-storage-gib", i18n::label("save"), BtnVariant::Tiny, p).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            let raw = this.settings_input_value(In::DutStorageGib);
+                            let mut next = this.settings.clone();
+                            if raw.trim().is_empty() {
+                                next.dut_storage_gib = None;
+                            } else if let Ok(v) = raw.trim().parse::<u32>()
+                                && v > 0
+                            {
+                                next.dut_storage_gib = Some(v);
+                            } else {
+                                this.status_toast =
+                                    Some("Storage quota must be > 0 GiB".to_owned());
+                                cx.notify();
+                                return;
+                            }
+                            this.persist_settings(next);
+                            this.form.drafts.remove(&In::DutStorageGib);
+                            this.status_toast = Some(i18n::label("saved").to_owned());
+                            cx.notify();
+                        }),
+                    ),
+                ),
+            p,
+        ));
+    settings_panel("folder", i18n::label("workspaceDirTitle"), None, body, p)
+}
+
+fn commands_panel(
+    w: &mut Workbench,
+    p: &'static Palette,
+    _window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let mut body = div().flex().flex_col();
+    for (index, command) in w.settings.commands.iter().enumerate() {
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .py(px(9.))
+                .px(px(11.))
+                .mb(px(8.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(p.border)
+                .bg(p.bg)
+                .child(
+                    div()
+                        .min_w(px(105.))
+                        .font_weight(FontWeight(600.0))
+                        .text_size(px(12.))
+                        .text_color(p.text)
+                        .child(SharedString::from(command.name.clone())),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.))
+                        .font_family(MONO_FONT)
+                        .text_color(p.accent)
+                        .overflow_hidden()
+                        .child(SharedString::from(command.value.clone())),
+                )
+                .child(
+                    icon_btn(SharedString::from(format!("cmd-del-{index}")), "trash", p).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = this.settings.clone();
+                            if index < next.commands.len() {
+                                next.commands.remove(index);
+                                this.persist_settings(next);
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                ),
+        );
+    }
+
+    let add = btn(
+        "add-command",
+        i18n::label("addCommand"),
+        BtnVariant::Tiny,
+        p,
+    )
+    .on_click(cx.listener(move |_this, _, window, cx| {
+        let name_s = cx.new(|cx| InputState::new(window, cx).placeholder("dmesg"));
+        let val_s = cx.new(|cx| InputState::new(window, cx).placeholder("dmesg | tail -n 50"));
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let v = view.clone();
+            let ns = name_s.clone();
+            let vs = val_s.clone();
+            dialog.width(px(420.)).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(i18n::label("addCommand")),
+                    )
+                    .child(field(
+                        i18n::label("commandName"),
+                        Input::new(&ns).w_full(),
+                        None,
+                        p,
+                    ))
+                    .child(field(
+                        i18n::label("commandValue"),
+                        Input::new(&vs).w_full(),
+                        None,
+                        p,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .pt(px(4.))
+                            .child(
+                                Button::new("cmd-dlg-cancel")
+                                    .label(i18n::label("cancel"))
+                                    .on_click(|_, w, c| w.close_dialog(c)),
+                            )
+                            .child(
+                                Button::new("cmd-dlg-save")
+                                    .primary()
+                                    .label(i18n::label("save"))
+                                    .on_click(move |_, w, c| {
+                                        let name = ns.read(c).value().trim().to_owned();
+                                        let value = vs.read(c).value().to_string();
+                                        w.close_dialog(c);
+                                        let _ = v.update(c, |this, c| {
+                                            if !name.is_empty() && !value.trim().is_empty() {
+                                                let mut next = this.settings.clone();
+                                                next.commands.push(QuickCommand {
+                                                    name,
+                                                    value,
+                                                    icon: String::new(),
+                                                });
+                                                this.persist_settings(next);
+                                            }
+                                            c.notify();
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+        });
+    }));
+
+    let header =
+        panel_head("bolt", i18n::label("customCommands"), p).child(div().flex_none().child(add));
+    settings_panel_with_header(header, body, p)
+}
+
+fn agent_access_panel(
+    w: &mut Workbench,
+    p: &'static Palette,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let access = w.settings.agent_access.clone();
+    let lan_ip = if access.lan_access && access.enabled {
+        detected_lan_ip(w)
+    } else {
+        None
+    };
+    let port_val = w.settings_input_value(In::AgentAccessPort);
+    let ttl_val = w.settings_input_value(In::AgentAccessTtl);
+    let extra_port = w.settings_input_value(In::AgentAccessExtraPort);
+    let cred_name = w.settings_input_value(In::AgentAccessCredName);
+
+    let port_field =
+        w.settings_text_field(In::AgentAccessPort, &port_val, "8797", true, p, window, cx);
+    let ttl_field = w.settings_text_field(In::AgentAccessTtl, &ttl_val, "120", true, p, window, cx);
+    let extra_field = w.settings_text_field(
+        In::AgentAccessExtraPort,
+        &extra_port,
+        "8788",
+        true,
+        p,
+        window,
+        cx,
+    );
+    let cred_field = w.settings_text_field(
+        In::AgentAccessCredName,
+        &cred_name,
+        i18n::label("agentAccessCredNamePlaceholder"),
+        false,
+        p,
+        window,
+        cx,
+    );
+
+    let generic_listeners: Vec<&AgentListener> = access
+        .listeners
+        .iter()
+        .filter(|l| l.dut_id.is_none())
+        .collect();
+    let endpoints: Vec<(Option<String>, u16)> = std::iter::once((None, access.http_port))
+        .chain(
+            generic_listeners
+                .iter()
+                .map(|l| (Some(l.id.clone()), l.port)),
+        )
+        .collect();
+    let selected_idx = endpoints
+        .iter()
+        .position(|(id, _)| *id == w.settings_ui.agent_credential_listener)
+        .unwrap_or(0);
+    let listener_options: Vec<(String, usize)> = endpoints
+        .iter()
+        .enumerate()
+        .map(|(i, (_, port))| (listener_endpoint_label(*port, lan_ip.as_deref()), i))
+        .collect();
+    let endpoint_ids: Vec<Option<String>> = endpoints.iter().map(|(id, _)| id.clone()).collect();
+    let listener_select = w.settings_select_field(
+        "aa-credential-listener",
+        listener_endpoint_label(endpoints[selected_idx].1, lan_ip.as_deref()),
+        listener_options,
+        Some(selected_idx),
+        std::sync::Arc::new(move |this, idx, _, cx| {
+            if let Some(id) = endpoint_ids.get(idx) {
+                this.settings_ui.agent_credential_listener.clone_from(id);
+            }
+            cx.notify();
+        }),
+        p,
+        cx,
+    );
+
+    let mut body = div().flex().flex_col();
+    body = body
+        .child(setting_row(
+            i18n::label("agentAccessAuthSwitch"),
+            "",
+            toggle("aa-auth-enabled", access.enabled, p).on_click(cx.listener(
+                |this, checked: &bool, _, cx| {
+                    if !*checked && this.settings.agent_access.lan_access {
+                        this.status_toast = Some(i18n::label("mcpAuthRequiredForLan").to_owned());
+                        cx.notify();
+                        return;
+                    }
+                    let mut next = this.settings.clone();
+                    next.agent_access.enabled = *checked;
+                    this.persist_settings(next);
+                    this.refresh_mcp();
+                    cx.notify();
+                },
+            )),
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("mcpLanAccess"),
+            "",
+            toggle("aa-lan-access", access.lan_access, p).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.toggle_lan_access();
+                    this.refresh_mcp();
+                    cx.notify();
+                },
+            )),
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("mcpExperimentalFiles"),
+            "",
+            toggle("aa-experimental-files", access.experimental_file_uploads, p).on_click(
+                cx.listener(|this, checked: &bool, _, cx| {
+                    let mut next = this.settings.clone();
+                    next.agent_access.experimental_file_uploads = *checked;
+                    this.persist_settings(next);
+                    this.refresh_mcp();
+                    cx.notify();
+                }),
+            ),
+            p,
+        ));
+
+    if access.lan_access {
+        let lan_url = lan_ip.as_deref().map_or_else(
+            || i18n::label("mcpLanNoIp").to_owned(),
+            |ip| {
+                format!(
+                    "{} http://{ip}:{}/mcp",
+                    i18n::label("mcpLanAddress"),
+                    access.http_port
+                )
+            },
+        );
+        body = body
+            .child(subtle(&lan_url, p).text_color(p.warn))
+            .child(subtle(i18n::label("mcpLanPlaintextWarning"), p).text_color(p.warn));
+    }
+
+    body = body.child(
+        aa_section(i18n::label("agentAccessListenLeaseSection"), p)
+            .child(field(
+                i18n::label("agentAccessHttpPort"),
+                port_field,
+                None,
+                p,
+            ))
+            .child(field(
+                i18n::label("agentAccessLeaseTtl"),
+                ttl_field,
+                Some(i18n::label("agentAccessLeaseTtlHint")),
+                p,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .py(px(6.))
+                    .child(
+                        btn(
+                            "aa-save",
+                            i18n::label("agentAccessSave"),
+                            BtnVariant::TinyPrimary,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save_agent_access_listen();
+                            cx.notify();
+                        })),
+                    )
+                    .child(subtle(i18n::label("agentAccessSaveHint"), p)),
+            )
+            .child(field(
+                i18n::label("mcpExtraPort"),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().child(extra_field))
+                    .child(
+                        btn(
+                            "aa-add-listener",
+                            i18n::label("mcpAddListener"),
+                            BtnVariant::Tiny,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Ok(port) = this
+                                .settings_input_value(In::AgentAccessExtraPort)
+                                .trim()
+                                .parse::<u16>()
+                                && port > 0
+                            {
+                                let mut next = this.settings.clone();
+                                next.agent_access.listeners.push(AgentListener {
+                                    id: format!(
+                                        "mcp-{}",
+                                        &uuid::Uuid::new_v4().simple().to_string()[..6]
+                                    ),
+                                    port,
+                                    dut_id: None,
+                                });
+                                this.persist_settings(next);
+                                this.form.drafts.remove(&In::AgentAccessExtraPort);
+                                this.refresh_mcp();
+                            }
+                            cx.notify();
+                        })),
+                    ),
+                Some(i18n::label("mcpListenerRestart")),
+                p,
+            ))
+            .children(generic_listeners.iter().map(|listener| {
+                let id = listener.id.clone();
+                setting_row(
+                    &listener_endpoint_label(listener.port, lan_ip.as_deref()),
+                    "MCP",
+                    icon_btn(format!("aa-remove-listener-{id}"), "trash", p).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            let mut next = this.settings.clone();
+                            next.agent_access.listeners.retain(|l| l.id != id);
+                            this.persist_settings(next);
+                            this.refresh_mcp();
+                            cx.notify();
+                        },
+                    )),
+                    p,
+                )
+            })),
+    );
+
+    if let Some(status) = &w.mcp_status {
+        let bound_ports: Vec<String> = status
+            .listeners
+            .iter()
+            .filter(|l| l.running)
+            .map(|l| listener_endpoint_label(l.port, lan_ip.as_deref()))
+            .collect();
+        if !bound_ports.is_empty() {
+            body = body.child(subtle(
+                &i18n::message(
+                    "agentAccessActualListening",
+                    &[("endpoint", &bound_ports.join(", "))],
+                ),
+                p,
+            ));
+        }
+        for l in &status.listeners {
+            if let Some(err) = &l.error {
+                body = body.child(
+                    subtle(
+                        &i18n::message(
+                            "mcpBindFailure",
+                            &[("port", &l.port.to_string()), ("reason", err)],
+                        ),
+                        p,
+                    )
+                    .text_color(p.red),
+                );
+            }
+        }
+    }
+
+    if let Some(export) = &w.mcp_export {
+        body = body.child(config_block(
+            "settings-mcp-json",
+            Some(".mcp.json"),
+            &export.config_json,
+            i18n::label("mcpCopyClientConfig"),
+            i18n::label("addressCopied"),
+            p,
+            cx,
+        ));
+    }
+
+    body = body.child(div().pt(px(4.)).child(
+        btn("settings-mcp-export-skill", "SKILL.md", BtnVariant::Tiny, p).on_click(cx.listener(
+            |this, _, _, cx| {
+                if let Ok(md) = this.core.mcp_export_skill(None) {
+                    copy_text(cx, &md);
+                    this.status_toast = Some("Copied SKILL.md".to_owned());
+                }
+                cx.notify();
+            },
+        )),
+    ));
+
+    let duts_list: Vec<(String, String)> = w
+        .duts
+        .iter()
+        .map(|d| (d.id.clone(), d.name.clone()))
+        .collect();
+    body = body.child(
+        aa_section(i18n::label("agentAccessCredentialsSection"), p)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.))
+                    .py(px(6.))
+                    .child(div().w(px(220.)).child(cred_field))
+                    .child(div().min_w(px(160.)).child(listener_select))
+                    .child(
+                        btn(
+                            "aa-add-cred",
+                            i18n::label("agentAccessGenerateAdd"),
+                            BtnVariant::TinyPrimary,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.create_agent_credential(cx);
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .children(
+                access
+                    .agents
+                    .iter()
+                    .filter(|cred| {
+                        cred.listener_id.as_deref().is_none_or(|id| {
+                            access
+                                .listeners
+                                .iter()
+                                .find(|l| l.id == id)
+                                .is_none_or(|l| l.dut_id.is_none())
+                        })
+                    })
+                    .map(|cred| {
+                        let endpoint = match cred.listener_id.as_deref() {
+                            None => Some(access.http_port),
+                            Some(id) => {
+                                access.listeners.iter().find(|l| l.id == id).map(|l| l.port)
+                            }
+                        }
+                        .map(|port| listener_endpoint_label(port, lan_ip.as_deref()));
+                        aa_credential_card(cred, endpoint, &duts_list, p, cx)
+                    }),
+            ),
+    );
+
+    settings_panel(
+        "shield",
+        i18n::label("agentAccessTitle"),
+        Some("settings.json · agentAccess"),
+        body,
+        p,
+    )
+}
+
+fn aa_section(title: &str, p: &'static Palette) -> Div {
+    div().pt(px(14.)).pb(px(4.)).child(
+        div()
+            .text_size(px(12.))
+            .font_weight(FontWeight(600.0))
+            .text_color(p.text)
+            .child(SharedString::from(title.to_owned())),
+    )
+}
+
+fn grant_check(id: impl Into<SharedString>, checked: bool, p: &'static Palette) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .size(px(16.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(if checked { p.accent } else { p.border })
+        .bg(if checked { p.accent } else { p.bg })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(p.accent_contrast)
+        .text_size(px(11.))
+        .cursor_pointer()
+        .hover(|s| s.border_color(p.accent))
+        .when(checked, |el| el.child("✓"))
+}
+
+fn aa_credential_card(
+    cred: &AgentCredential,
+    endpoint: Option<String>,
+    duts_list: &[(String, String)],
+    p: &'static Palette,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let cred_id = cred.id.clone();
+    let token = cred.token.clone();
+    let mut card = div()
+        .mt(px(8.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(p.line)
+        .bg(p.surface)
+        .px(px(12.))
+        .py(px(10.))
+        .flex()
+        .flex_col()
+        .gap(px(6.));
+
+    let toggle_cred = cred.clone();
+    let rotate_id = cred_id.clone();
+    let revoke_id = cred_id.clone();
+    let copy_token = token.clone();
+    card = card.child(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight(600.0))
+                    .text_color(p.text)
+                    .child(SharedString::from(cred.agent_name.clone())),
+            )
+            .child(subtle(
+                &endpoint.unwrap_or_else(|| i18n::label("mcpListenerUnavailable").to_owned()),
+                p,
+            ))
+            .child(
+                chip(
+                    format!("aa-cred-toggle-{cred_id}"),
+                    i18n::label(if cred.enabled {
+                        "agentAccessEnabled"
+                    } else {
+                        "agentAccessDisabled"
+                    }),
+                    p,
+                )
+                .when(cred.enabled, |el| el.text_color(p.accent))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let mut updated = toggle_cred.clone();
+                    updated.enabled = !updated.enabled;
+                    let _ = this.core.mcp_credential_upsert(&updated);
+                    this.refresh_config();
+                    this.refresh_mcp();
+                    cx.notify();
+                })),
+            )
+            .child(div().flex_1())
+            .child(
+                chip(
+                    format!("aa-cred-copy-{cred_id}"),
+                    i18n::label("mcpCopyToken"),
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    copy_text(cx, &copy_token);
+                    this.status_toast = Some(i18n::label("tokenCopied").to_owned());
+                    cx.notify();
+                })),
+            )
+            .child(
+                chip(
+                    format!("aa-cred-rotate-{cred_id}"),
+                    i18n::label("mcpRegenerateToken"),
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Ok(tok) = this.core.mcp_credential_rotate(&rotate_id) {
+                        copy_text(cx, &tok);
+                        this.refresh_config();
+                        this.refresh_mcp();
+                        this.status_toast = Some(i18n::label("tokenCopied").to_owned());
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                chip(
+                    format!("aa-cred-revoke-{cred_id}"),
+                    i18n::label("agentAccessRevoke"),
+                    p,
+                )
+                .text_color(p.red)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let _ = this.core.mcp_credential_delete(&revoke_id);
+                    this.refresh_config();
+                    this.refresh_mcp();
+                    cx.notify();
+                })),
+            ),
+    );
+
+    if !token.is_empty() {
+        let masked = if token.len() > 10 {
+            format!("{}...{}", &token[..6], &token[token.len() - 4..])
+        } else {
+            "••••••••".to_owned()
+        };
+        card = card.child(
+            div()
+                .text_size(px(11.))
+                .font_family(MONO_FONT)
+                .text_color(p.muted)
+                .child(SharedString::from(masked)),
+        );
+    }
+
+    if duts_list.is_empty() {
+        card = card.child(subtle(i18n::label("agentAccessNoSavedDuts"), p));
+    } else {
+        let mut matrix = div().flex().flex_col().mt(px(2.));
+        let mut header = div().flex().items_center().gap(px(4.)).py(px(2.));
+        header = header.child(
+            div()
+                .w(px(110.))
+                .flex_none()
+                .text_size(px(10.5))
+                .text_color(p.faint)
+                .child(i18n::label("agentAccessDutActionHeader")),
+        );
+        for (_, label_key) in GRANT_ACTIONS {
+            header = header.child(
+                div()
+                    .w(px(56.))
+                    .flex_none()
+                    .text_size(px(10.5))
+                    .text_color(p.faint)
+                    .child(i18n::label(label_key)),
+            );
+        }
+        matrix = matrix.child(header);
+        for (dut_id, dut_name) in duts_list {
+            let mut row = div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .py(px(3.))
+                .border_t_1()
+                .border_color(p.line);
+            row = row.child(
+                div()
+                    .w(px(110.))
+                    .flex_none()
+                    .text_size(px(11.5))
+                    .text_color(p.text)
+                    .child(SharedString::from(dut_name.clone())),
+            );
+            let granted = |action: DutAction| {
+                cred.grants
+                    .iter()
+                    .find(|g| g.dut_id == *dut_id)
+                    .is_some_and(|g| g.actions.contains(&action))
+            };
+            for (action, _) in GRANT_ACTIONS {
+                let updated = cred.clone();
+                let target_dut = dut_id.clone();
+                row = row.child(
+                    div().w(px(56.)).flex_none().flex().justify_center().child(
+                        grant_check(
+                            format!("aa-g-{}-{}-{}", cred_id, dut_id, action.as_str()),
+                            granted(action),
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let mut next_cred = updated.clone();
+                            toggle_grant_action(&mut next_cred, &target_dut, action);
+                            let _ = this.core.mcp_credential_upsert(&next_cred);
+                            this.refresh_config();
+                            this.refresh_mcp();
+                            cx.notify();
+                        })),
+                    ),
+                );
+            }
+            matrix = matrix.child(row);
+        }
+        card = card.child(matrix);
+    }
+
+    card
+}
+
+fn toggle_grant_action(cred: &mut AgentCredential, dut_id: &str, action: DutAction) {
+    if let Some(grant) = cred.grants.iter_mut().find(|g| g.dut_id == dut_id) {
+        if let Some(pos) = grant.actions.iter().position(|a| *a == action) {
+            grant.actions.remove(pos);
+        } else {
+            grant.actions.push(action);
+        }
+        if grant.actions.is_empty() {
+            cred.grants.retain(|g| g.dut_id != dut_id);
+        }
+    } else {
+        cred.grants.push(DutGrant {
+            dut_id: dut_id.to_owned(),
+            actions: vec![action],
+        });
+    }
+}
+
+fn a2a_panel(
+    w: &mut Workbench,
+    p: &'static Palette,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let a2a = w.settings.a2a.clone().unwrap_or_default();
+    let name_val = w.settings_input_value(In::A2aName);
+    let port_val = w.settings_input_value(In::A2aPort);
+    let name_field =
+        w.settings_text_field(In::A2aName, &name_val, "Duthub Agent", false, p, window, cx);
+    let port_field = w.settings_text_field(In::A2aPort, &port_val, "8790", true, p, window, cx);
+
+    let mut body = div().flex().flex_col();
+    let enabled_duts: Vec<(String, u16)> = w
+        .duts
+        .iter()
+        .filter(|d| d.a2a.enabled)
+        .map(|d| (d.name.clone(), d.a2a.port))
+        .collect();
+    if enabled_duts.is_empty() {
+        body = body.child(subtle(i18n::label("a2aNoDutEndpoints"), p));
+    } else {
+        for (name, port) in enabled_duts {
+            body = body.child(subtle(&format!("{name} · :{port}"), p));
+        }
+    }
+
+    body = body
+        .child(
+            div()
+                .mt(px(10.))
+                .text_size(px(12.5))
+                .text_color(p.text)
+                .child(i18n::label("a2aGlobalDeprecated")),
+        )
+        .child(
+            div()
+                .grid()
+                .grid_cols(2)
+                .gap(px(14.))
+                .mt(px(8.))
+                .child(field(i18n::label("a2aAgentName"), name_field, None, p))
+                .child(field(i18n::label("a2aPort"), port_field, None, p)),
+        )
+        .child(
+            div().flex().items_center().gap(px(8.)).pt(px(6.)).child(
+                btn(
+                    "a2a-save",
+                    i18n::label("saveConfig"),
+                    BtnVariant::TinyPrimary,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let name = this.settings_input_value(In::A2aName).trim().to_owned();
+                    let port = this
+                        .settings_input_value(In::A2aPort)
+                        .trim()
+                        .parse::<u16>()
+                        .unwrap_or(8790);
+                    let mut next = this.settings.clone();
+                    let cfg = next.a2a.get_or_insert_with(A2aConfig::default);
+                    if !name.is_empty() {
+                        cfg.agent_name = name;
+                    }
+                    if port > 0 {
+                        cfg.port = port;
+                    }
+                    this.persist_settings(next);
+                    this.form.drafts.remove(&In::A2aName);
+                    this.form.drafts.remove(&In::A2aPort);
+                    this.status_toast = Some(i18n::label("saved").to_owned());
+                    cx.notify();
+                })),
+            ),
+        );
+
+    let add_peer = btn(
+        "a2a-add-peer",
+        i18n::label("addServer"),
+        BtnVariant::Tiny,
+        p,
+    )
+    .on_click(cx.listener(move |_this, _, window, cx| {
+        let name_s = cx.new(|cx| InputState::new(window, cx).placeholder("Peer Agent"));
+        let url_s = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("http://127.0.0.1:8790/.well-known/agent.json")
+        });
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let v = view.clone();
+            let ns = name_s.clone();
+            let us = url_s.clone();
+            dialog.width(px(440.)).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(i18n::label("peerAgents")),
+                    )
+                    .child(field(
+                        i18n::label("peerName"),
+                        Input::new(&ns).w_full(),
+                        None,
+                        p,
+                    ))
+                    .child(field(
+                        i18n::label("peerCardUrl"),
+                        Input::new(&us).w_full(),
+                        None,
+                        p,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .pt(px(4.))
+                            .child(
+                                Button::new("peer-dlg-cancel")
+                                    .label(i18n::label("cancel"))
+                                    .on_click(|_, w, c| w.close_dialog(c)),
+                            )
+                            .child(
+                                Button::new("peer-dlg-save")
+                                    .primary()
+                                    .label(i18n::label("save"))
+                                    .on_click(move |_, w, c| {
+                                        let name = ns.read(c).value().trim().to_owned();
+                                        let url = us.read(c).value().trim().to_owned();
+                                        w.close_dialog(c);
+                                        let _ = v.update(c, |this, c| {
+                                            if !name.is_empty() && !url.is_empty() {
+                                                let mut next = this.settings.clone();
+                                                let cfg =
+                                                    next.a2a.get_or_insert_with(A2aConfig::default);
+                                                cfg.peers.push(A2aPeer {
+                                                    id: format!(
+                                                        "peer-{}",
+                                                        &uuid::Uuid::new_v4().simple().to_string()
+                                                            [..6]
+                                                    ),
+                                                    name,
+                                                    card_url: url,
+                                                });
+                                                this.persist_settings(next);
+                                            }
+                                            c.notify();
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+        });
+    }));
+
+    body = body.child(
+        div()
+            .border_t_1()
+            .border_color(p.line)
+            .mt(px(14.))
+            .pt(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight(600.0))
+                            .text_color(p.text)
+                            .child(i18n::label("peerAgents")),
+                    )
+                    .child(add_peer),
+            ),
+    );
+
+    for (index, peer) in a2a.peers.iter().enumerate() {
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .py(px(8.))
+                .border_b_1()
+                .border_color(p.line)
+                .child(
+                    div()
+                        .font_weight(FontWeight(600.0))
+                        .text_size(px(12.))
+                        .text_color(p.text)
+                        .child(SharedString::from(peer.name.clone())),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.))
+                        .font_family(MONO_FONT)
+                        .text_color(p.muted)
+                        .overflow_hidden()
+                        .child(SharedString::from(peer.card_url.clone())),
+                )
+                .child(
+                    icon_btn(SharedString::from(format!("peer-del-{index}")), "trash", p).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            let mut next = this.settings.clone();
+                            if let Some(cfg) = next.a2a.as_mut()
+                                && index < cfg.peers.len()
+                            {
+                                cfg.peers.remove(index);
+                                this.persist_settings(next);
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                ),
+        );
+    }
+
+    settings_panel(
+        "network",
+        i18n::label("agentCollaboration"),
+        Some("A2A 1.0 · Agent Card"),
+        body,
+        p,
+    )
+}
+
+fn global_alerts_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Workbench>) -> Div {
+    let suppressed = w.settings.alerts.suppressed_sources.clone();
+    let available: Vec<AlertSource> = AlertSource::all()
+        .iter()
+        .copied()
+        .filter(|src| !suppressed.iter().any(|k| k == src.key()))
+        .collect();
+
+    let add_ctrl: gpui_kit::AnyElement = if available.is_empty() {
+        subtle(i18n::label("allSourcesSuppressed"), p).into_any_element()
+    } else {
+        let options: Vec<(String, usize)> = available
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i18n::label(alert_source_label_key(*s)).to_owned(), i))
+            .collect();
+        div()
+            .w(px(214.))
+            .child(w.settings_select_field(
+                "global-add-suppressed-source",
+                i18n::label("addSuppressedSource").to_owned(),
+                options,
+                None,
+                std::sync::Arc::new(move |this, idx, _, cx| {
+                    if let Some(src) = available.get(idx).copied() {
+                        this.suppress_alert_source_globally(src);
+                        cx.notify();
+                    }
+                }),
+                p,
+                cx,
+            ))
+            .into_any_element()
+    };
+
+    let mut body = div().flex().flex_col().gap(px(8.)).child(setting_row(
+        i18n::label("suppressedSourcesTitle"),
+        "",
+        add_ctrl,
+        p,
+    ));
+
+    if suppressed.is_empty() {
+        body = body.child(subtle(i18n::label("noSuppressedSources"), p));
+    } else {
+        let mut chips = div().flex().flex_wrap().items_center().gap(px(6.));
+        for key in suppressed {
+            let label = AlertSource::from_key(&key).map_or_else(
+                || key.clone(),
+                |src| i18n::label(alert_source_label_key(src)).to_owned(),
+            );
+            let remove_key = key.clone();
+            chips = chips.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .pl(px(9.))
+                    .pr(px(5.))
+                    .py(px(3.))
+                    .rounded(px(7.))
+                    .bg(p.raised)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.text)
+                            .child(SharedString::from(label)),
+                    )
+                    .child(
+                        icon_btn(format!("global-unsuppress-{key}"), "x", p)
+                            .w(px(20.))
+                            .h(px(20.))
+                            .tooltip(i18n::label("removeSuppressedSource"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(src) = AlertSource::from_key(&remove_key) {
+                                    this.unsuppress_alert_source_globally(src);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        body = body.child(chips);
+    }
+
+    settings_panel("alert", i18n::label("alertsTitle"), None, body, p)
+}
+
+fn config_files_panel(
+    w: &mut Workbench,
+    p: &'static Palette,
+    _window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let import_btn = btn("cfg-import-btn", i18n::label("import"), BtnVariant::Tiny, p).on_click(
+        cx.listener(move |this, _, window, cx| {
+            let initial = this.core.config_export().unwrap_or_default();
+            this.settings_ui.import_json_draft.clone_from(&initial);
+            let state = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .rows(12)
+                    .default_value(initial)
+            });
+            let view = cx.entity().downgrade();
+            let s_read = state.clone();
+            window.open_dialog(cx, move |dialog, _, _| {
+                let v = view.clone();
+                let st = s_read.clone();
+                dialog.width(px(560.)).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("settings.json Import"),
+                        )
+                        .child(Textarea::new(&st).w_full())
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(
+                                    Button::new("cfg-import-cancel")
+                                        .label(i18n::label("cancel"))
+                                        .on_click(|_, w, c| w.close_dialog(c)),
+                                )
+                                .child(
+                                    Button::new("cfg-import-apply")
+                                        .primary()
+                                        .label(i18n::label("import"))
+                                        .on_click(move |_, w, c| {
+                                            let json_text = st.read(c).value().to_string();
+                                            w.close_dialog(c);
+                                            let _ = v.update(c, |this, c| {
+                                                match this.core.config_import(&json_text) {
+                                                    Ok(()) => {
+                                                        this.refresh_config();
+                                                        this.refresh_mcp();
+                                                        this.status_toast = Some(
+                                                            "Imported settings.json".to_owned(),
+                                                        );
+                                                    }
+                                                    Err(err) => {
+                                                        this.status_toast =
+                                                            Some(format!("Import failed: {err}"));
+                                                    }
+                                                }
+                                                c.notify();
+                                            });
+                                        }),
+                                ),
+                        ),
+                )
+            });
+        }),
+    );
+
+    let export_btn = btn("cfg-export-btn", i18n::label("export"), BtnVariant::Tiny, p).on_click(
+        cx.listener(|this, _, _, cx| {
+            match this.core.config_export() {
+                Ok(json) => {
+                    copy_text(cx, &json);
+                    this.status_toast = Some("Copied settings.json export to clipboard".to_owned());
+                }
+                Err(err) => {
+                    this.status_toast = Some(format!("Export failed: {err}"));
+                }
+            }
+            cx.notify();
+        }),
+    );
+
+    let body = div()
+        .child(subtle(&w.core.local_config_dir().display().to_string(), p))
+        .child(setting_row(
+            "settings.json",
+            i18n::label("personalSettings"),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(import_btn)
+                .child(export_btn),
+            p,
+        ));
+    settings_panel("code", i18n::label("configFiles"), None, body, p)
+}
+
+impl Workbench {
+    pub(crate) fn save_agent_access_listen(&mut self) {
+        let port = self
+            .settings_input_value(In::AgentAccessPort)
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(self.settings.agent_access.http_port);
+        let ttl = self
+            .settings_input_value(In::AgentAccessTtl)
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(self.settings.agent_access.lease_ttl_secs);
+        let mut next = self.settings.clone();
+        if port > 0 {
+            next.agent_access.http_port = port;
+        }
+        if ttl >= 5 {
+            next.agent_access.lease_ttl_secs = ttl;
+        }
+        self.persist_settings(next);
+        self.form.drafts.remove(&In::AgentAccessPort);
+        self.form.drafts.remove(&In::AgentAccessTtl);
+        self.refresh_mcp();
+        self.status_toast = Some(i18n::label("saved").to_owned());
+    }
+
+    pub(crate) fn create_agent_credential(&mut self, cx: &mut Context<Self>) {
+        let name = self
+            .settings_input_value(In::AgentAccessCredName)
+            .trim()
+            .to_owned();
+        let agent_name = if name.is_empty() {
+            format!("Agent {}", self.settings.agent_access.agents.len() + 1)
+        } else {
+            name
+        };
+        let cred = AgentCredential {
+            id: format!("cred-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+            listener_id: self.settings_ui.agent_credential_listener.clone(),
+            agent_name,
+            token: String::new(),
+            enabled: true,
+            grants: Vec::new(),
+        };
+        match self.core.mcp_credential_upsert(&cred) {
+            Ok(tok) => {
+                if !tok.is_empty() {
+                    copy_text(cx, &tok);
+                }
+                self.form.drafts.remove(&In::AgentAccessCredName);
+                self.refresh_config();
+                self.refresh_mcp();
+                self.status_toast = Some(i18n::label("tokenCopied").to_owned());
+            }
+            Err(err) => {
+                self.status_toast = Some(format!("Credential create failed: {err}"));
+            }
+        }
+    }
+}

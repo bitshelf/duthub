@@ -1,0 +1,1215 @@
+//! Serial terminal viewport, virtualized `uniform_list` rows, mouse selection,
+//! scrollback history paging, `Ctrl+F` find bar, garble banner, context menu,
+//! ANSI key forwarding, and bottom Quick Commands dock.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use duthub_core::ipc::{GarbleLevel, GarbledStats, ScreenSnapshot};
+use gpui_kit::component::Disableable;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    AnyElement, ClipboardItem, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled,
+    Window, anchored, deferred, div, px, uniform_list,
+};
+
+use crate::components::copy_text;
+use crate::find::refresh_find as run_find_refresh;
+use crate::garble_ui::control_percent_text;
+use crate::i18n;
+use crate::icons::icon;
+use crate::inputs::{FormBinding, In, text_field};
+use crate::terminal_selection::{
+    RowHit, SelectionGranularity, TerminalSelection, TextPoint, hit_test_row,
+};
+use crate::terminal_view::{
+    TerminalBuffer, arrow_escape_prefix, prepare_paste_bytes, render_chunk_line_item,
+    render_snapshot_row_item, serial_backspace_byte, serial_enter_bytes, terminal_col_for_x,
+    terminal_grid_for, terminal_row_height, terminal_selection_bg,
+};
+use crate::theme::{self, Palette};
+use crate::workbench::Workbench;
+
+const LIVE_SCROLLBACK_CAP_HINT: usize = 400;
+const GARBLE_BAUD_CHOICES: [u32; 4] = [9_600, 115_200, 921_600, 1_500_000];
+
+fn find_form_binding(scope: Option<String>) -> FormBinding<'static, Workbench> {
+    FormBinding {
+        scope,
+        get_value: &|this, _| this.find.query.clone(),
+        set_value: |this, _, val| {
+            this.find.query = val;
+        },
+        on_focus: |this, _| {
+            this.form.close_dropdown();
+        },
+        on_enter: |this, _, shift, _, _cx| {
+            this.step_terminal_find(shift);
+        },
+        inputs_mut: |this| &mut this.form,
+        inputs_ref: |this| &this.form,
+        scope_for: |this, _| this.terminal_find_scope(),
+    }
+}
+
+impl Workbench {
+    pub(crate) fn terminal_find_scope(&self) -> Option<String> {
+        let dut = self.active_tab_dut.as_deref()?;
+        Some(format!("{}::{dut}", self.core.target().id))
+    }
+
+    pub(crate) fn terminal_font_metrics(&self, window: &Window) -> (SharedString, Pixels, Pixels) {
+        let font_family = self.effective_font_family();
+        let font_size = px(self.effective_font_size());
+        let width_key = (
+            font_family.to_string(),
+            self.effective_font_size().to_bits(),
+        );
+        let cached = self.cell_width_cache.borrow().get(&width_key).copied();
+        let cell_width = cached.unwrap_or_else(|| {
+            let shaped = window.text_system().shape_line(
+                SharedString::from("M"),
+                font_size,
+                &[gpui_kit::TextRun {
+                    len: 1,
+                    font: gpui_kit::font(font_family.to_string()),
+                    color: gpui_kit::Hsla::default(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }],
+                None,
+            );
+            let measured = shaped.width.max(px(6.0));
+            self.cell_width_cache
+                .borrow_mut()
+                .insert(width_key, measured);
+            measured
+        });
+        (font_family, font_size, cell_width)
+    }
+
+    pub(crate) fn close_terminal_find(&mut self) {
+        self.find.close();
+        self.focus_pending = true;
+    }
+
+    pub(crate) fn step_terminal_find(&mut self, previous: bool) {
+        if let Some(row) = self.find.step(previous) {
+            self.terminal_scroll
+                .scroll_to_item(row, gpui_kit::ScrollStrategy::Nearest);
+        }
+    }
+
+    pub(crate) fn refresh_terminal_find(&mut self, cx: &mut Context<Self>) {
+        let dut_id = self.active_tab_dut.clone();
+        let mut find = std::mem::take(&mut self.find);
+        let buf_ref = dut_id.as_deref().and_then(|id| self.terminals.get(id));
+        run_find_refresh(
+            &mut find,
+            dut_id.as_deref(),
+            buf_ref,
+            cx,
+            |this| {
+                let state = this.active_tab_dut.as_deref().and_then(|id| {
+                    this.terminals.get(id).map(|b| {
+                        (
+                            id.to_owned(),
+                            b.seq,
+                            crate::find::extract_searchable_rows(b).len(),
+                        )
+                    })
+                });
+                (&this.find, state)
+            },
+            |this| &mut this.find,
+            |this, row| {
+                this.terminal_scroll
+                    .scroll_to_item(row, gpui_kit::ScrollStrategy::Nearest);
+            },
+        );
+        self.find = find;
+    }
+
+    fn effective_terminal_row_height(&self, item_count: usize, fallback: Pixels) -> Pixels {
+        if item_count == 0 {
+            return fallback;
+        }
+        let measured = self
+            .terminal_scroll
+            .0
+            .borrow()
+            .last_item_size
+            .and_then(|size| {
+                let height = f32::from(size.contents.height);
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "terminal row count fits safely in f32 when dividing uniform_list height"
+                )]
+                let count = item_count as f32;
+                (height > 0.0 && count > 0.0).then(|| px(height / count))
+            });
+        measured.unwrap_or(fallback)
+    }
+
+    pub(crate) fn scroll_terminal_on_input(&mut self) {
+        if !self.settings.terminal.jump_to_latest {
+            return;
+        }
+        if let Some(dut_id) = self.active_tab_dut.as_deref()
+            && let Some(buf) = self.terminals.get_mut(dut_id)
+        {
+            let had_scrollback = buf.scrollback.take().is_some();
+            if buf.scrollback_pending.take().is_some() || had_scrollback {
+                buf.selection = None;
+            }
+            buf.scroll_to_bottom_pending = true;
+        }
+        self.terminal_scroll.scroll_to_bottom();
+    }
+
+    pub(crate) fn has_terminal_selection(&self, dut_id: &str) -> bool {
+        self.terminals
+            .get(dut_id)
+            .and_then(|buf| buf.selection)
+            .is_some_and(|sel| !sel.is_empty())
+    }
+
+    pub(crate) fn clear_terminal_selection(&mut self, dut_id: &str) -> bool {
+        self.terminals
+            .get_mut(dut_id)
+            .is_some_and(|buf| buf.selection.take().is_some())
+    }
+
+    fn hit_test_terminal_point(
+        &self,
+        dut_id: &str,
+        position: Point<Pixels>,
+        closest: bool,
+        window: &Window,
+    ) -> Option<TextPoint> {
+        let buf = self.terminals.get(dut_id)?;
+        let item_count = buf.list_item_count();
+        if item_count == 0 {
+            return None;
+        }
+        let (bounds, offset) = {
+            let state = self.terminal_scroll.0.borrow();
+            (state.base_handle.bounds(), state.base_handle.offset())
+        };
+        if bounds.size.height <= px(0.) {
+            return None;
+        }
+        let (font_family, font_size, _) = self.terminal_font_metrics(window);
+        let row_height =
+            self.effective_terminal_row_height(item_count, terminal_row_height(font_size, window));
+        let rel_y = f32::from(position.y - bounds.origin.y) - f32::from(offset.y);
+        match hit_test_row(rel_y, f32::from(row_height), item_count)? {
+            RowHit::Above => Some(TextPoint { row: 0, col: 0 }),
+            RowHit::Below => {
+                let last_row = item_count - 1;
+                let last_len = buf
+                    .list_item_text(last_row)
+                    .map_or(0, |text| text.chars().count());
+                Some(TextPoint {
+                    row: last_row,
+                    col: last_len,
+                })
+            }
+            RowHit::Row(row) => {
+                let row_text = buf.list_item_text(row).unwrap_or(Cow::Borrowed(""));
+                let rel_x = position.x - bounds.origin.x - offset.x;
+                let col = terminal_col_for_x(
+                    row_text.as_ref(),
+                    rel_x,
+                    &font_family,
+                    font_size,
+                    closest,
+                    window,
+                );
+                Some(TextPoint { row, col })
+            }
+        }
+    }
+
+    pub(crate) fn begin_terminal_selection(
+        &mut self,
+        dut_id: &str,
+        ev: &MouseDownEvent,
+        window: &Window,
+    ) {
+        let closest = ev.click_count <= 1;
+        let Some(point) = self.hit_test_terminal_point(dut_id, ev.position, closest, window) else {
+            if let Some(buf) = self.terminals.get_mut(dut_id) {
+                buf.selection = None;
+            }
+            return;
+        };
+        let row_text = self
+            .terminals
+            .get(dut_id)
+            .and_then(|b| b.list_item_text(point.row))
+            .map_or_default(Cow::into_owned);
+        let selection = match ev.click_count {
+            0 | 1 => TerminalSelection::start_char(point),
+            2 => TerminalSelection::start_word(point.row, point.col, &row_text),
+            _ => TerminalSelection::start_line(point.row, &row_text),
+        };
+        if let Some(buf) = self.terminals.get_mut(dut_id) {
+            buf.selection = Some(selection);
+        }
+    }
+
+    pub(crate) fn update_terminal_selection(
+        &mut self,
+        position: Point<Pixels>,
+        left_pressed: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dut_id) = self.active_tab_dut.clone() else {
+            return;
+        };
+        let Some(granularity) = self
+            .terminals
+            .get(&dut_id)
+            .and_then(|b| b.selection)
+            .filter(|sel| sel.dragging)
+            .map(|sel| sel.granularity)
+        else {
+            return;
+        };
+        if !left_pressed {
+            self.finish_terminal_selection(cx);
+            return;
+        }
+        let closest = granularity == SelectionGranularity::Char;
+        let Some(point) = self.hit_test_terminal_point(&dut_id, position, closest, window) else {
+            return;
+        };
+        let row_text = self
+            .terminals
+            .get(&dut_id)
+            .and_then(|b| b.list_item_text(point.row))
+            .map_or_default(Cow::into_owned);
+        if let Some(buf) = self.terminals.get_mut(&dut_id)
+            && let Some(selection) = buf.selection.as_mut()
+            && selection.update(point, &row_text)
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn finish_terminal_selection(&mut self, cx: &mut Context<Self>) {
+        let active_dut = self.active_tab_dut.clone();
+        let mut changed = false;
+        let mut active_finished = false;
+        for (dut_id, buf) in &mut self.terminals {
+            if let Some(sel) = buf.selection.as_mut()
+                && sel.dragging
+            {
+                sel.dragging = false;
+                if sel.is_empty() {
+                    buf.selection = None;
+                } else if active_dut.as_deref() == Some(dut_id.as_str()) {
+                    active_finished = true;
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            if active_finished
+                && self.settings.serial.copy_on_select
+                && let Some(dut_id) = active_dut
+            {
+                self.copy_terminal_selection(&dut_id, false, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn copy_terminal_selection(
+        &mut self,
+        dut_id: &str,
+        clear_after: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(buf) = self.terminals.get(dut_id) else {
+            return false;
+        };
+        let Some(selection) = buf.selection.filter(|sel| !sel.is_empty()) else {
+            return false;
+        };
+        let item_count = buf.list_item_count();
+        let Some(text) = selection.extract_text(item_count, |row| buf.list_item_text(row)) else {
+            return false;
+        };
+        copy_text(cx, &text);
+        if clear_after && let Some(buf) = self.terminals.get_mut(dut_id) {
+            buf.selection = None;
+        }
+        true
+    }
+
+    pub(crate) fn paste_terminal(&mut self, dut_id: &str, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        let Some(text) = item.text() else {
+            return;
+        };
+        if !self.is_live() || !self.is_dut_open(dut_id) {
+            return;
+        }
+        let bracketed_paste = self
+            .terminals
+            .get(dut_id)
+            .and_then(|b| b.snapshot.as_ref())
+            .is_some_and(|s| s.bracketed_paste);
+        let Some(bytes) = prepare_paste_bytes(&text, bracketed_paste) else {
+            return;
+        };
+        self.scroll_terminal_on_input();
+        let _ = self.core.enqueue_session_write_bytes(dut_id, bytes);
+    }
+
+    pub(crate) fn scroll_terminal_history(
+        &mut self,
+        dut_id: &str,
+        delta: Pixels,
+        row_height: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_live() || !self.is_dut_open(dut_id) {
+            return;
+        }
+        let wheel_offset = self.terminal_scroll.0.borrow().base_handle.offset().y;
+        if delta <= px(0.) || wheel_offset < -px(1.) {
+            return;
+        }
+        let Some(buf) = self.terminals.get_mut(dut_id) else {
+            return;
+        };
+        if buf.scrollback_pending.is_some() || buf.selection.is_some_and(|s| s.dragging) {
+            return;
+        }
+        let scrollback_cap = self
+            .settings
+            .serial
+            .scrollback_rows
+            .map_or(LIVE_SCROLLBACK_CAP_HINT, |v| v as usize)
+            .min(LIVE_SCROLLBACK_CAP_HINT);
+        let Some(skip) = buf.next_history_skip(scrollback_cap) else {
+            return;
+        };
+        let req_id = uuid::Uuid::new_v4();
+        buf.scrollback_pending = Some(req_id);
+        let core = Arc::clone(&self.core);
+        let dut = dut_id.to_owned();
+        cx.spawn(async move |this, cx| {
+            let fetched = cx
+                .background_executor()
+                .spawn(async move { core.session_history(&dut, skip) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let target_dut = dut_id_from_target(&fetched);
+                let count_before = this
+                    .terminals
+                    .get(&target_dut)
+                    .map_or(0, TerminalBuffer::list_item_count);
+                let effective_row_h = this.effective_terminal_row_height(count_before, row_height);
+                let scroll = this.terminal_scroll.0.borrow().base_handle.clone();
+                let mut offset = scroll.offset();
+                let Some(buf) = this.terminals.get_mut(&target_dut) else {
+                    for b in this.terminals.values_mut() {
+                        if b.scrollback_pending == Some(req_id) {
+                            b.scrollback_pending = None;
+                        }
+                    }
+                    return;
+                };
+                if buf.scrollback_pending != Some(req_id) {
+                    return;
+                }
+                buf.scrollback_pending = None;
+                if offset.y < -px(1.) || buf.selection.is_some_and(|s| s.dragging) {
+                    return;
+                }
+                if let Ok(val) = fetched
+                    && let Some(screen_val) = val.get("screen").cloned()
+                    && let Ok(screen) = serde_json::from_value::<ScreenSnapshot>(screen_val)
+                {
+                    let res_skip = val
+                        .get("skip")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .unwrap_or(skip);
+                    let earlier = val
+                        .get("earlier")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .unwrap_or(0);
+                    let added = buf.prepend_terminal_history(screen, res_skip, earlier);
+                    if added > 0 {
+                        offset.y = offset.y.max(wheel_offset).min(delta)
+                            - effective_row_h * f32::from(u16::try_from(added).unwrap_or(u16::MAX));
+                        offset.y = offset.y.min(px(0.));
+                        scroll.set_offset(offset);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn render_find_bar(
+        &mut self,
+        p: &'static Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let query = self.find.query.clone();
+        let count = self.find.count();
+        let scope = self.terminal_find_scope();
+        let binding = find_form_binding(scope);
+        let input_el = div().min_w_0().flex_1().child(text_field(
+            self,
+            &binding,
+            In::Find,
+            &query,
+            i18n::label("findTerminal"),
+            false,
+            p,
+            window,
+            cx,
+        ));
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .h(px(42.))
+            .px(px(8.))
+            .bg(p.surface)
+            .border_b_1()
+            .border_color(p.border)
+            .child(icon("search").size(px(15.)).text_color(p.muted))
+            .child(input_el)
+            .child(
+                Button::new("find-regex")
+                    .compact()
+                    .w(px(30.))
+                    .label(".*")
+                    .tooltip(i18n::label("findRegex"))
+                    .when(self.find.regex, |btn| {
+                        btn.bg(p.accent_weak).text_color(p.accent)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.find.regex = !this.find.regex;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .min_w_0()
+                    .truncate()
+                    .text_color(if self.find.error.is_some() {
+                        p.red
+                    } else {
+                        p.muted
+                    })
+                    .child(SharedString::from(
+                        self.find
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| self.find.status()),
+                    )),
+            )
+            .children(
+                [
+                    (true, "find-prev", "↑", "findPrevious"),
+                    (false, "find-next", "↓", "findNext"),
+                ]
+                .into_iter()
+                .map(|(previous, id, label, tip)| {
+                    Button::new(id)
+                        .compact()
+                        .w(px(28.))
+                        .label(label)
+                        .tooltip(i18n::label(tip))
+                        .disabled(count == 0)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.step_terminal_find(previous);
+                            cx.notify();
+                        }))
+                }),
+            )
+            .child(
+                crate::components::icon_btn("find-close", "x", p)
+                    .tooltip(i18n::label("close"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_terminal_find();
+                        cx.notify();
+                    })),
+            )
+    }
+
+    pub(crate) fn render_garble_banner(
+        dut_id: &str,
+        stats: &GarbledStats,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let pct = control_percent_text(stats.control_permille);
+        let msg = format!(
+            "{} ({pct}%)",
+            i18n::message("garbledNoticeDetail", &[("percent", &pct)])
+        );
+        let mut row = div()
+            .px(px(12.))
+            .py(px(6.))
+            .bg(gpui_kit::Rgba { a: 0.16, ..p.warn })
+            .border_b_1()
+            .border_color(p.warn)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(icon("alert").size(px(14.)).text_color(p.warn))
+            .child(div().text_xs().text_color(p.text).child(msg));
+
+        for baud in GARBLE_BAUD_CHOICES {
+            let target_dut = dut_id.to_owned();
+            row = row.child(
+                Button::new(SharedString::from(format!("garble-baud-{baud}")))
+                    .compact()
+                    .label(SharedString::from(baud.to_string()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.core.session_set_baud(&target_dut, baud).is_ok() {
+                            this.status_toast = Some(format!("{target_dut} @ {baud}"));
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let reconnect_dut = dut_id.to_owned();
+        let reset_dut = dut_id.to_owned();
+        row.child(
+            Button::new("garble-reconnect")
+                .compact()
+                .label(i18n::label("reconnect"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let _ = this.core.session_reconnect(&reconnect_dut);
+                    cx.notify();
+                })),
+        )
+        .child(
+            Button::new("garble-reset")
+                .compact()
+                .label(i18n::label("resetTerminal"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let _ = this.core.session_reset(&reset_dut);
+                    cx.notify();
+                })),
+        )
+    }
+
+    pub(crate) fn render_terminal_tab_full(
+        &mut self,
+        dut_id: &str,
+        p: &'static Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open = self.is_dut_open(dut_id);
+        let near_bottom = {
+            let state = self.terminal_scroll.0.borrow();
+            let offset = state.base_handle.offset().y;
+            let max = state.base_handle.max_offset().y;
+            max <= px(0.) || max + offset <= px(1.)
+        };
+        let scroll_on_output = self.settings.terminal.scroll_on_output;
+        if let Some(buf) = self.terminals.get_mut(dut_id)
+            && buf.follow_terminal_tail(near_bottom, scroll_on_output)
+        {
+            self.terminal_scroll.scroll_to_bottom();
+        }
+        if self.find.open {
+            self.refresh_terminal_find(cx);
+        }
+
+        let (font_family, font_size, cell_width) = self.terminal_font_metrics(window);
+        let row_height = terminal_row_height(font_size, window);
+        if open && self.is_live() {
+            let (left_w, right_w) = self.active_pane_widths(window.viewport_size().width);
+            let (cols, rows) = terminal_grid_for(window, left_w + right_w, cell_width, row_height);
+            if self.term_grid != Some((cols, rows))
+                && self.core.session_resize(dut_id, cols, rows).is_ok()
+            {
+                self.term_grid = Some((cols, rows));
+            }
+        }
+
+        let garbled_stats = self
+            .terminals
+            .get(dut_id)
+            .and_then(|b| b.snapshot.as_ref())
+            .filter(|s| s.garbled.level == GarbleLevel::Garbled)
+            .map(|s| s.garbled.clone());
+        let item_count = self
+            .terminals
+            .get(dut_id)
+            .map_or(0, TerminalBuffer::list_item_count);
+        let selection_bg = terminal_selection_bg(p, self.theme_mode);
+        let scroll_dut = dut_id.to_owned();
+        let left_dut = dut_id.to_owned();
+        let middle_dut = dut_id.to_owned();
+        let right_dut = dut_id.to_owned();
+        let list_dut = dut_id.to_owned();
+        let weak = cx.entity().downgrade();
+
+        let mut viewport = div()
+            .id("terminal-viewport")
+            .flex()
+            .flex_1()
+            .flex_col()
+            .min_h_0()
+            .pl(px(19.))
+            .pt(px(12.))
+            .pb(px(32.))
+            .bg(p.term)
+            .text_size(font_size)
+            .line_height(row_height)
+            .font_family(font_family)
+            .cursor_text()
+            .on_scroll(
+                cx.listener(move |this, event: &gpui_kit::ScrollEvent, window, cx| {
+                    if !this.overlay_blocks_terminal(window, cx) {
+                        this.scroll_terminal_history(
+                            &scroll_dut,
+                            event.delta.pixel_delta(row_height).y,
+                            row_height,
+                            cx,
+                        );
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    if this.settings.serial.paste_on_right_click {
+                        this.terminal_ctx = None;
+                        this.clear_terminal_selection(&right_dut);
+                        this.paste_terminal(&right_dut, cx);
+                    } else {
+                        this.terminal_ctx =
+                            Some((f32::from(ev.position.x), f32::from(ev.position.y)));
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    if this.overlay_blocks_terminal(window, cx) {
+                        return;
+                    }
+                    this.terminal_ctx = None;
+                    window.focus(&this.focus, cx);
+                    this.begin_terminal_selection(&left_dut, ev, window);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _ev: &MouseDownEvent, window, cx| {
+                    if this.overlay_blocks_terminal(window, cx) {
+                        return;
+                    }
+                    this.terminal_ctx = None;
+                    window.focus(&this.focus, cx);
+                    this.clear_terminal_selection(&middle_dut);
+                    this.paste_terminal(&middle_dut, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
+
+        if item_count == 0 {
+            viewport = viewport.child(div().text_size(font_size).text_color(p.muted).child(
+                if open {
+                    i18n::label("terminalWaiting")
+                } else {
+                    i18n::label("terminalSelectHint")
+                },
+            ));
+        } else {
+            let list = uniform_list("terminal-list", item_count, move |range, _window, cx| {
+                let Some(workbench) = weak.upgrade() else {
+                    return Vec::new();
+                };
+                let this = workbench.read(cx);
+                let Some(buf) = this.terminals.get(&list_dut) else {
+                    return Vec::new();
+                };
+                let selection = buf.selection;
+                let tail_chunks = if buf.disconnected_reason.is_some() && !buf.chunks.is_empty() {
+                    buf.chunks.len().min(4)
+                } else {
+                    0
+                };
+                let rows_len = buf.displayed_rows_len();
+                let mut items = Vec::with_capacity(range.end.saturating_sub(range.start));
+                for idx in range {
+                    let sel_range = selection.and_then(|sel| {
+                        let len = buf
+                            .list_item_text(idx)
+                            .map_or(0, |text| text.chars().count());
+                        sel.row_range(idx, len)
+                    });
+                    if rows_len > 0 {
+                        if idx < tail_chunks {
+                            let start = buf.chunks.len().saturating_sub(4);
+                            items.push(render_chunk_line_item(
+                                &buf.chunks[start + idx],
+                                sel_range,
+                                selection_bg,
+                                this.find.row(idx),
+                                row_height,
+                                font_size,
+                                p,
+                            ));
+                        } else if let Some(row) = buf.displayed_row(idx - tail_chunks) {
+                            let cursor = buf.displayed_cursor(idx - tail_chunks);
+                            items.push(render_snapshot_row_item(
+                                row,
+                                cursor,
+                                &this.compiled_highlight_rules,
+                                sel_range,
+                                selection_bg,
+                                this.find.row(idx),
+                                row_height,
+                                font_size,
+                                p,
+                            ));
+                        }
+                    } else if let Some(chunk) = buf.chunks.get(idx) {
+                        items.push(render_chunk_line_item(
+                            chunk,
+                            sel_range,
+                            selection_bg,
+                            this.find.row(idx),
+                            row_height,
+                            font_size,
+                            p,
+                        ));
+                    } else if idx == 0 && !buf.screen_text.trim().is_empty() {
+                        items.push(
+                            div()
+                                .h(row_height)
+                                .text_color(p.term_fg)
+                                .child(buf.screen_text.clone())
+                                .into_any_element(),
+                        );
+                    }
+                }
+                items
+            })
+            .track_scroll(&self.terminal_scroll)
+            .flex_1()
+            .w_full();
+
+            viewport = viewport.child(list);
+        }
+
+        let find_open = self.find.open;
+        let find_bar = find_open.then(|| self.render_find_bar(p, window, cx).into_any_element());
+        let garble_bar = garbled_stats
+            .as_ref()
+            .map(|stats| Self::render_garble_banner(dut_id, stats, p, cx).into_any_element());
+
+        let mut root = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .bg(p.term);
+        if let Some(bar) = garble_bar {
+            root = root.child(bar);
+        }
+        if let Some(bar) = find_bar {
+            root = root.child(bar);
+        }
+        root.child(
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(viewport)
+                .child(
+                    div().absolute().inset_0().child(
+                        Scrollbar::vertical(&self.terminal_scroll)
+                            .id("terminal-scrollbar")
+                            .mode(ScrollbarMode::Always),
+                    ),
+                ),
+        )
+        .into_any_element()
+    }
+
+    pub(crate) fn render_terminal_ctx_menu(
+        &self,
+        x: f32,
+        y: f32,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(active_dut) = self.active_tab_dut.clone() else {
+            return div().into_any_element();
+        };
+        let mut menu = div()
+            .id("terminal-ctx")
+            .min_w(px(140.0))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .rounded(px(9.0))
+            .shadow_lg()
+            .p(px(6.0))
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.terminal_ctx = None;
+                cx.notify();
+            }));
+
+        let item = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(6.0))
+                .text_size(px(12.0))
+                .whitespace_nowrap()
+                .text_color(p.text)
+                .cursor_pointer()
+                .hover(|s| s.bg(p.hover))
+                .child(SharedString::from(label))
+        };
+
+        let dut_reconnect = active_dut.clone();
+        let dut_reset = active_dut.clone();
+        let dut_paste = active_dut.clone();
+        let dut_copy = active_dut.clone();
+        let dut_clear = active_dut;
+
+        menu = menu
+            .child(
+                item("tctx-reconnect", i18n::label("reconnect")).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        this.terminal_ctx = None;
+                        let _ = this.core.session_reconnect(&dut_reconnect);
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                item("tctx-reset", i18n::label("resetTerminal")).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        this.terminal_ctx = None;
+                        let _ = this.core.session_reset(&dut_reset);
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                item("tctx-find", i18n::label("findTerminal")).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        this.terminal_ctx = None;
+                        this.find.open = !this.find.open;
+                        if !this.find.open {
+                            this.find.reset_results();
+                        }
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(item("tctx-paste", i18n::label("paste")).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.terminal_ctx = None;
+                    window.focus(&this.focus, cx);
+                    this.clear_terminal_selection(&dut_paste);
+                    this.paste_terminal(&dut_paste, cx);
+                    cx.notify();
+                }),
+            ))
+            .child(item("tctx-copy", i18n::label("copyOutput")).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.terminal_ctx = None;
+                    window.focus(&this.focus, cx);
+                    if !this.copy_terminal_selection(&dut_copy, true, cx)
+                        && let Some(buf) = this.terminals.get(&dut_copy)
+                    {
+                        copy_text(cx, &buf.plain_text());
+                    }
+                    cx.notify();
+                }),
+            ))
+            .child(
+                item("tctx-clear", i18n::label("clearTerminal")).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        this.terminal_ctx = None;
+                        if let Some(buf) = this.terminals.get_mut(&dut_clear) {
+                            buf.chunks.clear();
+                            buf.scrollback = None;
+                            buf.scrollback_pending = None;
+                            buf.selection = None;
+                        }
+                        cx.notify();
+                    }),
+                ),
+            );
+
+        deferred(
+            anchored()
+                .position(Point::new(px(x), px(y)))
+                .snap_to_window()
+                .child(menu),
+        )
+        .with_priority(10)
+        .into_any_element()
+    }
+
+    pub(crate) fn render_command_dock(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        if !self.settings.terminal.show_command_bar || self.settings.commands.is_empty() {
+            return div().flex_1().into_any_element();
+        }
+        let active_dut = self.active_tab_dut.clone();
+        let can_run = active_dut
+            .as_deref()
+            .is_some_and(|id| self.is_live() && self.is_dut_open(id));
+        let mut dock = div()
+            .id("command-dock")
+            .flex()
+            .items_center()
+            .flex_1()
+            .min_w_0()
+            .gap(px(4.))
+            .overflow_x_scroll();
+        for (index, cmd) in self.settings.commands.iter().enumerate() {
+            let value = cmd.value.clone();
+            let target_dut = active_dut.clone();
+            let glyph = if cmd.icon.is_empty() {
+                "bolt"
+            } else {
+                cmd.icon.as_str()
+            };
+            dock = dock.child(
+                div()
+                    .id(SharedString::from(format!("dock-cmd-{index}")))
+                    .when(can_run, |btn| {
+                        btn.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(ref dut_id) = target_dut {
+                                    this.scroll_terminal_on_input();
+                                    let _ = this.core.session_write_line(dut_id, &value);
+                                }
+                                cx.notify();
+                            }))
+                    })
+                    .when(!can_run, |btn| btn.opacity(0.55))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .h(px(26.))
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .px(px(7.))
+                    .rounded(px(5.))
+                    .text_size(px(11.5))
+                    .font_family(theme::MONO_FONT)
+                    .text_color(p.muted)
+                    .hover(|s| s.bg(p.hover).text_color(p.text))
+                    .child(icon(glyph).size(px(12.)).text_color(p.accent))
+                    .child(SharedString::from(cmd.name.clone())),
+            );
+        }
+        dock.into_any_element()
+    }
+
+    pub(crate) fn handle_terminal_key_event(
+        &mut self,
+        dut_id: &str,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let k = &event.keystroke;
+        let key = k.key.as_str();
+        let key_char = k.key_char.as_deref();
+        let ctrl = k.modifiers.control;
+        let shift = k.modifiers.shift;
+        let alt = k.modifiers.alt;
+
+        if key == "escape" && self.terminal_ctx.take().is_some() {
+            return;
+        }
+
+        // Ctrl+F toggles terminal find bar
+        if ctrl && !shift && key.eq_ignore_ascii_case("f") {
+            self.find.open = !self.find.open;
+            if self.find.open {
+                let query = self.find.query.clone();
+                let scope = self.terminal_find_scope();
+                let binding = find_form_binding(scope);
+                let state = crate::inputs::ensure_line_editor(
+                    self,
+                    &binding,
+                    In::Find,
+                    &query,
+                    i18n::label("findTerminal"),
+                    false,
+                    window,
+                    cx,
+                );
+                state.update(cx, |s, cx| s.focus(window, cx));
+            } else {
+                self.close_terminal_find();
+            }
+            return;
+        }
+        if self.find.open && key == "escape" {
+            self.close_terminal_find();
+            return;
+        }
+
+        // Ctrl + / - / 0 zoom
+        if ctrl && (key == "=" || key == "+") {
+            self.adjust_font_size(0.5);
+            return;
+        }
+        if ctrl && key == "-" {
+            self.adjust_font_size(-0.5);
+            return;
+        }
+        if ctrl && key == "0" {
+            self.reset_font_size();
+            return;
+        }
+
+        // Selection copy (`Ctrl+Shift+C`, `Ctrl+Insert`, or `Ctrl+C` when selection non-empty)
+        let copy_shortcut = (ctrl && shift && key.eq_ignore_ascii_case("c"))
+            || (k.modifiers.platform && !ctrl && !alt && key.eq_ignore_ascii_case("c"))
+            || (ctrl && !shift && !alt && key == "insert");
+        let smart_ctrl_c = ctrl
+            && !shift
+            && !alt
+            && !k.modifiers.platform
+            && key.eq_ignore_ascii_case("c")
+            && self.has_terminal_selection(dut_id);
+        if copy_shortcut || smart_ctrl_c {
+            if !self.copy_terminal_selection(dut_id, smart_ctrl_c, cx)
+                && copy_shortcut
+                && let Some(buf) = self.terminals.get(dut_id)
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(buf.plain_text()));
+                self.status_toast = Some("Copied terminal buffer".to_owned());
+            }
+            return;
+        }
+
+        // Paste shortcuts (`Ctrl+V`, `Ctrl+Shift+V`, `Shift+Insert`)
+        let paste_shortcut = (ctrl && key.eq_ignore_ascii_case("v"))
+            || (k.modifiers.platform && !ctrl && !alt && key.eq_ignore_ascii_case("v"))
+            || (shift && !ctrl && !alt && key == "insert");
+        if paste_shortcut {
+            self.clear_terminal_selection(dut_id);
+            self.paste_terminal(dut_id, cx);
+            return;
+        }
+
+        if !self.is_live() || !self.is_dut_open(dut_id) || alt || k.modifiers.platform {
+            return;
+        }
+
+        if ctrl {
+            if let [b @ b'a'..=b'z'] = key.as_bytes() {
+                self.clear_terminal_selection(dut_id);
+                self.scroll_terminal_on_input();
+                let _ = self
+                    .core
+                    .enqueue_session_write_bytes(dut_id, vec![b - b'a' + 1]);
+            }
+            return;
+        }
+
+        let app_cursor = self
+            .terminals
+            .get(dut_id)
+            .and_then(|b| b.snapshot.as_ref())
+            .is_some_and(|s| s.application_cursor);
+        let enter_bytes = serial_enter_bytes(self.settings.serial.enter_ending);
+        let bs_byte = serial_backspace_byte(self.settings.serial.backspace);
+        let arrow_prefix = arrow_escape_prefix(app_cursor);
+
+        let bytes: Option<Vec<u8>> = match key {
+            "enter" => Some(enter_bytes.to_vec()),
+            "backspace" => Some(vec![bs_byte]),
+            "tab" => Some(b"\t".to_vec()),
+            "escape" => Some(b"\x1b".to_vec()),
+            "delete" => Some(b"\x1b[3~".to_vec()),
+            "pageup" => Some(b"\x1b[5~".to_vec()),
+            "pagedown" => Some(b"\x1b[6~".to_vec()),
+            "up" => Some(vec![0x1b, arrow_prefix, b'A']),
+            "down" => Some(vec![0x1b, arrow_prefix, b'B']),
+            "right" => Some(vec![0x1b, arrow_prefix, b'C']),
+            "left" => Some(vec![0x1b, arrow_prefix, b'D']),
+            "home" => Some(vec![0x1b, arrow_prefix, b'H']),
+            "end" => Some(vec![0x1b, arrow_prefix, b'F']),
+            _ => key_char
+                .filter(|s| !s.is_empty())
+                .map(|s| s.as_bytes().to_vec()),
+        };
+
+        if let Some(raw) = bytes {
+            self.clear_terminal_selection(dut_id);
+            self.scroll_terminal_on_input();
+            let _ = self.core.enqueue_session_write_bytes(dut_id, raw);
+        }
+    }
+}
+
+fn dut_id_from_target(result: &anyhow::Result<serde_json::Value>) -> String {
+    result
+        .as_ref()
+        .ok()
+        .and_then(|v| v.get("dutId"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}

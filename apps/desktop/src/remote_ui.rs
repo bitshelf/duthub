@@ -26,6 +26,9 @@ pub enum RemoteModal {
     /// First-time unknown host key confirmation (TOFU).
     TofuPrompt {
         entry: RemoteHostEntry,
+        credentials: SshCredentials,
+        host_id: String,
+        algorithm: String,
         fingerprint: String,
     },
     /// Hard-blocked host key mismatch alert (cannot auto-bypass).
@@ -53,9 +56,17 @@ impl std::fmt::Debug for RemoteModal {
                 .field("remember", remember)
                 .field("error", error)
                 .finish(),
-            Self::TofuPrompt { entry, fingerprint } => f
+            Self::TofuPrompt {
+                entry,
+                host_id,
+                algorithm,
+                fingerprint,
+                ..
+            } => f
                 .debug_struct("RemoteModal::TofuPrompt")
                 .field("host_id", &entry.id)
+                .field("known_hosts_id", host_id)
+                .field("algorithm", algorithm)
                 .field("fingerprint", fingerprint)
                 .finish(),
             Self::HostKeyMismatch {
@@ -261,7 +272,7 @@ pub fn build_connect_options(
     opts.shell = entry.shell;
     opts.remote_binary.clone_from(&entry.remote_binary);
     opts.remote_workdir.clone_from(&entry.remote_workdir);
-    opts.host_key_policy = HostKeyPolicy::TrustOnFirstUse;
+    opts.host_key_policy = HostKeyPolicy::Strict;
     opts.client_name = format!("duthub-desktop/{}", env!("CARGO_PKG_VERSION"));
     opts
 }

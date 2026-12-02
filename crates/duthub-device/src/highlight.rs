@@ -655,7 +655,165 @@ mod tests {
         assert!(
             row_segments("console:/ boot complete", &rules, None)
                 .iter()
-                .all(|s| s.color.as_deref() != Some("#7ec699"))
+                .all(|s| s.color.is_none())
+        );
+    }
+
+    #[test]
+    fn default_rules_ignore_non_prompt_at_paths_and_urls() {
+        let rules: Vec<_> = duthub_core::model::default_highlight_rules()
+            .into_iter()
+            .map(|rule| CompiledRule {
+                regex: fancy_regex::Regex::new(&rule.regex).unwrap(),
+                color: rule.color,
+            })
+            .collect();
+        let non_prompts = [
+            "none on /run/credentials/serial-getty@ttyFIQ0.service type tmpfs (ro,nosuid,nodev,noexec,relatime,nosymfollow,size=1024k)",
+            "none            1.0M     0  1.0M   0% /run/credentials/serial-getty@ttyFIQ0.service",
+            "serial-getty@ttyFIQ0.service: Started Serial Getty on ttyFIQ0.",
+            "[   12.345678] uart@fe660000: ttyS0 at MMIO 0xfe660000",
+            "eth0@if2: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500",
+            "Linux version 6.1.75 (root@buildhost) (aarch64-linux-gnu-gcc)",
+            "git@github.com:org/repo#123",
+            "root@localhost # comment",
+            "root@localhost:foo # comment",
+            "https://example.com/foo",
+            "https://example.com/ # comment",
+            "file:///etc/hosts # comment",
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
+            "root:x:0:0:root:/root:/bin/bash",
+        ];
+        for line in non_prompts {
+            let segments = row_segments(line, &rules, None);
+            assert!(
+                segments.iter().all(|s| s.color.is_none()),
+                "non-prompt line must not be highlighted: {line:?} -> {:?}",
+                cells(&segments)
+            );
+        }
+    }
+
+    #[test]
+    fn default_rules_match_common_prompt_variants_and_ignore_command_args() {
+        let rules: Vec<_> = duthub_core::model::default_highlight_rules()
+            .into_iter()
+            .map(|rule| CompiledRule {
+                regex: fancy_regex::Regex::new(&rule.regex).unwrap(),
+                color: rule.color,
+            })
+            .collect();
+        let cases = [
+            ("root@localhost:~# ", "root@localhost", Some(":~")),
+            ("root@localhost:~#", "root@localhost", Some(":~")),
+            ("root@rk3588:~ # ", "root@rk3588", Some(":~")),
+            ("root@imx8mp:tmp# ls", "root@imx8mp", None),
+            ("root@localhost# ", "root@localhost", None),
+            ("[root@localhost ~]# ", "root@localhost", None),
+            ("[root@rk3576 /data/local]# ls", "root@rk3576", None),
+            ("[root@localhost:~]# ls", "root@localhost", Some(":~")),
+            (
+                "(venv) root@localhost:~/app$ ",
+                "root@localhost",
+                Some(":~/app"),
+            ),
+            (
+                "root@localhost:/run/credentials/serial-getty@ttyFIQ0.service# ls",
+                "root@localhost",
+                Some(":/run/credentials/serial-getty@ttyFIQ0.service"),
+            ),
+        ];
+        for (line, expected_green, expected_blue) in cases {
+            let segments = row_segments(line, &rules, None);
+            let greens: Vec<&str> = segments
+                .iter()
+                .filter(|s| s.color.as_deref() == Some("#7ec699"))
+                .map(|s| s.text.as_str())
+                .collect();
+            assert_eq!(
+                greens,
+                vec![expected_green],
+                "unexpected green segments for {line:?}: {:?}",
+                cells(&segments)
+            );
+            let blues: Vec<&str> = segments
+                .iter()
+                .filter(|s| s.color.as_deref() == Some("#56a8f5"))
+                .map(|s| s.text.as_str())
+                .collect();
+            match expected_blue {
+                Some(path) => assert_eq!(
+                    blues,
+                    vec![path],
+                    "unexpected blue segments for {line:?}: {:?}",
+                    cells(&segments)
+                ),
+                None => assert!(
+                    blues.is_empty(),
+                    "unexpected blue segments for {line:?}: {:?}",
+                    cells(&segments)
+                ),
+            }
+        }
+
+        let cmd_at = row_segments(
+            "root@localhost:~# systemctl status serial-getty@ttyFIQ0.service",
+            &rules,
+            None,
+        );
+        assert_eq!(
+            cmd_at
+                .iter()
+                .filter(|s| s.color.as_deref() == Some("#7ec699"))
+                .map(|s| s.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["root@localhost"]
+        );
+        assert_eq!(
+            cmd_at
+                .iter()
+                .filter(|s| s.color.as_deref() == Some("#56a8f5"))
+                .map(|s| s.text.as_str())
+                .collect::<Vec<_>>(),
+            vec![":~"]
+        );
+        assert!(
+            cmd_at
+                .iter()
+                .filter(|s| s.text.contains("serial-getty"))
+                .all(|s| s.color.is_none()),
+            "command argument @ must not be highlighted: {:?}",
+            cells(&cmd_at)
+        );
+
+        let cmd_url = row_segments(
+            "root@localhost:~# curl https://example.com/foo",
+            &rules,
+            None,
+        );
+        assert_eq!(
+            cmd_url
+                .iter()
+                .filter(|s| s.color.as_deref() == Some("#7ec699"))
+                .map(|s| s.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["root@localhost"]
+        );
+        assert_eq!(
+            cmd_url
+                .iter()
+                .filter(|s| s.color.as_deref() == Some("#56a8f5"))
+                .map(|s| s.text.as_str())
+                .collect::<Vec<_>>(),
+            vec![":~"]
+        );
+        assert!(
+            cmd_url
+                .iter()
+                .filter(|s| s.text.contains("example.com"))
+                .all(|s| s.color.is_none()),
+            "command argument URL must not be highlighted: {:?}",
+            cells(&cmd_url)
         );
     }
 

@@ -6,7 +6,7 @@
 //! `apps/duthubd` wraps `DaemonCore` with local IPC, SSH `bridge`, single-instance
 //! guards, and OS secret/HID backends.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -129,6 +129,31 @@ pub enum TakeoverDirError {
     DutNotFound(String),
     #[error(transparent)]
     Directory(#[from] std::io::Error),
+}
+
+/// Failure of [`DaemonCore::start_boot_learning`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum BootLearnError {
+    #[error("DUT not found: {0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Invalid(String),
+    #[error("Boot learning is already in progress for DUT {0}")]
+    Busy(String),
+    #[error("{0}")]
+    Failed(String),
+}
+
+struct BootLearningGuard<'a> {
+    active: &'a Mutex<HashSet<String>>,
+    dut_id: String,
+}
+
+impl Drop for BootLearningGuard<'_> {
+    fn drop(&mut self) {
+        lock_unpoisoned(self.active).remove(&self.dut_id);
+    }
 }
 
 /// Unified asynchronous events fanned out by [`DaemonCore::subscribe`].
@@ -279,6 +304,7 @@ pub struct DaemonCore {
     scheduler_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     device_bus_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     watch_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    boot_learning_duts: Mutex<HashSet<String>>,
     shut_down: AtomicBool,
 }
 
@@ -422,10 +448,14 @@ impl DaemonCore {
         )));
 
         let alerts = Arc::new(Mutex::new(AlertCenter::default()));
+        let resolved_capture = duthub_media::backend::resolved_capture_settings_in(
+            &settings.tools.capture,
+            Some(&config.config_dir().join("tools")),
+        );
         let media = Arc::new(Mutex::new(MediaManager::new(
             options.artifact_root.clone(),
             quota.clone(),
-            settings.tools.capture.clone(),
+            resolved_capture,
         )));
         let (media_urls, media_ops) = {
             let guard = lock_unpoisoned(&media);
@@ -532,6 +562,7 @@ impl DaemonCore {
             scheduler_task: Mutex::new(None),
             device_bus_task: Mutex::new(None),
             watch_thread: Mutex::new(None),
+            boot_learning_duts: Mutex::new(HashSet::new()),
             shut_down: AtomicBool::new(false),
         });
 
@@ -999,36 +1030,48 @@ impl DaemonCore {
         &self,
         dut_id: &str,
         min_similarity: Option<u8>,
-    ) -> Result<(String, f64), String> {
+    ) -> Result<(String, f64), BootLearnError> {
         let duts = self.config.duts();
         let dut = duts
             .duts
             .iter()
             .find(|d| d.id == dut_id)
             .cloned()
-            .ok_or_else(|| format!("DUT not found: {dut_id}"))?;
+            .ok_or_else(|| BootLearnError::NotFound(dut_id.to_owned()))?;
         let similarity = min_similarity
             .or(dut.serial.reference_similarity)
             .unwrap_or(duthub_core::model::DEFAULT_BOOT_SIMILARITY);
         if !(1..=100).contains(&similarity) {
-            return Err(format!("boot similarity {similarity} must be in 1..=100"));
+            return Err(BootLearnError::Invalid(format!(
+                "boot similarity {similarity} must be in 1..=100"
+            )));
         }
+        {
+            let mut active = lock_unpoisoned(&self.boot_learning_duts);
+            if !active.insert(dut_id.to_owned()) {
+                return Err(BootLearnError::Busy(dut_id.to_owned()));
+            }
+        }
+        let _guard = BootLearningGuard {
+            active: &self.boot_learning_duts,
+            dut_id: dut_id.to_owned(),
+        };
         let (reference, score) =
             duthub_device::boot_reference::learn(&self.device, &self.control, dut_id, similarity)
-                .map_err(|err| err.clone())?;
+                .map_err(BootLearnError::Failed)?;
         let saved_path =
             crate::boot_learning::save(&self.artifact_root, dut_id, &dut.name, &reference)
-                .map_err(|err| err.to_string())?;
+                .map_err(|err| BootLearnError::Failed(err.to_string()))?;
         self.device
             .apply_boot_reference(dut_id, &saved_path)
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| BootLearnError::Failed(err.to_string()))?;
         let rel_path = crate::boot_learning::reference_path_text(&self.artifact_root, &saved_path);
         let revisions = self
             .config
             .update_duts_internal(|file| {
                 crate::boot_learning::record_learned_reference(file, dut_id, &rel_path)
             })
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| BootLearnError::Failed(err.to_string()))?;
         let _ = self.events_tx.send(DaemonEvent::ConfigChanged {
             config_kind: ConfigKind::Duts,
             revisions,
@@ -1293,7 +1336,11 @@ impl DaemonCore {
                 .adb_executable
                 .clone_from(&settings.tools.adb_executable);
         }
-        lock_unpoisoned(&self.media).update_settings(settings.tools.capture.clone());
+        let resolved_capture = duthub_media::backend::resolved_capture_settings_in(
+            &settings.tools.capture,
+            Some(&self.config.config_dir().join("tools")),
+        );
+        lock_unpoisoned(&self.media).update_settings(resolved_capture);
         self.access.auth.update(settings.agent_access.clone());
         self.leases.set_auth_enabled(settings.agent_access.enabled);
         self.leases.set_ttl(Duration::from_secs(u64::from(
@@ -1949,6 +1996,10 @@ impl DaemonCore {
         for session in open_sessions {
             let _ = self.device.close_session(&session.dut_id);
         }
+        let close_deadline = Instant::now() + Duration::from_millis(300);
+        while !self.device.sessions().is_empty() && Instant::now() < close_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         {
             let mut shells = lock_unpoisoned(&self.usb_shells);
             for (_, mut shell) in shells.drain() {
@@ -2544,5 +2595,57 @@ mod tests {
             "Could not connect to COM8: Access is denied"
         ));
         assert!(!is_serial_connected_notice(""));
+    }
+
+    #[test]
+    fn boot_learning_rejects_concurrent_runs_and_releases_guard_on_failure() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_dir = tmp.path().join(".duthub");
+        std::fs::create_dir_all(&cfg_dir).expect("create config dir");
+        std::fs::write(
+            cfg_dir.join("duts.json"),
+            serde_json::to_string(&serde_json::json!({
+                "version": 1,
+                "duts": [{
+                    "id": "dut-learn",
+                    "name": "DUT Learn",
+                    "serial": { "host": "local", "port": "COM3" }
+                }]
+            }))
+            .expect("duts json"),
+        )
+        .expect("write duts");
+
+        let core = DaemonCore::start(test_options(tmp.path())).expect("start core");
+
+        {
+            let mut active = lock_unpoisoned(&core.boot_learning_duts);
+            active.insert("dut-learn".to_owned());
+        }
+        assert_eq!(
+            core.start_boot_learning("dut-learn", Some(95)),
+            Err(BootLearnError::Busy("dut-learn".to_owned()))
+        );
+        {
+            let mut active = lock_unpoisoned(&core.boot_learning_duts);
+            active.remove("dut-learn");
+        }
+
+        // Failure (no power/reset control configured) must release the per-DUT guard.
+        let err = core
+            .start_boot_learning("dut-learn", Some(95))
+            .expect_err("learning without relay control should fail");
+        assert!(matches!(err, BootLearnError::Failed(_)), "{err:?}");
+        assert!(
+            !lock_unpoisoned(&core.boot_learning_duts).contains("dut-learn"),
+            "guard must release dut_id on failure"
+        );
+
+        let err2 = core
+            .start_boot_learning("dut-learn", Some(95))
+            .expect_err("subsequent attempt must not be stuck in Busy");
+        assert!(matches!(err2, BootLearnError::Failed(_)), "{err2:?}");
+
+        core.shutdown();
     }
 }

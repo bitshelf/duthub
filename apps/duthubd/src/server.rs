@@ -13,8 +13,8 @@ use duthub_core::model::{AlertSettings, DutConfig, DutsFile, SettingsFile};
 use duthub_core::node::NodeRecipe;
 use duthub_core::util::lock_unpoisoned;
 use duthub_headless::{
-    ConfigError, ConfigKind, DaemonCore, DaemonEvent, McpState, SerialLogOptions, SessionKind,
-    TakeoverDirError, boot_learning, core::resolve_relay_channel, detect_lan_ipv4,
+    BootLearnError, ConfigError, ConfigKind, DaemonCore, DaemonEvent, McpState, SerialLogOptions,
+    SessionKind, TakeoverDirError, boot_learning, core::resolve_relay_channel, detect_lan_ipv4,
 };
 use duthub_ipc::FrameStream;
 use duthub_proto::dto::{
@@ -686,7 +686,16 @@ async fn dispatch_request(
                 tokio::task::spawn_blocking(move || core.start_boot_learning(&dut_id, min_sim))
                     .await
                     .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
-                    .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+                    .map_err(|err| match err {
+                        BootLearnError::NotFound(msg) => IpcError::not_found(msg),
+                        BootLearnError::Invalid(msg) => IpcError::invalid_params(msg),
+                        BootLearnError::Busy(msg) => IpcError::new(
+                            ErrorCode::Busy,
+                            format!("Boot learning is already in progress for DUT {msg}"),
+                        ),
+                        BootLearnError::Failed(msg) => IpcError::new(ErrorCode::Io, msg),
+                        other => IpcError::new(ErrorCode::Io, other.to_string()),
+                    })?;
             Ok(json!({ "ok": true, "path": path, "similarity": score }))
         }
         Method::SessionScreen => {
