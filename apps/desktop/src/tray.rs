@@ -3,7 +3,30 @@
 //! Zero `unsafe` code: every platform FFI boundary is encapsulated in `duthub-platform`.
 
 use duthub_platform::single_instance::{AlreadyRunning, InstanceGuard, acquire_for_current_exe};
-use duthub_platform::tray::{TrayNotifyLevel, identity_guid_bytes};
+pub use duthub_platform::tray::{
+    TrayError, TrayEvent, TrayHandle, TrayNotification, TrayNotifyLevel, TrayOptions,
+    identity_guid_bytes, install_with_handle,
+};
+use duthub_platform::window::WindowHandle;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+/// Install the platform notification-area (system tray) icon bound to a GPUI `Window`.
+pub fn install_for_window(
+    window: &gpui_kit::Window,
+    options: TrayOptions,
+) -> Result<TrayHandle, TrayError> {
+    let raw = HasWindowHandle::window_handle(window)
+        .map_err(|err| TrayError::WindowCreate(err.to_string()))?
+        .as_raw();
+    match raw {
+        RawWindowHandle::Win32(handle) => {
+            install_with_handle(WindowHandle::from_raw(handle.hwnd.get()), options)
+        }
+        _ => Err(TrayError::WindowCreate(
+            "system tray is not supported on this window backend".to_owned(),
+        )),
+    }
+}
 
 /// High-level visual state of the tray indicator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -205,7 +205,18 @@ mod stub {
             false
         }
 
+        #[must_use]
+        pub fn main_minimized(&self) -> bool {
+            false
+        }
+
+        pub fn flash_taskbar(&self) {}
+
+        pub fn stop_taskbar_flash(&self) {}
+
         pub fn set_tooltip(&self, _text: &str) {}
+
+        pub fn set_menu_labels(&self, _show_label: &str, _quit_label: &str) {}
 
         pub fn set_alert(&self, _active: bool) {}
 
