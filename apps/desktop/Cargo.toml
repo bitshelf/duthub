@@ -29,6 +29,7 @@ duthub-platform = { path = "../../platform/duthub-platform" }
 duthub-proto = { path = "../../crates/duthub-proto" }
 duthub-remote = { path = "../../crates/duthub-remote" }
 gpui-kit.workspace = true
+raw-window-handle = "0.6.2"
 serde.workspace = true
 serde_json.workspace = true
 sys-locale = "0.3.2"
