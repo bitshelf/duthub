@@ -2,8 +2,9 @@ name: Crate Compile & Regression
 
 on:
   push:
-    branches: [main, next]
+    branches: [main]
   pull_request:
+    branches: [main]
 
 env:
   CARGO_TERM_COLOR: always
@@ -12,15 +13,19 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - name: Locate Windows SDK fxc.exe for GPUI shaders
         shell: pwsh
         run: |
-          $fxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\fxc.exe" -ErrorAction SilentlyContinue |
-            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          $fxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter fxc.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
           if ($fxc) { "GPUI_FXC_PATH=$fxc" | Out-File -FilePath $env:GITHUB_ENV -Append }
       - name: Format check
         run: cargo fmt --all --check
@@ -32,26 +37,30 @@ jobs:
   linux-native:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - name: Install Linux system dependencies
         run: sudo bash scripts/linux-deps.sh
       - name: Format check
         run: cargo fmt --all --check
-      - name: Clippy headless & TUI crates (all targets)
-        run: cargo clippy --workspace --exclude duthub-desktop --all-targets -- -D warnings
-      - name: Test headless & TUI crates
-        run: cargo test --workspace --exclude duthub-desktop
+      - name: Clippy workspace (all targets)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test headless, daemon, and TUI crates
+        run: cargo test --workspace --exclude duthub-desktop --exclude duthub
 
   linux-aarch64-musl:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           targets: aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - name: Install aarch64-linux-musl cross toolchain
         run: |
           mkdir -p "$HOME/.local/toolchains"

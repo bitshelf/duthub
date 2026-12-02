@@ -1,0 +1,40 @@
+# Self-hosted Renovate for cargo dependency updates on main only.
+name: Renovate
+
+on:
+  schedule:
+    - cron: "0 3 1,15 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: renovate-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  renovate:
+    name: Self-hosted Renovate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      HAS_TOKEN: ${{ secrets.RENOVATE_TOKEN != '' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run self-hosted Renovate
+        if: env.HAS_TOKEN == 'true'
+        uses: renovatebot/github-action@1376d90bcd3a4d4e7393ae762eea56ac684aee38 # v48.0.0
+        with:
+          token: ${{ secrets.RENOVATE_TOKEN }}
+        env:
+          RENOVATE_REPOSITORIES: '["${{ github.repository }}"]'
+
+      - name: Report missing token
+        if: env.HAS_TOKEN != 'true'
+        run: |
+          echo "RENOVATE_TOKEN is not configured; skipping Renovate."
+          echo "Set the RENOVATE_TOKEN secret first, then dispatch this workflow again."
