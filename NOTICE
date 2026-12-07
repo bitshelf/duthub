@@ -38,6 +38,45 @@ and no licenses directory.
 See `docs/decisions/ADR-3-GOOSE-BUNDLE.md` §9 for the distribution contract and
 `scripts/release-gate.ps1` for the release checks.
 
+Third-party font: Cascadia Mono (bundled)
+-----------------------------------------
+
+duthub bundles the Cascadia Mono variable fonts and registers them with GPUI at
+startup, so the terminal and monospace UI do not depend on a system install.
+The files are unmodified copies from the official Cascadia Code release.
+
+  Files:     assets/fonts/cascadia-mono/CascadiaMono.ttf
+             assets/fonts/cascadia-mono/CascadiaMonoItalic.ttf
+             assets/fonts/cascadia-mono/OFL.txt
+  Source:    https://github.com/microsoft/cascadia-code
+  Release:   v2407.24 (CascadiaCode-2407.24.zip)
+  License:   SIL Open Font License, Version 1.1
+  Copyright: Copyright (c) 2019 - Present, Microsoft Corporation,
+             with Reserved Font Name Cascadia Code.
+
+The font files are not modified. The complete license text is embedded in
+`duthub.exe` (`apps/desktop/src/licenses.rs`, `include_str!`) and is viewable in
+the desktop app under Settings > About > Third-party licenses, so every shipped
+copy of the executable carries the copyright notice and license together with
+the font. The binary hashes and the download provenance are recorded in
+`assets/fonts/cascadia-mono/README.md`.
+
+Third-party icons: Lucide (bundled)
+-----------------------------------
+
+The desktop UI embeds the Lucide icon set through the `gpui-kit-assets` crate;
+the SVGs are compiled into the executable rather than installed or downloaded
+at runtime.
+
+  Files:     assets/licenses/lucide.txt (complete notice)
+  Source:    https://github.com/lucide-icons/lucide
+  License:   ISC License; the Feather-derived icons listed in the notice are MIT
+  Copyright: Copyright (c) 2026 Lucide Icons and Contributors
+             Feather-derived icons: Copyright (c) 2013-present Cole Bemis
+
+The complete notice is embedded in `duthub.exe` and is viewable in the desktop
+app under Settings > About > Third-party licenses.
+
 Third-party Rust crates inside duthub itself are covered by the CycloneDX SBOM
 and cargo-audit report shipped under `sbom/`. Third-party crates inside goose
 are the upstream release's responsibility; duthub does not audit them at release

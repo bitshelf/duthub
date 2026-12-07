@@ -74,7 +74,6 @@ pub fn render_settings(
         .child(terminal_font_panel(w, p, cx))
         .child(workspace_dir_panel(w, p, window, cx))
         .child(commands_panel(w, p, window, cx))
-        .child(agent_access_panel(w, p, window, cx))
         .child(a2a_panel(w, p, window, cx))
         .child(global_alerts_panel(w, p, cx))
         .child(config_files_panel(w, p, window, cx))
@@ -114,21 +113,28 @@ fn appearance_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Wor
         cx,
     );
 
-    let theme_options = vec![
-        (i18n::label("themeDark").to_owned(), 0),
-        (i18n::label("themeLight").to_owned(), 1),
-    ];
-    let theme_idx = usize::from(matches!(w.theme_mode, crate::theme::ThemeMode::Light));
+    let theme_options: Vec<(String, usize)> = crate::theme::ThemeMode::ALL
+        .iter()
+        .enumerate()
+        .map(|(idx, mode)| (i18n::label(mode.i18n_key()).to_owned(), idx))
+        .collect();
+    let theme_idx = crate::theme::ThemeMode::ALL
+        .iter()
+        .position(|&mode| mode == w.theme_mode)
+        .unwrap_or(0);
     let theme_select = w.settings_select_field(
         "set-theme-select",
         theme_options[theme_idx].0.clone(),
         theme_options,
         Some(theme_idx),
         std::sync::Arc::new(|this, idx, _, cx| {
-            let new_theme = if idx == 1 { "light" } else { "dark" };
+            let selected = crate::theme::ThemeMode::ALL
+                .get(idx)
+                .copied()
+                .unwrap_or_default();
             let mut next = this.settings.clone();
-            new_theme.clone_into(&mut next.appearance.theme);
-            this.theme_mode = crate::theme::ThemeMode::from_setting(new_theme);
+            selected.id().clone_into(&mut next.appearance.theme);
+            this.theme_mode = selected;
             this.sync_brand_theme(cx);
             this.persist_settings(next);
             cx.notify();
@@ -164,7 +170,7 @@ fn appearance_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Wor
         .child(setting_row(
             i18n::label("theme"),
             i18n::label("themeDesc"),
-            div().w(px(160.)).child(theme_select),
+            div().w(px(260.)).child(theme_select),
             p,
         ))
         .child(setting_row(
@@ -280,15 +286,13 @@ fn workspace_dir_panel(
     cx: &mut Context<Workbench>,
 ) -> Div {
     let dir_val = w.settings_input_value(In::WorkDir);
-    let dir_field = w.settings_text_field(
-        In::WorkDir,
-        &dir_val,
-        &w.core.local_workdir().display().to_string(),
-        true,
-        p,
-        window,
-        cx,
-    );
+    let dir_placeholder = w
+        .core
+        .host_info()
+        .and_then(|h| h.workdir)
+        .unwrap_or_else(|| w.core.local_workdir().display().to_string());
+    let dir_field =
+        w.settings_text_field(In::WorkDir, &dir_val, &dir_placeholder, true, p, window, cx);
     let gib_val = w.settings_input_value(In::DutStorageGib);
     let gib_field = w.settings_text_field(In::DutStorageGib, &gib_val, "10", true, p, window, cx);
 
@@ -490,6 +494,35 @@ fn commands_panel(
     settings_panel_with_header(header, body, p)
 }
 
+/// The MCP settings page: the global endpoint with its administrator
+/// credentials, plus listener and LAN policy. Per-DUT endpoints stay on the
+/// connection page; this page only explains where they live.
+pub fn render_mcp_settings(
+    w: &mut Workbench,
+    p: &'static Palette,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .min_h_0()
+        .max_w(px(980.))
+        .mx_auto()
+        .w_full()
+        .pb(px(24.))
+        .child(
+            div().pb(px(10.)).child(
+                div()
+                    .text_size(px(21.))
+                    .font_weight(FontWeight(650.0))
+                    .text_color(p.text)
+                    .child(i18n::label("mcpSettingsTitle")),
+            ),
+        )
+        .child(agent_access_panel(w, p, window, cx))
+}
+
 fn agent_access_panel(
     w: &mut Workbench,
     p: &'static Palette,
@@ -567,6 +600,7 @@ fn agent_access_panel(
     );
 
     let mut body = div().flex().flex_col();
+    body = body.child(subtle(i18n::label("mcpSettingsIntro"), p));
     body = body
         .child(setting_row(
             i18n::label("agentAccessAuthSwitch"),
@@ -786,6 +820,7 @@ fn agent_access_panel(
         .collect();
     body = body.child(
         aa_section(i18n::label("agentAccessCredentialsSection"), p)
+            .child(subtle(i18n::label("agentAccessDutEndpointsNote"), p))
             .child(
                 div()
                     .flex()
@@ -1463,6 +1498,7 @@ fn config_files_panel(
                                                 match this.core.config_import(&json_text) {
                                                     Ok(()) => {
                                                         this.refresh_config();
+                                                        this.sync_brand_theme(c);
                                                         this.refresh_mcp();
                                                         this.status_toast = Some(
                                                             "Imported settings.json".to_owned(),

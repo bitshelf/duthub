@@ -555,10 +555,7 @@ pub fn terminal_col_for_x(
 /// Active selection highlight color matching `legacy` dark/light contrast.
 #[must_use]
 pub fn terminal_selection_bg(p: &Palette, mode: ThemeMode) -> Rgba {
-    let alpha = match mode {
-        ThemeMode::Dark => 0.36,
-        ThemeMode::Light => 0.24,
-    };
+    let alpha = if mode.is_dark() { 0.36 } else { 0.24 };
     Rgba {
         r: p.blue.r,
         g: p.blue.g,
@@ -613,7 +610,7 @@ pub fn render_snapshot_row_item(
         .children(segments.into_iter().map(|seg| {
             let mut cell = div().flex_shrink_0().whitespace_nowrap();
             if seg.is_cursor {
-                cell = cell.bg(p.accent).text_color(p.term);
+                cell = cell.bg(p.accent).text_color(p.accent_contrast);
             } else {
                 let fg = seg
                     .color
