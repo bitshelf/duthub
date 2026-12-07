@@ -16,9 +16,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # nightly-2026-11-26
         with:
-          toolchain: stable
+          toolchain: nightly-2026-11-26
 
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
 
@@ -37,7 +37,7 @@ jobs:
         shell: pwsh
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --locked --release -p duthub
+        run: cargo --config .cargo/bundle-config.toml build --locked --release -p duthub
 
       - name: Stage Windows artifact
         shell: pwsh
@@ -56,9 +56,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # nightly-2026-11-26
         with:
-          toolchain: stable
+          toolchain: nightly-2026-11-26
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
 
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
@@ -77,7 +77,7 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=+crt-static
         run: |
-          cargo build --locked --release --target x86_64-unknown-linux-musl -p duthubd
+          cargo --config .cargo/bundle-config.toml build --locked --release --target x86_64-unknown-linux-musl -p duthubd
           bin="target/x86_64-unknown-linux-musl/release/duthubd"
           if readelf -l "$bin" | grep -q "INTERP"; then
             echo "ERROR: $bin is dynamically linked" >&2
@@ -104,9 +104,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # nightly-2026-11-26
         with:
-          toolchain: stable
+          toolchain: nightly-2026-11-26
 
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
 
@@ -114,7 +114,7 @@ jobs:
         run: sudo bash scripts/linux-deps.sh
 
       - name: Build combined Linux duthub (server + GPUI client)
-        run: cargo build --locked --release -p duthub
+        run: cargo --config .cargo/bundle-config.toml build --locked --release -p duthub
 
       - name: Stage Linux combined artifact
         run: |

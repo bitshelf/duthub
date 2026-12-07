@@ -1,0 +1,10 @@
+# CI-only overrides, passed via `cargo --config .cargo/ci-config.toml ...`.
+# Arrays are joined with .cargo/config.toml, so existing rustflags are kept.
+
+[target.'cfg(all())']
+# Promote every rustc warning, including tests and build scripts, to an error.
+rustflags = ["-D", "warnings"]
+
+[profile.dev]
+# CI artifacts do not need full debug info.
+debug = "limited"

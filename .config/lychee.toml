@@ -1,0 +1,19 @@
+# Link-checker configuration for documentation. Run:
+#   lychee --config .config/lychee.toml '.specify/specs/**/*.md' '.specify/memory/*.md' 'docs/**/*.md' '*.md'
+
+max_retries = 3
+retry_wait_time = 5
+timeout = 30
+accept = ["200..=204", "429"]
+
+exclude = [
+    # Loopback and LAN endpoints that appear in API examples.
+    'https?://127\.0\.0\.1(:\d+)?(/.*)?',
+    'https?://localhost(:\d+)?(/.*)?',
+    'https?://192\.168\.\d+\.\d+(:\d+)?(/.*)?',
+    # Sites that block or throttle automated requests.
+    'https://openai\.com(/.*)?',
+    'https://platform\.openai\.com(/.*)?',
+    'https://console\.anthropic\.com(/.*)?',
+    'https://www\.perplexity\.ai(/.*)?',
+]

@@ -1,0 +1,51 @@
+# Spell-check configuration for typos-cli.
+# typos does not auto-discover this path; run:
+#   typos --config .config/typos.toml
+
+[files]
+ignore-files = true
+ignore-hidden = false
+extend-exclude = [
+    ".git/",
+    "target/",
+    "dist/",
+    ".duthub/",
+    ".botgate/",
+    ".specify/tmp/",
+    ".specify/scripts/",
+    ".agents/rustbot-init.meta",
+    ".agents/engineer-pack/",
+    ".agents/expert-pack/",
+    ".agents/knowledge/",
+    ".agents/test-pack/",
+    ".agents/tools/",
+    ".agents/skills/rb-*/",
+    ".agents/skills/using-rustbot/",
+    # Generated UI replica and one-off audit artifacts.
+    "docs/SerialMCP.html",
+    "duthub-architecture-audit.html",
+]
+
+[default]
+check-filename = true
+
+[default.extend-words]
+# Project names, device-under-test vocabulary, and dependency crates.
+duthub = "duthub"
+duthubd = "duthubd"
+dut = "dut"
+duts = "duts"
+gpui = "gpui"
+mxc = "mxc"
+russh = "russh"
+rockusb = "rockusb"
+flate = "flate"
+writeable = "writeable"
+unpoisoned = "unpoisoned"
+# Upstream product names and deliberate word variants used in docs.
+ratatui = "ratatui"
+nin = "nin"
+unparseable = "unparseable"
+compileable = "compileable"
+# "mis-resolved" is split into "mis" and "resolved" by the tokenizer.
+mis = "mis"

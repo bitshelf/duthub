@@ -5,11 +5,14 @@ Rust 工作区，桌面应用使用 gpui-kit。修改前先读本文件，按任
 ## 构建与验收
 
 - 源码与新增测试使用 Rust。Node 和 Perl 仅用于既有资产生成器。
+- 工具链由 `rust-toolchain.toml` 固定为 `nightly-2026-11-26`；该 nightly 默认全局启用新一代 trait solver。遇到上游回归时用 `RUSTFLAGS=-Znext-solver=coherence` 临时退回，并在提交说明中记录原因。
+- 工作区默认成员为 `apps/duthub`：Debug 运行 `cargo run`（保留控制台日志），Release 运行 `cargo run --release`（仅 Release 隐藏控制台窗口），全量测试运行 `cargo test --workspace`。
 - Cargo 编译产物统一写入本仓库的 target/，禁止使用仓库外的 CARGO_TARGET_DIR（例外：Linux 远程构建机 `/home` 空间受限时允许使用 `CARGO_TARGET_DIR=/var/tmp/duthub-target`）。存在并行构建时，先确认目标目录和进程归属。
 - 在仓库根目录运行 cargo xtask check。门禁依次检查 cargo fmt --all --check、cargo clippy --workspace --all-targets --all-features -- -D warnings（含 pedantic）与 cargo test --workspace。全功能验收另跑 cargo test --workspace --all-features。
 - Git 钩子由 prek 管理（prek.toml）。首次克隆后运行 cargo install --locked prek --version 0.6.0（钩子运行器全局安装）、cargo bin --install（typos、lychee、cargo-nextest 装到项目内 .bin/，不要全局安装）与 prek install。pre-commit 检查与 cargo xtask check 一致的 fmt、clippy、测试，以及 typos 与合并冲突；pre-push 同样复核 fmt、clippy 与测试。
+- 针对尚未 push 的历史提交缺陷，使用 `git commit --fixup=<origin_sha>` 并在验收后通过 `GIT_SEQUENCE_EDITOR=: git rebase -i --autosquash` 直接并入原引入提交，不保留独立的 `fix` commit。
 - 只有涉及窗口渲染时才加 --desktop-self-test（或运行 cargo xtask self-test）。真实测试区分软件、原生 Windows 与硬件结果。涉及 unsafe 时运行目标相关的 cargo +nightly miri test，记录平台限制，Win32 路径补原生测试。
-- Windows release 链接前确认对应 Duthub.exe / duthub-mcp.exe 已退出。遇到锁定或 PDB 竞争先核对正在运行的实例、构建路径和产物，不终止其他任务的进程。Windows FXC 路径由 .cargo/config.toml 和 CI 探测提供。
+- Windows release 链接前确认对应 Duthub.exe / duthub-mcp.exe 已退出。遇到锁定或 PDB 竞争先核对正在运行的实例、构建路径和产物，不终止其他任务的进程。Windows 的 fxc.exe 由 gpui-pre 自动探测（GPUI_FXC_PATH、PATH、Windows SDK 注册表）与 CI 探测提供；不要在 .cargo/config.toml 中硬编码 SDK 路径。
 - 保留既有行为验收与测试覆盖。断言仅随确认后的产品契约变更同步。需要串口输入、继电器、烧录或电源实动时，先核对 DUT、端口、通道和授权。提交说明写清改动及原因。不 push。
 - 本仓库采用 GitHub Spec Kit（`.specify/memory/` + `.specify/specs/`）作为规范唯一真相源，搭配 RustBot 技能与 `bot-gate`（`bot-gate.toml`）做结构化质量门禁；不引入顶层 `specs/`、`openspec/` 或 `.codex/`。修改对外 `pub` API、IPC/MCP 协议、数据模型、状态机或安全边界时，须在同一次变更中同步更新对应 `.specify/specs/` 文档。
 
@@ -22,6 +25,7 @@ Rust 工作区，桌面应用使用 gpui-kit。修改前先读本文件，按任
 - 全部库 crate（`crates/*`）强制 `#![forbid(unsafe_code)]`，集成测试（`crates/*/tests/`）同样禁止 `unsafe`。平台 FFI `unsafe` 只允许出现在 `platform/duthub-platform/src/win32/`；`apps/*` 及 `platform/duthub-platform` 非 Windows 模块一律不得包含 `unsafe`。每个 `unsafe` 块或 `unsafe impl` 紧邻英文 `// SAFETY:` 注释，指出不变量及调用方或本地实现如何建立它；禁止模块级屏蔽 `undocumented_unsafe_blocks`。每个 `unsafe fn` 的 rustdoc 必须包含 `# Safety` 章节（`missing_safety_doc = "deny"`）。审核别名、初始化、线程约束、`Send`/`Sync`、`Drop` 和 unwind。
 - 测试环境变量用 Command::env 启动隔离子进程，或为查询注入依赖。Tokio 的单线程运行时无法保证整个进程没有并发环境访问。
 - UI 优先使用 gpui-kit 组件。输入状态跨帧保留，在外部模型或编辑目标变化时更新。异步选择结果回填前核对 DUT 和编辑范围。不要叠加告警与表单 Dialog，避免关闭错层。
+- 引入按许可证需在产品内声明的第三方资产/依赖时，当次同步写入 `NOTICE` 与「关于」页（`apps/desktop/src/licenses.rs`）；合规前提下展示务必最简少字（默认仅列组件与协议，原文按需展开）。
 - 参考 [Microsoft Pragmatic Rust Guidelines](https://microsoft.github.io/rust-guidelines/guidelines/checklist/)、[Rust API Guidelines](https://rust-lang.github.io/api-guidelines/checklist/)、[Rustonomicon](https://doc.rust-lang.org/nomicon/) 和 [std SAFETY 注释规范](https://std-dev-guide.rust-lang.org/policy/safety-comments.html)。
 
 ## 持久化与设备
