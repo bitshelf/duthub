@@ -29,7 +29,8 @@ use crate::session::LineEnding;
 #[cfg_attr(not(feature = "real-hardware"), allow(dead_code))]
 pub(crate) const TX_MERGE_BYTES: usize = 256;
 
-/// Merge consecutive queued byte writes with the same lease context.
+/// Merge consecutive queued byte writes with the same lease context and the
+/// same annotation flag, so a batch is shown exactly the way it was queued.
 /// Return the first incompatible command for ordered dispatch by the caller.
 /// Keep each original command separate in the batch for auditing.
 /// The admission check already ran for each command.
@@ -39,6 +40,7 @@ pub(crate) fn absorb_keystrokes(
     cmd_rx: &mut tokio::sync::mpsc::Receiver<SessionCommand>,
     first: Vec<u8>,
     lease: Option<&WriteCtx>,
+    annotate: bool,
 ) -> (Vec<Vec<u8>>, Option<SessionCommand>) {
     let total = |batch: &[Vec<u8>]| batch.iter().map(std::vec::Vec::len).sum::<usize>();
     let mut batch = vec![first];
@@ -48,7 +50,11 @@ pub(crate) fn absorb_keystrokes(
             Ok(SessionCommand::WriteBytes {
                 bytes: more,
                 lease: more_lease,
-            }) if more_lease.as_ref() == lease && total(&batch) + more.len() <= TX_MERGE_BYTES => {
+                annotate: more_annotate,
+            }) if more_lease.as_ref() == lease
+                && more_annotate == annotate
+                && total(&batch) + more.len() <= TX_MERGE_BYTES =>
+            {
                 batch.push(more);
             }
             Ok(other) => {
@@ -65,9 +71,12 @@ pub(crate) fn absorb_keystrokes(
 pub enum SessionCommand {
     /// A line of input with or without an existing line ending.
     /// The lease context comes from write admission and can be absent on permitted unleased paths.
+    /// `annotate` marks a write an operator cannot see being typed (an Agent's),
+    /// so the session publishes it as a `[TX]` line.
     Write {
         text: String,
         lease: Option<WriteCtx>,
+        annotate: bool,
     },
     /// A complete multiline heartbeat probe with its source script for the demo.
     WriteHeartbeatBatch {
@@ -77,9 +86,11 @@ pub enum SessionCommand {
     },
     /// Send keyboard bytes as supplied, including Enter and Backspace.
     /// The hardware path adds neither a line ending nor local echo.
+    /// `annotate` has the same meaning as on `Write`.
     WriteBytes {
         bytes: Vec<u8>,
         lease: Option<WriteCtx>,
+        annotate: bool,
     },
     /// Change the baud rate. Hardware sessions reopen the port.
     SetBaud(u32),
@@ -102,20 +113,30 @@ pub enum SessionCommand {
 impl std::fmt::Debug for SessionCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Write { text, lease } => f
+            Self::Write {
+                text,
+                lease,
+                annotate,
+            } => f
                 .debug_struct("Write")
                 .field("text_len", &text.len())
                 .field("lease", lease)
+                .field("annotate", annotate)
                 .finish(),
             Self::WriteHeartbeatBatch { text, lease, .. } => f
                 .debug_struct("WriteHeartbeatBatch")
                 .field("text_len", &text.len())
                 .field("lease", lease)
                 .finish_non_exhaustive(),
-            Self::WriteBytes { bytes, lease } => f
+            Self::WriteBytes {
+                bytes,
+                lease,
+                annotate,
+            } => f
                 .debug_struct("WriteBytes")
                 .field("bytes_len", &bytes.len())
                 .field("lease", lease)
+                .field("annotate", annotate)
                 .finish(),
             Self::SetBaud(baud) => f.debug_tuple("SetBaud").field(baud).finish(),
             Self::Resize { cols, rows } => f
@@ -527,7 +548,7 @@ impl SessionCtx {
         )
     }
 
-    /// The demo echoes transmitted text into the terminal stream.
+    /// The demo echoes every transmitted line into the terminal stream.
     pub fn emit_tx(&self, wire_payload: &str, display_text: &str) {
         #[cfg(test)]
         self.bus
@@ -535,16 +556,27 @@ impl SessionCtx {
             .lock()
             .unwrap()
             .extend_from_slice(wire_payload.as_bytes());
-        let display = single_line_tx(display_text);
+        self.publish_tx(wire_payload.as_bytes(), display_text);
+    }
+
+    /// Put a write in front of every reader as a `[TX]` line: the audit log,
+    /// the terminal stream the desktop and MCP read, and anything else that
+    /// follows the session. Returns the published line so a driver can print
+    /// the same text into its terminal grid. The hardware driver calls this
+    /// for Agent writes, which the device does not echo back; an operator's
+    /// own keystrokes and the heartbeat probe are not annotated.
+    pub fn publish_tx(&self, wire_payload: &[u8], display_text: &str) -> String {
+        let note = format!("[TX] {}", single_line_tx(display_text));
         self.enqueue_log(LogMsg::Tx {
             wire_activity: !wire_payload.is_empty(),
-            text: format!("[TX] {display}"),
+            text: note.clone(),
         });
         self.bus.publish(
             &self.session_id,
             &self.dut_id,
-            crate::bus::chunk(format!("[TX] {display}"), ChunkStyle::Good),
+            crate::bus::chunk(note.clone(), ChunkStyle::Good),
         );
+        note
     }
 
     /// Real line writes store a TX annotation in the text log.
@@ -639,11 +671,56 @@ impl Drop for SessionCtx {
     }
 }
 
-/// Escape CR and LF as text in TX annotations.
-/// This keeps each annotation on one log line.
-/// Readers cannot mistake continuations for device output.
-fn single_line_tx(text: &str) -> String {
-    text.replace('\r', "\\r").replace('\n', "\\n")
+/// Escape CR, LF, and control characters as printable text in TX annotations.
+/// This keeps each annotation on one log line without allowing terminal escape
+/// injection, so readers cannot mistake continuations or controls for device output.
+pub(crate) fn single_line_tx(text: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\x00'..='\x1f' => {
+                out.push('^');
+                out.push(char::from((ch as u8) + b'@'));
+            }
+            '\x7f' => out.push_str("^?"),
+            '\u{80}'..='\u{9f}' => {
+                // Writing into a `String` cannot fail.
+                let _ = write!(out, "\\x{:02X}", ch as u32);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Render raw key bytes for a `[TX]` annotation.
+/// Printable ASCII is shown as typed and every other byte in caret notation
+/// (`^C` for Ctrl+C, `^[` for Esc), so a control key is never invisible.
+#[must_use]
+pub(crate) fn tx_bytes_display(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(bytes.len());
+    for &byte in bytes {
+        match byte {
+            0x20..=0x7e => out.push(char::from(byte)),
+            0x00..=0x1f => {
+                out.push('^');
+                out.push(char::from(byte + b'@'));
+            }
+            0x7f => out.push_str("^?"),
+            other => {
+                // Writing into a `String` cannot fail.
+                let _ = write!(out, "\\x{other:02X}");
+            }
+        }
+    }
+    out
 }
 
 /// Highlight kernel errors and prompts and render other lines normally.
@@ -702,7 +779,7 @@ pub async fn run_demo_session(
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
-            SessionCommand::Write { text, lease } => {
+            SessionCommand::Write { text, lease, .. } => {
                 // Actor-side `[E]` recheck: verify lease generation immediately before write;
                 // if stale or taken over, drop the write (note + audit) without touching serial.
                 if !ctx.admit_actor_write(&lease) {
@@ -749,10 +826,17 @@ pub async fn run_demo_session(
                     ChunkStyle::Dim,
                 );
             }
-            SessionCommand::WriteBytes { bytes, lease } => {
+            SessionCommand::WriteBytes {
+                bytes,
+                lease,
+                annotate,
+            } => {
                 // Actor-side `[E]` recheck (same as `Write`).
                 if !ctx.admit_actor_write(&lease) {
                     continue;
+                }
+                if annotate && !bytes.is_empty() {
+                    let _ = ctx.publish_tx(&bytes, &tx_bytes_display(&bytes));
                 }
                 // Demo has no emulator: echo keystroke bytes via lossy UTF-8.
                 let command = String::from_utf8_lossy(&bytes).trim().to_string();
@@ -851,6 +935,7 @@ mod tests {
         tx.send(SessionCommand::Write {
             text: "uname -a\n".into(),
             lease: None,
+            annotate: false,
         })
         .await
         .unwrap();
@@ -892,6 +977,7 @@ mod tests {
         tx.send(SessionCommand::Write {
             text: "echo-a".into(),
             lease: None,
+            annotate: false,
         })
         .await
         .unwrap();
@@ -901,6 +987,7 @@ mod tests {
         tx.send(SessionCommand::Write {
             text: "echo-b".into(),
             lease: None,
+            annotate: false,
         })
         .await
         .unwrap();
@@ -949,6 +1036,7 @@ mod tests {
         tx.send(SessionCommand::Write {
             text: "stale-cmd".into(),
             lease: stale,
+            annotate: false,
         })
         .await
         .unwrap();
@@ -1034,6 +1122,98 @@ mod tests {
             ".log must not contain unprefixed [TX] continuation lines: {text:?}"
         );
         assert!(!dir.join("sess-txml.bin").exists());
+    }
+
+    /// `publish_tx` is what the hardware driver uses for an Agent's write. It
+    /// returns the one line every reader gets: on the bus for the desktop and
+    /// MCP, in the `.log` for audit.
+    #[test]
+    fn publish_tx_returns_the_line_it_publishes() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target/test-tmp/demo/tx-publish")
+            .join(std::process::id().to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+        let bus = Arc::new(EventBus::new(64));
+        let logs = Arc::new(std::sync::Mutex::new(
+            SessionLogWriter::new(&dir, "sess-txpub").unwrap(),
+        ));
+        let ctx = SessionCtx::new("dut-txpub", "sess-txpub", bus.clone()).with_logs(logs);
+        let note = ctx.publish_tx(b"rockusb 0 mmc 0\r", "rockusb 0 mmc 0\r");
+        assert_eq!(note, "[TX] rockusb 0 mmc 0\\r");
+        let chunks: Vec<(String, ChunkStyle)> = bus
+            .read_log("sess-txpub", 0, usize::MAX)
+            .iter()
+            .filter_map(|e| match &e.event {
+                UiEvent::SerialChunk { text, style } => Some((text.clone(), *style)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chunks, vec![(note.clone(), ChunkStyle::Good)]);
+        ctx.flush_logs();
+        let text = std::fs::read_to_string(dir.join("sess-txpub.log")).unwrap();
+        assert!(
+            text.lines().any(|line| line == note),
+            ".log must hold the published line: {text:?}"
+        );
+    }
+
+    /// Control keys have no printed form: they are shown in caret notation so
+    /// a `[TX]` line never hides what was sent.
+    #[test]
+    fn key_bytes_display_uses_caret_notation_for_controls() {
+        assert_eq!(tx_bytes_display(b"\x03"), "^C");
+        assert_eq!(tx_bytes_display(b"\x1b[B"), "^[[B");
+        assert_eq!(tx_bytes_display(b"ls\r"), "ls^M");
+        assert_eq!(tx_bytes_display(b"S 2\x7f\xff"), "S 2^?\\xFF");
+        assert_eq!(tx_bytes_display(b""), "");
+    }
+
+    #[test]
+    fn single_line_tx_escapes_ansi_and_control_bytes() {
+        assert_eq!(
+            single_line_tx("\x1b[2J\x1b]0;pwn\x07\x00\t\x7f\u{9b}2J\r\n测试"),
+            "^[[2J^[]0;pwn^G^@\\t^?\\x9B2J\\r\\n测试"
+        );
+    }
+
+    #[tokio::test]
+    async fn demo_session_annotates_only_annotated_write_bytes() {
+        let bus = Arc::new(EventBus::new(128));
+        let ctx = SessionCtx::new("dut-demo-tx", "sess-demo-tx", bus.clone());
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let handle = tokio::spawn(run_demo_session(ctx, rx, 0));
+
+        tx.send(SessionCommand::WriteBytes {
+            bytes: b"ls".to_vec(),
+            lease: None,
+            annotate: false,
+        })
+        .await
+        .unwrap();
+        tx.send(SessionCommand::WriteBytes {
+            bytes: b"\x03".to_vec(),
+            lease: None,
+            annotate: true,
+        })
+        .await
+        .unwrap();
+        tx.send(SessionCommand::Close).await.unwrap();
+        handle.await.unwrap();
+
+        let tx_notes: Vec<String> = bus
+            .read_log("sess-demo-tx", 0, usize::MAX)
+            .into_iter()
+            .filter_map(|e| match e.event {
+                UiEvent::SerialChunk { text, style }
+                    if style == ChunkStyle::Good && text.starts_with("[TX] ") =>
+                {
+                    Some(text)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tx_notes, vec!["[TX] ^C".to_owned()]);
     }
 
     /// The writer persists text entries in enqueue order.
@@ -1129,6 +1309,7 @@ mod tests {
             tx.try_send(SessionCommand::WriteBytes {
                 bytes: p.to_vec(),
                 lease: lease.cloned(),
+                annotate: false,
             })
             .unwrap();
         }
@@ -1144,7 +1325,7 @@ mod tests {
             generation: 3,
         });
         push_writes(&tx, lease.as_ref(), &[b"a", b"bc", b"def"]);
-        let (batch, deferred) = absorb_keystrokes(&mut rx, b"x".to_vec(), lease.as_ref());
+        let (batch, deferred) = absorb_keystrokes(&mut rx, b"x".to_vec(), lease.as_ref(), false);
         assert!(deferred.is_none(), "no foreign command should remain");
         assert_eq!(
             batch.concat(),
@@ -1169,19 +1350,19 @@ mod tests {
         push_writes(&tx, agent.as_ref(), &[b"agent"]);
         tx.try_send(SessionCommand::Resize { cols: 80, rows: 24 })
             .unwrap();
-        let (batch, deferred) = absorb_keystrokes(&mut rx, b"gui".to_vec(), gui.as_ref());
+        let (batch, deferred) = absorb_keystrokes(&mut rx, b"gui".to_vec(), gui.as_ref(), false);
         assert_eq!(
             batch,
             vec![b"gui".to_vec()],
             "foreign lease must not be merged"
         );
-        let Some(SessionCommand::WriteBytes { bytes, lease }) = deferred else {
+        let Some(SessionCommand::WriteBytes { bytes, lease, .. }) = deferred else {
             panic!("Return input with a different lease to the queue");
         };
         assert_eq!(bytes, b"agent".to_vec());
         assert_eq!(lease, agent);
         // Absorb again: `Resize` must be returned untouched.
-        let (batch, deferred) = absorb_keystrokes(&mut rx, b"z".to_vec(), agent.as_ref());
+        let (batch, deferred) = absorb_keystrokes(&mut rx, b"z".to_vec(), agent.as_ref(), false);
         assert_eq!(
             batch,
             vec![b"z".to_vec()],
@@ -1191,6 +1372,33 @@ mod tests {
             panic!("Return the Resize command unchanged");
         };
         assert_eq!((cols, rows), (80, 24));
+    }
+
+    /// A person's keystrokes and an Agent's are annotated differently, so the
+    /// same lease never merges them into one write.
+    #[test]
+    fn different_annotation_flags_are_deferred() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let lease = Some(WriteCtx {
+            lease_id: "lease-1".into(),
+            generation: 1,
+        });
+        push_writes(&tx, lease.as_ref(), &[b"gui"]);
+        let (batch, deferred) = absorb_keystrokes(&mut rx, b"\x03".to_vec(), lease.as_ref(), true);
+        assert_eq!(
+            batch,
+            vec![b"\x03".to_vec()],
+            "an unannotated keystroke must stay separate"
+        );
+        let Some(SessionCommand::WriteBytes {
+            bytes,
+            lease: l,
+            annotate,
+        }) = deferred
+        else {
+            panic!("Return the unannotated keystroke to the queue");
+        };
+        assert_eq!((bytes, l, annotate), (b"gui".to_vec(), lease, false));
     }
 
     /// Truncate at the merge byte cap: oversized keystrokes are deferred whole without splitting.
@@ -1206,11 +1414,15 @@ mod tests {
         tx.try_send(SessionCommand::WriteBytes {
             bytes: big2.clone(),
             lease: lease.clone(),
+            annotate: false,
         })
         .unwrap();
-        let (batch, deferred) = absorb_keystrokes(&mut rx, big, lease.as_ref());
+        let (batch, deferred) = absorb_keystrokes(&mut rx, big, lease.as_ref(), false);
         assert_eq!(batch.iter().map(std::vec::Vec::len).sum::<usize>(), 200);
-        let Some(SessionCommand::WriteBytes { bytes, lease: l }) = deferred else {
+        let Some(SessionCommand::WriteBytes {
+            bytes, lease: l, ..
+        }) = deferred
+        else {
             panic!("Leave the entire oversized input for the next batch");
         };
         assert_eq!(bytes, big2, "oversized keystroke must not be split");
@@ -1222,7 +1434,7 @@ mod tests {
     fn empty_queue_returns_first_only() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         drop(tx);
-        let (batch, deferred) = absorb_keystrokes(&mut rx, b"only".to_vec(), None);
+        let (batch, deferred) = absorb_keystrokes(&mut rx, b"only".to_vec(), None, false);
         assert_eq!(batch, vec![b"only".to_vec()]);
         assert!(deferred.is_none());
     }
@@ -1246,7 +1458,7 @@ mod tests {
             lease.as_ref(),
             &[one_fiftysix.as_slice(), ten.as_slice()],
         );
-        let (batch, deferred) = absorb_keystrokes(&mut rx, hundred, lease.as_ref());
+        let (batch, deferred) = absorb_keystrokes(&mut rx, hundred, lease.as_ref(), false);
         assert_eq!(
             batch.len(),
             2,
@@ -1261,7 +1473,10 @@ mod tests {
             deferred.is_none(),
             "exiting at exact cap must not pull the next command"
         );
-        let SessionCommand::WriteBytes { bytes, lease: l } = rx.try_recv().unwrap() else {
+        let SessionCommand::WriteBytes {
+            bytes, lease: l, ..
+        } = rx.try_recv().unwrap()
+        else {
             panic!("Expected the remaining command to be keyboard input");
         };
         assert_eq!(
@@ -1284,14 +1499,17 @@ mod tests {
         let at_cap = vec![b'x'; TX_MERGE_BYTES];
         let small = vec![b'y'; 5];
         push_writes(&tx, lease.as_ref(), &[small.as_slice()]);
-        let (batch, deferred) = absorb_keystrokes(&mut rx, at_cap.clone(), lease.as_ref());
+        let (batch, deferred) = absorb_keystrokes(&mut rx, at_cap.clone(), lease.as_ref(), false);
         assert_eq!(
             batch,
             vec![at_cap],
             "at cap: batch holds only the first command without splitting"
         );
         assert!(deferred.is_none());
-        let SessionCommand::WriteBytes { bytes, lease: l } = rx.try_recv().unwrap() else {
+        let SessionCommand::WriteBytes {
+            bytes, lease: l, ..
+        } = rx.try_recv().unwrap()
+        else {
             panic!("Leave the entire same-lease command for the next batch");
         };
         assert_eq!(bytes, small);
@@ -1311,19 +1529,25 @@ mod tests {
         let cmds: Vec<Vec<u8>> = (0..10u8).map(|i| vec![b'0' + i; 60]).collect();
         let rest: Vec<&[u8]> = cmds[1..].iter().map(std::vec::Vec::as_slice).collect();
         push_writes(&tx, lease.as_ref(), &rest);
-        let (b1, d1) = absorb_keystrokes(&mut rx, cmds[0].clone(), lease.as_ref());
-        let Some(SessionCommand::WriteBytes { bytes, lease: l }) = d1 else {
+        let (b1, d1) = absorb_keystrokes(&mut rx, cmds[0].clone(), lease.as_ref(), false);
+        let Some(SessionCommand::WriteBytes {
+            bytes, lease: l, ..
+        }) = d1
+        else {
             panic!("Return the entire fifth command to the queue");
         };
         assert_eq!(bytes, cmds[4]);
         assert_eq!(l, lease);
-        let (b2, d2) = absorb_keystrokes(&mut rx, bytes, lease.as_ref());
-        let Some(SessionCommand::WriteBytes { bytes, lease: l }) = d2 else {
+        let (b2, d2) = absorb_keystrokes(&mut rx, bytes, lease.as_ref(), false);
+        let Some(SessionCommand::WriteBytes {
+            bytes, lease: l, ..
+        }) = d2
+        else {
             panic!("Return the entire ninth command to the queue");
         };
         assert_eq!(bytes, cmds[8]);
         assert_eq!(l, lease);
-        let (b3, d3) = absorb_keystrokes(&mut rx, bytes, lease.as_ref());
+        let (b3, d3) = absorb_keystrokes(&mut rx, bytes, lease.as_ref(), false);
         assert!(d3.is_none(), "entire burst should be consumed");
         for batch in [&b1, &b2, &b3] {
             assert!(
@@ -1362,7 +1586,7 @@ mod tests {
         push_writes(&tx, agent.as_ref(), &[c1.as_slice()]);
         push_writes(&tx, gui.as_ref(), &[c2.as_slice(), c3.as_slice()]);
         // Round 1: `c0` (gui) followed by foreign `c1` truncates immediately and returns `c1`.
-        let (b1, d1) = absorb_keystrokes(&mut rx, c0.clone(), gui.as_ref());
+        let (b1, d1) = absorb_keystrokes(&mut rx, c0.clone(), gui.as_ref(), false);
         assert_eq!(
             b1,
             vec![c0.clone()],
@@ -1371,6 +1595,7 @@ mod tests {
         let Some(SessionCommand::WriteBytes {
             bytes: deferred1,
             lease: l1,
+            ..
         }) = d1
         else {
             panic!("Return input with a different lease unchanged");
@@ -1378,11 +1603,12 @@ mod tests {
         assert_eq!(deferred1, c1);
         assert_eq!(l1, agent);
         // Round 2: deferred `c1` (agent) followed by gui `c2` truncates again, proving `c2` stayed before `c3`.
-        let (b2, d2) = absorb_keystrokes(&mut rx, deferred1, agent.as_ref());
+        let (b2, d2) = absorb_keystrokes(&mut rx, deferred1, agent.as_ref(), false);
         assert_eq!(b2, vec![c1.clone()]);
         let Some(SessionCommand::WriteBytes {
             bytes: deferred2,
             lease: l2,
+            ..
         }) = d2
         else {
             panic!("Return input with a different lease unchanged");
@@ -1390,7 +1616,7 @@ mod tests {
         assert_eq!(deferred2, c2);
         assert_eq!(l2, gui);
         // Round 3: `c2` and `c3` share the GUI lease and merge cleanly.
-        let (b3, d3) = absorb_keystrokes(&mut rx, deferred2, gui.as_ref());
+        let (b3, d3) = absorb_keystrokes(&mut rx, deferred2, gui.as_ref(), false);
         assert!(d3.is_none());
         assert_eq!(b3, vec![c2.clone(), c3.clone()]);
     }
@@ -1542,7 +1768,7 @@ mod tests {
             lease.as_ref(),
             &[second.as_slice(), backspace.as_slice()],
         );
-        let (batch, deferred) = absorb_keystrokes(&mut rx, b"l".to_vec(), lease.as_ref());
+        let (batch, deferred) = absorb_keystrokes(&mut rx, b"l".to_vec(), lease.as_ref(), false);
         assert!(deferred.is_none());
         assert_eq!(
             batch,

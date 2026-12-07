@@ -648,6 +648,9 @@ impl DeviceService {
     /// Check the writer identity while holding the registry lock, before `try_send`.
     /// The GUI has a human lease, and an Agent must authenticate its lease.
     /// See `WriteIdentity` for the system heartbeat exception.
+    ///
+    /// An Agent's line is annotated in the session as a `[TX]` line; a person's
+    /// keystrokes stay unannotated because the device echoes them.
     #[tracing::instrument(name = "serial.write", skip(self, text), fields(dut_id, len = text.len(), ok))]
     #[expect(
         clippy::needless_pass_by_value,
@@ -656,9 +659,10 @@ impl DeviceService {
     pub fn write_line(&self, dut_id: &str, writer: WriteIdentity, text: &str) -> DeviceResult<()> {
         // Collapse CRLF first so the standalone LF pass cannot leave duplicated CRs.
         let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
-        self.enqueue_line(dut_id, &writer, |lease| SessionCommand::Write {
+        self.enqueue_line(dut_id, &writer, |lease, annotate| SessionCommand::Write {
             text: normalized,
             lease,
+            annotate,
         })
     }
 
@@ -668,7 +672,7 @@ impl DeviceService {
         writer: &WriteIdentity,
         batch: Arc<heartbeat::HeartbeatBatch>,
     ) -> DeviceResult<()> {
-        self.enqueue_line(dut_id, writer, |lease| {
+        self.enqueue_line(dut_id, writer, |lease, _| {
             SessionCommand::WriteHeartbeatBatch {
                 text: batch.wire_text(),
                 batch,
@@ -677,11 +681,13 @@ impl DeviceService {
         })
     }
 
+    /// Queue a line write. The builder receives the admitted lease context and
+    /// whether the write must be annotated as an Agent's.
     fn enqueue_line(
         &self,
         dut_id: &str,
         writer: &WriteIdentity,
-        command: impl FnOnce(Option<WriteCtx>) -> SessionCommand,
+        command: impl FnOnce(Option<WriteCtx>, bool) -> SessionCommand,
     ) -> DeviceResult<()> {
         let registry = duthub_core::util::lock_unpoisoned(&self.registry);
         let Some(handle) = registry.get(dut_id) else {
@@ -689,10 +695,14 @@ impl DeviceService {
         };
         // Check the lease and generation at admission. MCP has already authorized the request.
         let lease = self.admit(dut_id, writer)?;
-        handle.cmd_tx.try_send(command(lease)).map_err(|e| match e {
-            tokio::sync::mpsc::error::TrySendError::Full(_) => DeviceError::Busy,
-            tokio::sync::mpsc::error::TrySendError::Closed(_) => DeviceError::Disconnected,
-        })
+        let annotate = Self::is_agent_write(writer);
+        handle
+            .cmd_tx
+            .try_send(command(lease, annotate))
+            .map_err(|e| match e {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => DeviceError::Busy,
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => DeviceError::Disconnected,
+            })
     }
 
     #[tracing::instrument(name = "serial.set_baud", skip(self), fields(dut_id, baud, ok))]
@@ -719,9 +729,11 @@ impl DeviceService {
             .map_err(|_| DeviceError::Disconnected)
     }
 
-    /// Queue raw keyboard bytes without appending a line ending or emitting a TX echo.
+    /// Queue raw keyboard bytes without appending a line ending.
     /// The UI uses this path for characters, CR for Enter, and DEL for Backspace.
     /// Admission and the serial actor enforce the same lease rules as `Self::write_line`.
+    /// A person's keystrokes produce no local echo; an Agent's bytes are
+    /// annotated as a `[TX]` line because control keys never come back.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "public API used by desktop callers"
@@ -736,17 +748,29 @@ impl DeviceService {
         let Some(handle) = registry.get(dut_id) else {
             return Err(DeviceError::NotFound);
         };
+        let annotate = Self::is_agent_write(&writer);
         let lease = self.admit(dut_id, &writer)?;
         handle
             .cmd_tx
             .try_send(session::SessionCommand::WriteBytes {
                 bytes: bytes.to_vec(),
                 lease,
+                annotate,
             })
             .map_err(|e| match e {
                 tokio::sync::mpsc::error::TrySendError::Full(_) => DeviceError::Busy,
                 tokio::sync::mpsc::error::TrySendError::Closed(_) => DeviceError::Disconnected,
             })
+    }
+
+    /// Whether a write comes from an Agent, directly or through an approval.
+    /// Such a write is audited as `write.admit` and annotated as a `[TX]` line:
+    /// nobody typed it at the keyboard, and the device does not echo control keys.
+    fn is_agent_write(writer: &WriteIdentity) -> bool {
+        matches!(
+            writer,
+            WriteIdentity::Agent { .. } | WriteIdentity::Approval
+        )
     }
 
     /// Check the lease before enqueuing a write and while holding the registry lock.
@@ -760,10 +784,8 @@ impl DeviceService {
             Ok(ctx) => {
                 // Skip per-keystroke GUI audit entries to avoid flooding the audit log.
                 // Record admitted Agent or preapproved writes as write.admit.
-                if matches!(
-                    writer,
-                    WriteIdentity::Agent { .. } | WriteIdentity::Approval
-                ) && let Some(audit) = &self.audit
+                if Self::is_agent_write(writer)
+                    && let Some(audit) = &self.audit
                 {
                     let who = match writer {
                         WriteIdentity::Approval => "approval",
@@ -976,6 +998,103 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Register a session whose command queue only the test reads, so the
+    /// commands the service builds can be inspected before any actor runs.
+    fn spy_session(
+        service: &DeviceService,
+        dut_id: &str,
+    ) -> tokio::sync::mpsc::Receiver<SessionCommand> {
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let logs = Arc::new(Mutex::new(
+            SessionLogWriter::new(&service.logs_dir, &format!("sess-{dut_id}")).unwrap(),
+        ));
+        let abort = service
+            .runtime
+            .spawn(std::future::pending::<()>())
+            .abort_handle();
+        duthub_core::util::lock_unpoisoned(&service.registry).insert(
+            crate::session::SessionHandle {
+                logs,
+                log_tx: None,
+                dut_id: dut_id.to_owned(),
+                session_id: format!("sess-{dut_id}"),
+                kind: SessionKind::Demo,
+                host: "local".to_owned(),
+                port: "COM0".to_owned(),
+                cmd_tx,
+                abort,
+                join: None,
+                opened_flag: Arc::new(AtomicBool::new(true)),
+                reconnect_notify: Arc::new(tokio::sync::Notify::new()),
+            },
+        );
+        cmd_rx
+    }
+
+    /// Only an Agent's writes reach the session flagged for annotation: a
+    /// person's keystrokes come back as device echo, the heartbeat is
+    /// duthub's own traffic, and an approved action is still the Agent's.
+    #[test]
+    fn only_agent_writes_are_flagged_for_annotation() {
+        let service = test_service("annotate-flag");
+        let mut commands = spy_session(&service, "dut-spy");
+
+        service
+            .write_line("dut-spy", WriteIdentity::gui(), "typed")
+            .unwrap();
+        service
+            .write_bytes("dut-spy", WriteIdentity::gui(), b"g")
+            .unwrap();
+        service
+            .write_line("dut-spy", WriteIdentity::system(), "heartbeat")
+            .unwrap();
+        service
+            .write_bytes("dut-spy", WriteIdentity::system(), b"s")
+            .unwrap();
+        service
+            .write_line("dut-spy", WriteIdentity::agent(None, None), "agent-cmd")
+            .unwrap();
+        service
+            .write_bytes("dut-spy", WriteIdentity::agent(None, None), b"\x03")
+            .unwrap();
+        service
+            .write_line("dut-spy", WriteIdentity::Approval, "approved-cmd")
+            .unwrap();
+        service
+            .write_bytes("dut-spy", WriteIdentity::Approval, b"a")
+            .unwrap();
+
+        let mut queued = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            match command {
+                SessionCommand::Write { text, annotate, .. } => {
+                    queued.push((text, annotate, "line"));
+                }
+                SessionCommand::WriteBytes {
+                    bytes, annotate, ..
+                } => queued.push((
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                    annotate,
+                    "keys",
+                )),
+                other => panic!("no other command was queued: {other:?}"),
+            }
+        }
+        assert_eq!(
+            queued,
+            vec![
+                ("typed".to_owned(), false, "line"),
+                ("g".to_owned(), false, "keys"),
+                ("heartbeat".to_owned(), false, "line"),
+                ("s".to_owned(), false, "keys"),
+                ("agent-cmd".to_owned(), true, "line"),
+                ("\x03".to_owned(), true, "keys"),
+                ("approved-cmd".to_owned(), true, "line"),
+                ("a".to_owned(), true, "keys"),
+            ]
+        );
     }
 
     #[test]

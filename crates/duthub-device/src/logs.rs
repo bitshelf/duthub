@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use duthub_core::{DeviceError, DeviceResult};
 
 const TEXT_ROTATE_BYTES: u64 = 2 * 1024 * 1024;
-const RAW_ROTATE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ROTATIONS: u32 = 20;
 type LogFile = BufWriter<Box<dyn Write + Send>>;
 
@@ -113,16 +112,11 @@ impl PortableArchive {
 
 impl SessionLogWriter {
     pub fn new(dir: &Path, session_id: &str) -> DeviceResult<Self> {
-        Self::with_limits(dir, session_id, TEXT_ROTATE_BYTES, RAW_ROTATE_BYTES)
+        Self::with_limits(dir, session_id, TEXT_ROTATE_BYTES)
     }
 
-    /// Override the rotation sizes for testing.
-    pub fn with_limits(
-        dir: &Path,
-        session_id: &str,
-        text_rotate_bytes: u64,
-        _raw_rotate_bytes: u64,
-    ) -> DeviceResult<Self> {
+    /// Override the rotation size for testing.
+    pub fn with_limits(dir: &Path, session_id: &str, text_rotate_bytes: u64) -> DeviceResult<Self> {
         std::fs::create_dir_all(dir)
             .map_err(|e| DeviceError::Invalid(format!("创建日志目录失败: {e}")))?;
         let mut writer = Self {
@@ -231,7 +225,7 @@ impl SessionLogWriter {
 
     pub(crate) fn append_rx(&mut self, bytes: Vec<u8>, text: &str) -> DeviceResult<()> {
         let Some(reference) = self.boot_reference.as_mut() else {
-            return self.append(&bytes, text);
+            return self.append_line(!bytes.is_empty(), text);
         };
         let (data, boundaries) = reference.partition(bytes);
         let mut start = 0;
@@ -273,7 +267,7 @@ impl SessionLogWriter {
         if bytes.is_empty() {
             return Ok(());
         }
-        self.append(bytes, &String::from_utf8_lossy(bytes))
+        self.append_line(true, &String::from_utf8_lossy(bytes))
     }
 
     fn ensure_writing(&mut self) -> DeviceResult<bool> {
@@ -361,10 +355,6 @@ impl SessionLogWriter {
     }
 
     /// Append the display line and track wire activity for boot segmentation.
-    pub fn append(&mut self, raw_bytes: &[u8], text_line: &str) -> DeviceResult<()> {
-        self.append_line(!raw_bytes.is_empty(), text_line)
-    }
-
     pub(crate) fn append_line(&mut self, wire_activity: bool, text_line: &str) -> DeviceResult<()> {
         self.ensure_segment_space(text_line.len() + 1)?;
         if self.ensure_writing()? {
@@ -400,7 +390,7 @@ impl SessionLogWriter {
         if self.saving.is_some() {
             self.append_text(line)
         } else {
-            self.append(line.as_bytes(), line)
+            self.append_line(!line.is_empty(), line)
         }
     }
 
@@ -428,16 +418,12 @@ impl SessionLogWriter {
             self.split()?;
             self.append_text(line)
         } else {
-            self.append(line.as_bytes(), line)?;
+            self.append_line(!line.is_empty(), line)?;
             self.split()
         }
     }
 
     /// Track keyboard activity for boot segmentation without persisting keystrokes.
-    pub fn append_raw(&mut self, bytes: &[u8]) -> DeviceResult<()> {
-        self.observe_keystrokes(!bytes.is_empty())
-    }
-
     pub(crate) fn observe_keystrokes(&mut self, active: bool) -> DeviceResult<()> {
         if self.ensure_writing()? {
             self.has_wire_data |= active;
@@ -455,7 +441,7 @@ impl SessionLogWriter {
     }
 }
 
-/// List current text segments and any legacy binary segments.
+/// List text log segments for a session.
 #[must_use]
 pub fn list_segments(dir: &Path, session_id: &str) -> Vec<PathBuf> {
     let mut found = Vec::new();
@@ -469,7 +455,7 @@ pub fn list_segments(dir: &Path, session_id: &str) -> Vec<PathBuf> {
             continue;
         };
         let family = suffix.split('.').next().unwrap_or_default();
-        if matches!(family, "log" | "bin") {
+        if family == "log" {
             found.push(entry.path());
         }
     }
@@ -533,7 +519,7 @@ mod tests {
         let roots = duthub_core::log_archive::ArchiveRoots::new(&root, &root);
         let enabled = Arc::new(AtomicBool::new(true));
         let mut log = SessionLogWriter::archive(&dir, "board-a", "开发板 A", enabled.clone());
-        log.append(b"before\r\n", "before").unwrap();
+        log.append_line(true, "before").unwrap();
         let first = duthub_core::log_archive::list(&roots, "board-a", 0, 10);
         assert_eq!(first.len(), 1);
         assert!(first[0].id.starts_with("开发板 A/"));
@@ -549,7 +535,7 @@ mod tests {
             ("Agent", "ready"),
         ] {
             log.mark(&format!("[mark] {label}")).unwrap();
-            log.append(raw.as_bytes(), raw).unwrap();
+            log.append_line(true, raw).unwrap();
             let segments = duthub_core::log_archive::list(&roots, "board-a", 0, 10);
             let current = &segments[0].id;
             let page = duthub_core::log_archive::read(&roots, "board-a", current, 0).unwrap();
@@ -562,19 +548,19 @@ mod tests {
         );
 
         enabled.store(false, Ordering::Release);
-        log.append(b"offline", "offline").unwrap();
+        log.append_line(true, "offline").unwrap();
         log.mark("disabled").unwrap();
         assert_eq!(
             duthub_core::log_archive::list(&roots, "board-a", 0, 10).len(),
             4
         );
         enabled.store(true, Ordering::Release);
-        log.append(b"resumed", "resumed").unwrap();
+        log.append_line(true, "resumed").unwrap();
         drop(log);
         let mut renamed = SessionLogWriter::archive(&dir, "board-a", "新名称", enabled.clone());
-        renamed.append(b"reopened", "reopened").unwrap();
+        renamed.append_line(true, "reopened").unwrap();
         let mut other = SessionLogWriter::archive(&dir, "board-b", "新名称", enabled);
-        other.append(b"other", "other").unwrap();
+        other.append_line(true, "other").unwrap();
         let segments = duthub_core::log_archive::list(&roots, "board-a", 0, 10);
         assert_eq!(segments.len(), 6);
         assert!(segments[0].id.starts_with("新名称/"));
@@ -586,12 +572,8 @@ mod tests {
     fn writes_only_text() {
         let dir = test_dir("pairs");
         let mut writer = SessionLogWriter::new(&dir, "sess-a").unwrap();
-        writer
-            .append(b"root@rk3576:~# uname\r\n", "root@rk3576:~# uname")
-            .unwrap();
-        writer
-            .append(b"Linux rk3576 6.1.118\n", "Linux rk3576 6.1.118")
-            .unwrap();
+        writer.append_line(true, "root@rk3576:~# uname").unwrap();
+        writer.append_line(true, "Linux rk3576 6.1.118").unwrap();
         writer.finish().unwrap();
         let text = std::fs::read_to_string(dir.join("sess-a.log")).unwrap();
         assert_eq!(text.lines().count(), 2);
@@ -602,9 +584,9 @@ mod tests {
     fn explicit_split_keeps_previous_text_segment() {
         let dir = test_dir("split");
         let mut writer = SessionLogWriter::new(&dir, "sess-split").unwrap();
-        writer.append(b"before", "[mark] before reboot").unwrap();
+        writer.append_line(true, "[mark] before reboot").unwrap();
         writer.split().unwrap();
-        writer.append(b"after", "boot received").unwrap();
+        writer.append_line(true, "boot received").unwrap();
         writer.finish().unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.join("sess-split.log")).unwrap(),
@@ -620,12 +602,10 @@ mod tests {
     fn rotates_when_threshold_reached() {
         let dir = test_dir("rotate");
         // Use a 64-byte threshold to exercise segment rotation.
-        let mut writer = SessionLogWriter::with_limits(&dir, "sess-b", 64, 64).unwrap();
+        let mut writer = SessionLogWriter::with_limits(&dir, "sess-b", 64).unwrap();
         let line = "x".repeat(30);
         for i in 0..5 {
-            writer
-                .append(format!("[{i}]{line}").as_bytes(), &format!("[{i}]{line}"))
-                .unwrap();
+            writer.append_line(true, &format!("[{i}]{line}")).unwrap();
         }
         writer.finish().unwrap();
         // Five approximately 31-byte records force at least two rotations.
@@ -649,8 +629,9 @@ mod tests {
         std::fs::write(dir.join("sess-c.bin"), "raw").unwrap();
         std::fs::write(dir.join("other.log"), "no").unwrap();
         let segments = list_segments(&dir, "sess-c");
-        assert_eq!(segments.len(), 3);
-        assert!(segments[0].ends_with("sess-c.bin"));
+        assert_eq!(segments.len(), 2);
+        assert!(segments[0].ends_with("sess-c.log"));
+        assert!(segments[1].ends_with("sess-c.log.1"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -683,8 +664,8 @@ mod tests {
     fn log_writes_are_visible_on_disk_immediately() {
         let dir = test_dir("live-flush");
         let mut writer = SessionLogWriter::new(&dir, "sess-live").unwrap();
-        // Read the matching text and bytes immediately after append returns.
-        writer.append(b"rx-1\r\n", "rx-1").unwrap();
+        // Read the matching text immediately after append returns.
+        writer.append_line(true, "rx-1").unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.join("sess-live.log")).unwrap(),
             "rx-1\n"
@@ -706,7 +687,7 @@ mod tests {
         let started = std::time::Instant::now();
         for i in 0..200u32 {
             let line = format!("line-{i}");
-            writer.append(line.as_bytes(), &line).unwrap();
+            writer.append_line(true, &line).unwrap();
         }
         assert!(
             started.elapsed() < std::time::Duration::from_secs(10),
@@ -720,29 +701,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[test]
-    fn legacy_sidecars_survive_writes_rotation_and_reopen() {
-        let dir = test_dir("legacy-sidecars");
-        std::fs::create_dir_all(&dir).unwrap();
-        for ext in ["bin", "dat"] {
-            std::fs::write(dir.join(format!("sess-a.{ext}")), b"history").unwrap();
-        }
-        for _ in 0..2 {
-            let mut writer = SessionLogWriter::new(&dir, "sess-a").unwrap();
-            writer.append(b"rx", "rx").unwrap();
-            writer.append_raw(b"typed").unwrap();
-            writer.split().unwrap();
-            writer.finish().unwrap();
-        }
-        for ext in ["bin", "dat"] {
-            assert_eq!(
-                std::fs::read(dir.join(format!("sess-a.{ext}"))).unwrap(),
-                b"history"
-            );
-            assert!(!dir.join(format!("sess-a.{ext}.1")).exists());
-        }
-    }
-
     /// Different sessions can share a directory without mixing their log segments.
     /// Match the complete session ID followed by a dot.
     /// Exclude other sessions that only share part of the prefix.
@@ -751,9 +709,9 @@ mod tests {
         let dir = test_dir("shared-dir");
         let mut alice = SessionLogWriter::new(&dir, "sess-alice").unwrap();
         let mut bob = SessionLogWriter::new(&dir, "sess-bob").unwrap();
-        alice.append(b"alice-1", "alice-1").unwrap();
-        bob.append(b"bob-1", "bob-1").unwrap();
-        alice.append(b"alice-2", "alice-2").unwrap();
+        alice.append_line(true, "alice-1").unwrap();
+        bob.append_line(true, "bob-1").unwrap();
+        alice.append_line(true, "alice-2").unwrap();
         alice.finish().unwrap();
         bob.finish().unwrap();
         assert_eq!(
@@ -787,13 +745,11 @@ mod tests {
     #[test]
     fn rotated_segments_preserve_text_continuity() {
         let dir = test_dir("rotate-continuity");
-        let mut writer = SessionLogWriter::with_limits(&dir, "sess-cont", 96, 64).unwrap();
+        let mut writer = SessionLogWriter::with_limits(&dir, "sess-cont", 96).unwrap();
         let mut expected_text = String::new();
         for i in 0..12u32 {
             let line = format!("[{i:02}] line payload {i:02}");
-            writer
-                .append(format!("{line}\r\n").as_bytes(), &line)
-                .unwrap();
+            writer.append_line(true, &line).unwrap();
             expected_text.push_str(&line);
             expected_text.push('\n');
         }
@@ -871,15 +827,15 @@ mod tests {
         let dir = test_dir("toggle");
         let mut writer = SessionLogWriter::new(&dir, "sess-toggle").unwrap();
         assert!(writer.enabled(), "new session defaults to enabled");
-        writer.append(b"before-off", "before-off").unwrap();
-        writer.append_raw(b"raw-before").unwrap();
+        writer.append_line(true, "before-off").unwrap();
+        writer.observe_keystrokes(true).unwrap();
         let text_before = std::fs::read_to_string(dir.join("sess-toggle.log")).unwrap();
 
         writer.set_enabled(false);
         assert!(!writer.enabled());
         // All writes while disabled must leave the text file byte for byte unchanged.
-        writer.append(b"while-off", "while-off").unwrap();
-        writer.append_raw(b"raw-off").unwrap();
+        writer.append_line(true, "while-off").unwrap();
+        writer.observe_keystrokes(true).unwrap();
         writer.note("[note] while-off").unwrap();
         writer.append_text("[text] while-off").unwrap();
         assert_eq!(
@@ -889,8 +845,8 @@ mod tests {
 
         // Re-enable and confirm that writing continues in the original files.
         writer.set_enabled(true);
-        writer.append(b"after-on", "after-on").unwrap();
-        writer.append_raw(b"raw-on").unwrap();
+        writer.append_line(true, "after-on").unwrap();
+        writer.observe_keystrokes(true).unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.join("sess-toggle.log")).unwrap(),
             "before-off\nafter-on\n"
@@ -1085,9 +1041,9 @@ mod tests {
     fn mark_splits_text_and_preserves_previous_segment() {
         let dir = test_dir("mark-split");
         let mut writer = SessionLogWriter::new(&dir, "sess-mark").unwrap();
-        writer.append(b"boot ok\r\n", "boot ok").unwrap();
+        writer.append_line(true, "boot ok").unwrap();
         writer.mark("[mark] power cycle").unwrap();
-        writer.append(b"post\r\n", "post").unwrap();
+        writer.append_line(true, "post").unwrap();
         writer.finish().unwrap();
         // The old segment contains device output and the locally generated marker.
         assert_eq!(

@@ -95,6 +95,25 @@ pub fn reset_terminal(term: &mut Term<VoidListener>, parser: &mut Processor<StdS
     *parser = Processor::new();
 }
 
+/// Put a line of duthub's own text on the screen the way the device prints
+/// one, so an annotation shares the device's order and scrollback.
+///
+/// Uses a dedicated local VTE parser and resets SGR attributes so an in-progress
+/// escape sequence from the device is never corrupted and any control characters
+/// supplied in `text` are escaped before reaching the terminal grid.
+/// The line starts at column 0 (moving off a prompt or a countdown that left
+/// the cursor mid-line) and ends with a line feed.
+pub(crate) fn print_annotation(term: &mut Term<VoidListener>, text: &str) {
+    let mut local_parser = Processor::<StdSyncHandler>::new();
+    local_parser.advance(term, b"\x1b[0m");
+    if term.grid().cursor.point.column.0 > 0 {
+        local_parser.advance(term, b"\r\n");
+    }
+    let sanitized = crate::demo::single_line_tx(text);
+    local_parser.advance(term, sanitized.as_bytes());
+    local_parser.advance(term, b"\r\n");
+}
+
 /// Commit a pending synchronized update when the ANSI synchronization deadline expires.
 pub fn flush_expired_sync(
     term: &mut Term<VoidListener>,
@@ -575,6 +594,71 @@ mod tests {
         assert_eq!(after.rows[0].fg, None);
         assert_eq!(after.cursor_row, Some(0));
         assert_eq!(after.cursor_char, Some(11));
+    }
+
+    /// An Agent's write is printed between the device's own lines: under a
+    /// prompt that left the cursor mid-line, or on the current empty line.
+    #[test]
+    fn annotation_takes_its_own_line_and_leaves_the_cursor_at_column_zero() {
+        let mut term = create_term_with_grid(TermGrid::new(80, 6));
+        let mut parser = Processor::<StdSyncHandler>::new();
+        parser.advance(&mut term, b"root@board:~# ");
+        print_annotation(&mut term, "[TX] uname -a\\r");
+        let first = snapshot_screen(&term);
+        // A trailing space is only kept on the cursor row; the annotation
+        // moved the cursor to the next line.
+        assert_eq!(first.rows[0].text, "root@board:~#");
+        assert_eq!(first.rows[1].text, "[TX] uname -a\\r");
+        assert_eq!((first.cursor_row, first.cursor_char), (Some(2), Some(0)));
+
+        // The device echoes the command on the line below the annotation.
+        parser.advance(&mut term, b"uname -a\r\nLinux board\r\n");
+        print_annotation(&mut term, "[TX] ^C");
+        let second = snapshot_screen(&term);
+        assert_eq!(
+            second
+                .rows
+                .iter()
+                .map(|row| row.text.as_str())
+                .collect::<Vec<_>>(),
+            // The last row is the empty line the cursor now rests on.
+            [
+                "root@board:~#",
+                "[TX] uname -a\\r",
+                "uname -a",
+                "Linux board",
+                "[TX] ^C",
+                "",
+            ]
+        );
+        assert_eq!((second.cursor_row, second.cursor_char), (Some(5), Some(0)));
+    }
+
+    #[test]
+    fn annotation_does_not_corrupt_in_progress_device_csi() {
+        let mut term = create_term_with_grid(TermGrid::new(80, 6));
+        let mut device_parser = Processor::<StdSyncHandler>::new();
+        // Device emits half of a CSI color sequence before the Agent writes.
+        device_parser.advance(&mut term, b"\x1b[31");
+        print_annotation(&mut term, "[TX] help\\r");
+        device_parser.advance(&mut term, b"mred\r\n");
+
+        let screen = snapshot_screen(&term);
+        assert_eq!(screen.rows[0].text, "[TX] help\\r");
+        assert_eq!(screen.rows[1].text, "red");
+        assert!(screen.rows[1].fg.is_some());
+    }
+
+    #[test]
+    fn annotation_cannot_inject_ansi_clear_screen() {
+        let mut term = create_term_with_grid(TermGrid::new(80, 6));
+        let mut device_parser = Processor::<StdSyncHandler>::new();
+        device_parser.advance(&mut term, b"boot ok\r\n");
+        print_annotation(&mut term, "[TX] \x1b[2J");
+
+        let screen = snapshot_screen(&term);
+        assert_eq!(screen.rows[0].text, "boot ok");
+        assert_eq!(screen.rows[1].text, "[TX] ^[[2J");
     }
 
     #[test]
