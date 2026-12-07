@@ -170,9 +170,14 @@ impl ConfigStore {
     pub fn snapshot(&self) -> ConfigSnapshot {
         let guard = read_unpoisoned(&self.inner);
         let conflicts = validate_node_resources(&guard.duts);
+        let mut settings = guard.settings.clone();
+        // Never transmit plaintext MCP Bearer tokens in general config snapshots.
+        for cred in &mut settings.agent_access.agents {
+            cred.token.clear();
+        }
         ConfigSnapshot {
             revisions: guard.revisions,
-            settings: guard.settings.clone(),
+            settings,
             duts: guard.duts.clone(),
             agents: guard.agents.clone(),
             bindings: guard.bindings.clone(),
@@ -201,9 +206,13 @@ impl ConfigStore {
     }
 
     /// Commit a full `SettingsFile` after verifying `base_revision` (when provided).
+    ///
+    /// Credentials submitted with an empty `token` preserve their existing
+    /// in-memory / `SecretStore` token so clients reading redacted `config.get`
+    /// snapshots do not accidentally wipe live MCP credentials on unrelated saves.
     pub fn commit_settings(
         &self,
-        settings: SettingsFile,
+        mut settings: SettingsFile,
         base_revision: Option<u64>,
     ) -> Result<ConfigRevisions, ConfigError> {
         let mut guard = write_unpoisoned(&self.inner);
@@ -216,9 +225,40 @@ impl ConfigStore {
                 actual: guard.revisions.settings,
             });
         }
+        for cred in &mut settings.agent_access.agents {
+            if cred.token.is_empty()
+                && let Some(existing) = guard
+                    .settings
+                    .agent_access
+                    .agents
+                    .iter()
+                    .find(|item| item.id == cred.id)
+                && !existing.token.is_empty()
+            {
+                cred.token.clone_from(&existing.token);
+            }
+        }
         save_settings_secured_with(&self.config_dir, &settings, self.secrets.as_ref())
             .map_err(|e| ConfigError::Io(e.to_string()))?;
         guard.settings = settings;
+        guard.revisions.settings += 1;
+        guard.revisions.overall += 1;
+        Ok(guard.revisions)
+    }
+
+    /// Internal mutation hook for daemon subsystems (e.g., DUT removal MCP cleanup).
+    pub fn update_settings_internal<F>(&self, mutate: F) -> Result<ConfigRevisions, ConfigError>
+    where
+        F: FnOnce(&mut SettingsFile) -> bool,
+    {
+        let mut guard = write_unpoisoned(&self.inner);
+        let mut next = guard.settings.clone();
+        if !mutate(&mut next) {
+            return Ok(guard.revisions);
+        }
+        save_settings_secured_with(&self.config_dir, &next, self.secrets.as_ref())
+            .map_err(|e| ConfigError::Io(e.to_string()))?;
+        guard.settings = next;
         guard.revisions.settings += 1;
         guard.revisions.overall += 1;
         Ok(guard.revisions)
@@ -402,6 +442,21 @@ impl ConfigStore {
         guard.revisions.bindings += 1;
         guard.revisions.overall += 1;
         Ok(guard.revisions)
+    }
+
+    /// Remove any per-DUT agent binding entry (best-effort cleanup on DUT deletion).
+    pub fn remove_dut_binding(&self, dut_id: &str) -> Result<(), ConfigError> {
+        let mut guard = write_unpoisoned(&self.inner);
+        let mut next = guard.bindings.clone();
+        if !next.remove_dut(dut_id) {
+            return Ok(());
+        }
+        save_agent_bindings_atomic(&self.work_dir, &next)
+            .map_err(|e| ConfigError::Io(e.to_string()))?;
+        guard.bindings = next;
+        guard.revisions.bindings += 1;
+        guard.revisions.overall += 1;
+        Ok(())
     }
 }
 

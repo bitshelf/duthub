@@ -70,9 +70,12 @@ impl A2aRuntime {
         duts: &DutsFile,
         settings: &SettingsFile,
         state: Arc<dyn McpState>,
+        secrets: Arc<dyn duthub_core::keys::SecretStore>,
         handle: tokio::runtime::Handle,
     ) -> Self {
-        let inner = Arc::new(duthub_a2a::listener::A2aRuntime::new());
+        let inner = Arc::new(duthub_a2a::listener::A2aRuntime::with_token_source(
+            Arc::new(duthub_a2a::auth::SecretStoreTokenSource(secrets)),
+        ));
         let configs = start_configs(duts);
         let reserved_mcp = reserved_mcp_ports(settings);
         let started_ids = configs.iter().map(|config| config.dut_id.clone()).collect();
@@ -105,6 +108,12 @@ impl A2aRuntime {
             };
         }
         self.inner.status(dut_id)
+    }
+
+    /// Clone the underlying lock-free `duthub_a2a::listener::A2aRuntime` handle.
+    #[must_use]
+    pub fn inner_arc(&self) -> Arc<duthub_a2a::listener::A2aRuntime> {
+        Arc::clone(&self.inner)
     }
 
     /// Whether any configured A2A listener is currently running.
@@ -155,6 +164,37 @@ impl A2aRuntime {
         handle.spawn(async move {
             inner.stop_dut(&dut).await;
         });
+    }
+
+    /// Stop one DUT's listener synchronously and wait for the port to close.
+    pub fn stop_dut_sync(&self, dut_id: &str) {
+        let Some(handle) = self.handle.as_ref() else {
+            return;
+        };
+        lock_unpoisoned(&self.started).retain(|id| id != dut_id);
+        handle.block_on(self.inner.stop_dut(dut_id));
+    }
+
+    /// Reconcile running A2A listeners with `duts.json` (stop disabled/removed DUTs, start enabled ones).
+    pub fn reconcile_duts(&self, duts: &DutsFile, state: Arc<dyn McpState>) {
+        let configs = start_configs(duts);
+        let desired_ids: Vec<String> = configs.iter().map(|c| c.dut_id.clone()).collect();
+        let to_stop: Vec<String> = {
+            let mut started = lock_unpoisoned(&self.started);
+            let removed: Vec<String> = started
+                .iter()
+                .filter(|id| !desired_ids.contains(id))
+                .cloned()
+                .collect();
+            started.retain(|id| desired_ids.contains(id));
+            removed
+        };
+        for dut_id in to_stop {
+            self.stop_dut(&dut_id);
+        }
+        if !configs.is_empty() {
+            self.start_duts(duts, state);
+        }
     }
 
     /// Stop all listeners synchronously before daemon exit (idempotent).

@@ -53,16 +53,19 @@ impl ProbeHost {
         }
         let started = Instant::now();
 
-        let existing = lock_unpoisoned(&self.openocd_sessions).remove(&dut.id);
-        let mut session = match existing {
-            Some(sess) => sess,
-            None => OpenOcdSession::start(&dut.openocd).map_err(|err| err.to_string())?,
-        };
-
         if op == "status" {
-            let status = session.status();
-            let output = serde_json::to_string(&status).unwrap_or_else(|_| "running".into());
-            lock_unpoisoned(&self.openocd_sessions).insert(dut.id.clone(), session);
+            let mut map = lock_unpoisoned(&self.openocd_sessions);
+            let status = if let Some(session) = map.get_mut(&dut.id) {
+                session.status()
+            } else {
+                duthub_openocd::OpenOcdStatus {
+                    running: false,
+                    tcl_port: None,
+                    adapter: dut.openocd.adapter.clone(),
+                    target: dut.openocd.target.clone(),
+                }
+            };
+            let output = serde_json::to_string(&status).unwrap_or_else(|_| "stopped".into());
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             return Ok(OpenOcdResultDto {
                 op: op.to_owned(),
@@ -70,6 +73,12 @@ impl ProbeHost {
                 elapsed_ms,
             });
         }
+
+        let existing = lock_unpoisoned(&self.openocd_sessions).remove(&dut.id);
+        let mut session = match existing {
+            Some(sess) => sess,
+            None => OpenOcdSession::start(&dut.openocd).map_err(|err| err.to_string())?,
+        };
 
         let rpc_res = async {
             let mut client = session.connect_rpc().await.map_err(|err| err.to_string())?;

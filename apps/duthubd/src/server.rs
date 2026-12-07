@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
+use duthub_core::agent_access::AgentCredential;
 use duthub_core::agent_config::{AgentBindingsFile, AgentsFile};
 use duthub_core::alerts::AlertSource;
 use duthub_core::lease::WriteIdentity;
@@ -11,13 +13,16 @@ use duthub_core::model::{AlertSettings, DutConfig, DutsFile, SettingsFile};
 use duthub_core::node::NodeRecipe;
 use duthub_core::util::lock_unpoisoned;
 use duthub_headless::{
-    ConfigError, ConfigKind, DaemonCore, DaemonEvent, McpState, SessionKind, detect_lan_ipv4,
+    ConfigError, ConfigKind, DaemonCore, DaemonEvent, McpState, SerialLogOptions, SessionKind,
+    TakeoverDirError, boot_learning, core::resolve_relay_channel, detect_lan_ipv4,
 };
 use duthub_ipc::FrameStream;
 use duthub_proto::dto::{
-    AgentSessionSummaryDto, DaemonStatusDto, ExportedClientConfigDto, HostRuntimeInfoDto,
-    McpListenerStatusDto, McpStatusDto, PortInfoDto, SessionSummaryDto, TranscriptEntryDto,
-    mcp_client_config, mcp_client_url, mcp_server_name,
+    AgentSessionSummaryDto, DaemonStatusDto, ExportedClientConfigDto, HeartbeatStatusDto,
+    HostRuntimeInfoDto, LeaseStatusDto, McpListenerStatusDto, McpStatusDto, MediaDeviceChoicesDto,
+    MediaFrameDto, MediaStreamStatusDto, PortInfoDto, ProcessResultDto, SandboxStatusDto,
+    SerialChunkDto, SessionSummaryDto, ToolStatusDto, TranscriptEntryDto, UsbDeviceDto,
+    VideoModesDto, a2a_client_config, mcp_client_config, mcp_client_url, mcp_server_name,
 };
 use duthub_proto::{
     ClientFrame, ErrorCode, IPC_PROTO_VERSION, IpcError, Method, ServerEvent, ServerFrame,
@@ -25,16 +30,35 @@ use duthub_proto::{
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, watch};
+use zeroize::Zeroizing;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_REQUESTS: usize = 64;
 
 /// Shared counters and shutdown trigger passed to every accepted IPC connection.
-#[derive(Debug)]
 pub struct ServerContext {
     pub core: Arc<DaemonCore>,
-    pub token: String,
+    pub token: Zeroizing<String>,
     pub connected_clients: Arc<AtomicUsize>,
     pub next_client_id: Arc<AtomicU64>,
     pub shutdown_tx: watch::Sender<bool>,
+}
+
+impl std::fmt::Debug for ServerContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerContext")
+            .field("token", &"[REDACTED]")
+            .field(
+                "connected_clients",
+                &self.connected_clients.load(Ordering::Relaxed),
+            )
+            .field(
+                "next_client_id",
+                &self.next_client_id.load(Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl ServerContext {
@@ -42,7 +66,7 @@ impl ServerContext {
     pub fn new(core: Arc<DaemonCore>, token: String, shutdown_tx: watch::Sender<bool>) -> Self {
         Self {
             core,
-            token,
+            token: Zeroizing::new(token),
             connected_clients: Arc::new(AtomicUsize::new(0)),
             next_client_id: Arc::new(AtomicU64::new(1)),
             shutdown_tx,
@@ -58,6 +82,7 @@ impl ServerContext {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             epoch: self.core.epoch(),
             lan_ip: detect_lan_ipv4().map(|ip| ip.to_string()),
+            workdir: Some(self.core.artifact_root().display().to_string()),
         }
     }
 }
@@ -97,6 +122,7 @@ struct ClientGuard {
 impl Drop for ClientGuard {
     fn drop(&mut self) {
         self.core.holds().release_client(self.client_id);
+        lock_unpoisoned(self.core.media()).release_client_monitors(self.client_id);
         self.connected.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -107,9 +133,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut framed = FrameStream::new(stream);
-    let hello = match framed.read_client_frame().await {
-        Ok(Some(ClientFrame::Hello { token, .. })) => token,
-        Ok(Some(_)) => {
+    let hello = match tokio::time::timeout(HANDSHAKE_TIMEOUT, framed.read_client_frame()).await {
+        Ok(Ok(Some(ClientFrame::Hello { token, .. }))) => token,
+        Ok(Ok(Some(_))) => {
             let _ = framed
                 .write_server_frame(&ServerFrame::err(
                     0,
@@ -118,9 +144,18 @@ where
                 .await;
             return;
         }
-        Ok(None) => return,
-        Err(err) => {
+        Ok(Ok(None)) => return,
+        Ok(Err(err)) => {
             let _ = framed.write_server_frame(&ServerFrame::err(0, err)).await;
+            return;
+        }
+        Err(_) => {
+            let _ = framed
+                .write_server_frame(&ServerFrame::err(
+                    0,
+                    IpcError::unauthorized("IPC hello handshake timed out"),
+                ))
+                .await;
             return;
         }
     };
@@ -210,6 +245,7 @@ where
         }
     });
 
+    let request_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
     loop {
         match reader.read_client_frame().await {
             Ok(Some(ClientFrame::Ping { id, .. })) => {
@@ -225,9 +261,25 @@ where
             Ok(Some(ClientFrame::Request {
                 id, method, params, ..
             })) => {
+                // Dispatch raw serial keystrokes inline in exact client frame order so
+                // rapid typing never gets delayed or reordered by `spawn_blocking`.
+                if matches!(method, Method::SessionWrite) {
+                    let frame = match handle_session_write(&ctx.core, &params) {
+                        Ok(value) => ServerFrame::ok(id, value),
+                        Err(error) => ServerFrame::err(id, error),
+                    };
+                    if out_tx.send(frame).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                let Ok(permit) = request_permits.clone().acquire_owned().await else {
+                    break;
+                };
                 let ctx_clone = ctx.clone();
                 let out_clone = out_tx.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let frame = match dispatch_request(&ctx_clone, client_id, method, params).await
                     {
                         Ok(value) => ServerFrame::ok(id, value),
@@ -288,6 +340,29 @@ fn map_daemon_event(event: DaemonEvent) -> ServerEvent {
             ok,
             message,
         },
+        DaemonEvent::ToolDownloadBytes {
+            tool_id,
+            bytes_received,
+            bytes_total,
+        } => ServerEvent::ToolDownloadBytes {
+            tool_id,
+            bytes_received,
+            bytes_total,
+        },
+        DaemonEvent::UsbShellScreen { dut_id, screen } => {
+            ServerEvent::UsbShellScreen { dut_id, screen }
+        }
+        DaemonEvent::AgentTranscript { dut_id, entries } => ServerEvent::AgentTranscript {
+            dut_id,
+            entries: entries
+                .into_iter()
+                .map(|e| TranscriptEntryDto {
+                    kind: e.kind,
+                    text: e.text,
+                    at_unix_ms: e.at_unix_ms,
+                })
+                .collect(),
+        },
         DaemonEvent::DaemonStopping | _ => ServerEvent::DaemonStopping,
     }
 }
@@ -312,6 +387,38 @@ fn req_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, IpcError> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| IpcError::invalid_params(format!("missing required string param '{key}'")))
+}
+
+fn parse_session_write_bytes(array: &[Value]) -> Result<Vec<u8>, IpcError> {
+    let mut bytes = Vec::with_capacity(array.len());
+    for item in array {
+        let Some(val) = item.as_u64().and_then(|b| u8::try_from(b).ok()) else {
+            return Err(IpcError::invalid_params(
+                "bytes array elements must be integers in 0..=255",
+            ));
+        };
+        bytes.push(val);
+    }
+    Ok(bytes)
+}
+
+fn handle_session_write(core: &DaemonCore, params: &Value) -> Result<Value, IpcError> {
+    let dut_id = req_str(params, "dutId")?;
+    if let Some(array) = params.get("bytes").and_then(Value::as_array) {
+        let bytes = parse_session_write_bytes(array)?;
+        core.device()
+            .write_bytes(dut_id, WriteIdentity::gui(), &bytes)
+            .map_err(|err| IpcError::new(ErrorCode::Denied, err.to_string()))?;
+    } else if params.get("bytes").is_some() {
+        return Err(IpcError::invalid_params("'bytes' must be an array of u8"));
+    } else if let Some(text) = params.get("text").and_then(Value::as_str) {
+        core.device()
+            .write_line(dut_id, WriteIdentity::gui(), text)
+            .map_err(|err| IpcError::new(ErrorCode::Denied, err.to_string()))?;
+    } else {
+        return Err(IpcError::invalid_params("expected 'text' or 'bytes'"));
+    }
+    Ok(json!({ "ok": true }))
 }
 
 async fn dispatch_request(
@@ -384,24 +491,24 @@ async fn dispatch_request(
         Method::SessionOpen => {
             let dut_id = req_str(&params, "dutId")?.to_owned();
             let duts = core.config().duts();
-            let dut = duts.duts.iter().find(|d| d.id == dut_id);
+            let dut = duts.duts.iter().find(|d| d.id == dut_id).cloned();
             let name = params
                 .get("name")
                 .and_then(Value::as_str)
-                .or_else(|| dut.map(|d| d.name.as_str()))
-                .unwrap_or(&dut_id)
-                .to_owned();
+                .map(str::to_owned)
+                .or_else(|| dut.as_ref().map(|d| d.name.clone()))
+                .unwrap_or_else(|| dut_id.clone());
             let port = params
                 .get("port")
                 .and_then(Value::as_str)
-                .or_else(|| dut.map(|d| d.serial.port.as_str()))
-                .unwrap_or("DEMO")
-                .to_owned();
+                .map(str::to_owned)
+                .or_else(|| dut.as_ref().map(|d| d.serial.port.clone()))
+                .unwrap_or_else(|| "DEMO".to_owned());
             let baud = params
                 .get("baud")
                 .and_then(Value::as_u64)
                 .and_then(|v| u32::try_from(v).ok())
-                .or_else(|| dut.map(|d| d.serial.baud))
+                .or_else(|| dut.as_ref().map(|d| d.serial.baud))
                 .unwrap_or(115_200);
             let demo = params.get("demo").and_then(Value::as_bool).unwrap_or(false);
             let kind = if demo || port.eq_ignore_ascii_case("demo") {
@@ -409,12 +516,28 @@ async fn dispatch_request(
             } else {
                 SessionKind::Real
             };
+            let split = dut.as_ref().is_some_and(|d| d.serial.split_logs);
+            let reference = dut.as_ref().and_then(|d| {
+                split
+                    .then(|| boot_learning::boot_reference_path(core.artifact_root(), d))
+                    .flatten()
+            });
             let core = core.clone();
             let dut_for_reply = dut_id.clone();
             let session_id = tokio::task::spawn_blocking(move || {
                 let id = core
                     .device()
-                    .open_named_session(&dut_id, &name, &port, baud, kind)
+                    .open_named_session_with_log_options(
+                        &dut_id,
+                        &name,
+                        &port,
+                        baud,
+                        kind,
+                        SerialLogOptions {
+                            split,
+                            reference: reference.as_deref(),
+                        },
+                    )
                     .map_err(|err| IpcError::new(ErrorCode::Io, err.to_string()))?;
                 core.refresh_mcp_snapshot();
                 Ok::<String, IpcError>(id)
@@ -437,43 +560,7 @@ async fn dispatch_request(
             .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))??;
             Ok(json!({ "ok": true }))
         }
-        Method::SessionWrite => {
-            let dut_id = req_str(&params, "dutId")?.to_owned();
-            let raw_bytes: Option<Vec<u8>> =
-                params.get("bytes").and_then(Value::as_array).map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_u64().and_then(|b| u8::try_from(b).ok()))
-                        .collect()
-                });
-            let text_line = if raw_bytes.is_none() {
-                Some(
-                    params
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| IpcError::invalid_params("expected 'text' or 'bytes'"))?
-                        .to_owned(),
-                )
-            } else {
-                None
-            };
-            let core = core.clone();
-            tokio::task::spawn_blocking(move || {
-                if let Some(bytes) = raw_bytes {
-                    core.device()
-                        .write_bytes(&dut_id, WriteIdentity::gui(), &bytes)
-                        .map_err(|err| IpcError::new(ErrorCode::Denied, err.to_string()))
-                } else if let Some(text) = text_line {
-                    core.device()
-                        .write_line(&dut_id, WriteIdentity::gui(), &text)
-                        .map_err(|err| IpcError::new(ErrorCode::Denied, err.to_string()))
-                } else {
-                    Ok(())
-                }
-            })
-            .await
-            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))??;
-            Ok(json!({ "ok": true }))
-        }
+        // `Method::SessionWrite` is dispatched inline in `serve_connection` to preserve keystroke order.
         Method::SessionResize => {
             let dut_id = req_str(&params, "dutId")?.to_owned();
             let cols = params
@@ -496,13 +583,138 @@ async fn dispatch_request(
             .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))??;
             Ok(json!({ "ok": true }))
         }
+        Method::SessionSetBaud => {
+            let dut_id = req_str(&params, "dutId")?.to_owned();
+            let baud = params
+                .get("baud")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .ok_or_else(|| IpcError::invalid_params("missing positive integer param 'baud'"))?;
+            let core = core.clone();
+            tokio::task::spawn_blocking(move || {
+                core.device()
+                    .set_baud(&dut_id, baud)
+                    .map_err(|err| IpcError::new(ErrorCode::Io, err.to_string()))
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))??;
+            Ok(json!({ "ok": true }))
+        }
+        Method::SessionSetEnding => {
+            let dut_id = req_str(&params, "dutId")?.to_owned();
+            let raw = req_str(&params, "ending")?;
+            let ending = match raw.to_ascii_lowercase().as_str() {
+                "off" | "none" => duthub_headless::LineEnding::Off,
+                "lf" | "\\n" => duthub_headless::LineEnding::Lf,
+                "crlf" | "\\r\\n" => duthub_headless::LineEnding::Crlf,
+                other => {
+                    return Err(IpcError::invalid_params(format!(
+                        "unsupported line ending '{other}' (expected off, lf, or crlf)"
+                    )));
+                }
+            };
+            let core = core.clone();
+            tokio::task::spawn_blocking(move || {
+                core.device()
+                    .set_line_ending(&dut_id, ending)
+                    .map_err(|err| IpcError::new(ErrorCode::Io, err.to_string()))
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))??;
+            Ok(json!({ "ok": true }))
+        }
+        Method::SessionReconnect => {
+            let dut_id = req_str(&params, "dutId")?;
+            core.device()
+                .manual_reconnect(dut_id)
+                .map_err(|err| IpcError::new(ErrorCode::Io, err.to_string()))?;
+            Ok(json!({ "ok": true }))
+        }
+        Method::SessionReset => {
+            let dut_id = req_str(&params, "dutId")?;
+            core.device()
+                .reset_terminal(dut_id)
+                .map_err(|err| IpcError::new(ErrorCode::Io, err.to_string()))?;
+            Ok(json!({ "ok": true }))
+        }
+        Method::SessionHistory => {
+            let dut_id = req_str(&params, "dutId")?;
+            let skip = params
+                .get("skip")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0);
+            let rx = core
+                .device()
+                .read_terminal_history(dut_id, skip)
+                .map_err(|err| IpcError::new(ErrorCode::Io, err.to_string()))?;
+            let page = rx
+                .await
+                .map_err(|e| IpcError::new(ErrorCode::Io, e.to_string()))?;
+            Ok(json!({
+                "dutId": dut_id,
+                "screen": page.screen,
+                "skip": page.skip,
+                "earlier": page.earlier,
+            }))
+        }
+        Method::HeartbeatStatus => {
+            let dut_id = req_str(&params, "dutId")?;
+            let view = core.heartbeat_status(dut_id);
+            let dto = heartbeat_view_to_dto(dut_id, view);
+            serde_json::to_value(dto).map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
+        }
+        Method::HeartbeatProbe => {
+            let dut_id = req_str(&params, "dutId")?.to_owned();
+            let core = core.clone();
+            let view = tokio::task::spawn_blocking(move || core.heartbeat_probe(&dut_id))
+                .await
+                .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?;
+            let dut = req_str(&params, "dutId")?;
+            let dto = heartbeat_view_to_dto(dut, view);
+            serde_json::to_value(dto).map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
+        }
+        Method::BootLearnStart => {
+            let dut_id = req_str(&params, "dutId")?.to_owned();
+            let min_sim = params
+                .get("minSimilarity")
+                .and_then(Value::as_u64)
+                .and_then(|v| u8::try_from(v).ok());
+            let core = core.clone();
+            let (path, score) =
+                tokio::task::spawn_blocking(move || core.start_boot_learning(&dut_id, min_sim))
+                    .await
+                    .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+                    .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            Ok(json!({ "ok": true, "path": path, "similarity": score }))
+        }
         Method::SessionScreen => {
             let dut_id = req_str(&params, "dutId")?;
+            let session_id = format!("sess-{dut_id}");
             let screen = core.mcp_state().serial_screen(dut_id).unwrap_or_default();
-            let (last_seq, _) =
-                core.device()
-                    .read_serial_page(&format!("sess-{dut_id}"), 0, 10_000);
-            Ok(json!({ "dutId": dut_id, "screen": screen, "seq": last_seq }))
+            let snapshot = core.device().serial_screen_snapshot(dut_id);
+            let last_seq = core.device().session_last_seq(dut_id);
+            let recent_chunks: Vec<SerialChunkDto> = core
+                .device()
+                .read_log_tail(&session_id, 200)
+                .into_iter()
+                .filter_map(|env| match env.event {
+                    duthub_core::UiEvent::SerialChunk { text, style } => Some(SerialChunkDto {
+                        seq: env.seq,
+                        text,
+                        style: format!("{style:?}").to_ascii_lowercase(),
+                    }),
+                    _ => None,
+                })
+                .collect();
+            Ok(json!({
+                "dutId": dut_id,
+                "screen": screen,
+                "seq": last_seq,
+                "snapshot": snapshot.as_deref(),
+                "recentChunks": recent_chunks,
+            }))
         }
         Method::SessionLogRead => {
             let dut_id = req_str(&params, "dutId")?;
@@ -616,6 +828,17 @@ async fn dispatch_request(
                 .config()
                 .commit_bindings(bindings, base)
                 .map_err(map_config_err)?;
+            Ok(json!({ "revisions": revisions }))
+        }
+        Method::ConfigExport => {
+            let settings_json = core
+                .config_export_json()
+                .map_err(|e| IpcError::new(ErrorCode::Internal, e))?;
+            Ok(json!({ "settingsJson": settings_json }))
+        }
+        Method::ConfigImport => {
+            let raw = req_str(&params, "settingsJson")?;
+            let revisions = core.config_import_json(raw).map_err(map_config_err)?;
             Ok(json!({ "revisions": revisions }))
         }
         Method::ControlPower => {
@@ -779,21 +1002,70 @@ async fn dispatch_request(
             serde_json::to_value(report)
                 .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
         }
+        Method::RelayProbeBoard => {
+            let board_id = params
+                .get("boardId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let node = params
+                .get("node")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let core = core.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                core.relay_probe_board(board_id.as_deref(), node.as_deref())
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?;
+            Ok(json!({
+                "state": outcome.state,
+                "detail": outcome.detail,
+                "channelOn": outcome.channel_on,
+            }))
+        }
         Method::RelayHoldStart => {
-            let dut_id = req_str(&params, "dutId")?;
-            let channel = params
+            let duts = core.config().duts();
+            let channel_opt = params
                 .get("channel")
                 .and_then(Value::as_u64)
                 .and_then(|v| u8::try_from(v).ok())
-                .ok_or_else(|| IpcError::invalid_params("missing u8 'channel'"))?;
-            let duts = core.config().duts();
-            let mut dut = duts
-                .duts
-                .iter()
-                .find(|d| d.id == dut_id)
-                .cloned()
-                .ok_or_else(|| IpcError::not_found(format!("DUT not found: {dut_id}")))?;
-            dut.relay = duts.resolve_relay(&dut.relay);
+                .filter(|&c| c > 0);
+            let role_opt = params.get("role").and_then(Value::as_str);
+            let (dut, channel) = if let Some(board_id) = params
+                .get("boardId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                let ch = channel_opt
+                    .ok_or_else(|| IpcError::invalid_params("missing positive u8 'channel'"))?;
+                let dut = core
+                    .synthetic_dut_for_board(board_id.trim())
+                    .map_err(IpcError::not_found)?;
+                (dut, ch)
+            } else {
+                let dut_id = req_str(&params, "dutId")?;
+                let mut dut = duts
+                    .duts
+                    .iter()
+                    .find(|d| d.id == dut_id)
+                    .cloned()
+                    .ok_or_else(|| IpcError::not_found(format!("DUT not found: {dut_id}")))?;
+                let ch = if let Some(c) = channel_opt {
+                    c
+                } else if let Some(role) = role_opt {
+                    resolve_relay_channel(&dut, &duts, role).ok_or_else(|| {
+                        IpcError::invalid_params(format!(
+                            "DUT '{dut_id}' has no configured relay channel for role '{role}'"
+                        ))
+                    })?
+                } else {
+                    return Err(IpcError::invalid_params(
+                        "missing u8 'channel' or string 'role'",
+                    ));
+                };
+                dut.relay = duts.resolve_relay(&dut.relay);
+                (dut, ch)
+            };
             core.holds()
                 .start_hold(client_id, dut, channel)
                 .map_err(|err| match err {
@@ -809,6 +1081,76 @@ async fn dispatch_request(
                 .stop_hold(client_id)
                 .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
             Ok(json!({ "ok": true }))
+        }
+        Method::FlashTestPreset => {
+            let executable = req_str(&params, "executable")?.to_owned();
+            let test_args = params
+                .get("testArgs")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let core = core.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                core.flash_test_preset(&executable, &test_args)
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+            .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            serde_json::to_value(process_result_to_dto(res))
+                .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
+        }
+        Method::FlashList => {
+            let preset_id = params
+                .get("presetId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let core = core.clone();
+            let res = tokio::task::spawn_blocking(move || core.flash_list(preset_id.as_deref()))
+                .await
+                .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+                .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            serde_json::to_value(process_result_to_dto(res))
+                .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
+        }
+        Method::FlashUpdate => {
+            let dut_id = req_str(&params, "dutId")?.to_owned();
+            let image_file = params
+                .get("imagePath")
+                .or_else(|| params.get("fileId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| IpcError::invalid_params("missing 'imagePath' or 'fileId'"))?
+                .to_owned();
+            let preset_id = params
+                .get("presetId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let core = core.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                core.flash_update(&dut_id, &image_file, preset_id.as_deref())
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+            .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            serde_json::to_value(process_result_to_dto(res))
+                .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
+        }
+        Method::FlashReboot => {
+            let dut_id = req_str(&params, "dutId")?.to_owned();
+            let preset_id = params
+                .get("presetId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let core = core.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                core.flash_reboot(&dut_id, preset_id.as_deref())
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+            .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            serde_json::to_value(process_result_to_dto(res))
+                .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
         }
         Method::NodeDescribe => {
             let dut_id = req_str(&params, "dutId")?;
@@ -857,24 +1199,30 @@ async fn dispatch_request(
                 .get("count")
                 .and_then(Value::as_u64)
                 .and_then(|v| u32::try_from(v).ok());
-            let dut = core
-                .config()
-                .duts()
-                .duts
-                .into_iter()
-                .find(|d| d.id == dut_id)
-                .ok_or_else(|| IpcError::not_found(format!("DUT not found: {dut_id}")))?;
-            let out = core
-                .probes()
-                .openocd_exec(&dut, &op, file_id.as_deref(), address, value, count)
-                .await
-                .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            let mcp = core.mcp_state().clone();
+            let out = tokio::task::spawn_blocking(move || {
+                mcp.openocd_exec(
+                    &dut_id,
+                    &op,
+                    file_id.as_deref(),
+                    address,
+                    value,
+                    count,
+                    WriteIdentity::gui(),
+                )
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+            .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
             serde_json::to_value(out).map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
         }
         Method::HidExec => {
-            let dut_id = req_str(&params, "dutId")?;
-            let op = req_str(&params, "op")?;
-            let text = params.get("text").and_then(Value::as_str);
+            let dut_id = req_str(&params, "dutId")?.to_owned();
+            let op = req_str(&params, "op")?.to_owned();
+            let text = params
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let keys: Option<Vec<String>> = params.get("keys").and_then(Value::as_array).map(|a| {
                 a.iter()
                     .filter_map(|v| v.as_str().map(str::to_owned))
@@ -892,18 +1240,39 @@ async fn dispatch_request(
                 .get("buttons")
                 .and_then(Value::as_u64)
                 .and_then(|v| u8::try_from(v).ok());
-            let dut = core
-                .config()
-                .duts()
-                .duts
-                .into_iter()
-                .find(|d| d.id == dut_id)
-                .ok_or_else(|| IpcError::not_found(format!("DUT not found: {dut_id}")))?;
-            let out = core
-                .probes()
-                .hid_exec(&dut, op, text, keys.as_deref(), dx, dy, buttons)
-                .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            let mcp = core.mcp_state().clone();
+            let out = tokio::task::spawn_blocking(move || {
+                mcp.hid_exec(
+                    &dut_id,
+                    &op,
+                    text.as_deref(),
+                    keys.as_deref(),
+                    dx,
+                    dy,
+                    buttons,
+                    WriteIdentity::gui(),
+                )
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+            .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
             serde_json::to_value(out).map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
+        }
+        Method::SandboxStatus => {
+            let s = core.sandbox_status();
+            let dto = SandboxStatusDto {
+                backend: s.backend.as_str().to_owned(),
+                tier: s.tier,
+                supported: s.supported,
+                read_deny: s.read_deny,
+                enumerate_paths: s.enumerate_paths,
+                host_loopback: s.host_loopback,
+                capture_denials: s.capture_denials,
+                ui_isolation: s.ui_isolation,
+                warnings: s.warnings,
+                reason: s.reason,
+            };
+            serde_json::to_value(dto).map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
         }
         Method::AgentSessionList => {
             let duts = core.config().duts();
@@ -935,6 +1304,11 @@ async fn dispatch_request(
             lock_unpoisoned(core.agents()).stop(dut_id);
             Ok(json!({ "ok": true }))
         }
+        Method::AgentCancel => {
+            let dut_id = req_str(&params, "dutId")?;
+            core.agent_cancel(dut_id);
+            Ok(json!({ "ok": true }))
+        }
         Method::AgentPrompt => {
             let dut_id = req_str(&params, "dutId")?;
             let text = req_str(&params, "text")?;
@@ -958,43 +1332,172 @@ async fn dispatch_request(
             });
             Ok(json!({ "dutId": dut_id, "entries": entries }))
         }
+        Method::AgentProbe => {
+            let program = req_str(&params, "program")?.to_owned();
+            let is_goose = params
+                .get("isGoose")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let core = core.clone();
+            let (version_line, sha256) =
+                tokio::task::spawn_blocking(move || core.agent_probe_program(&program, is_goose))
+                    .await
+                    .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+                    .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            Ok(json!({ "versionLine": version_line, "sha256": sha256 }))
+        }
+        Method::AgentEnvSet => {
+            let agent_id = req_str(&params, "agentId")?;
+            let key = req_str(&params, "key")?;
+            let value = req_str(&params, "value")?;
+            core.agent_env_set(agent_id, key, value)
+                .map_err(IpcError::invalid_params)?;
+            Ok(json!({ "ok": true }))
+        }
+        Method::AgentEnvDelete => {
+            let agent_id = req_str(&params, "agentId")?;
+            let key = req_str(&params, "key")?;
+            core.agent_env_delete(agent_id, key)
+                .map_err(IpcError::invalid_params)?;
+            Ok(json!({ "ok": true }))
+        }
+        Method::ProviderTest => {
+            let provider = req_str(&params, "provider")?;
+            let base_url = params.get("baseUrl").and_then(Value::as_str).unwrap_or("");
+            let model = params.get("model").and_then(Value::as_str).unwrap_or("");
+            let api_key = params.get("apiKey").and_then(Value::as_str);
+            let credential_id = params.get("credentialId").and_then(Value::as_str);
+            let mode = params
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("connection");
+            let outcome = core
+                .provider_test(provider, base_url, model, api_key, credential_id, mode)
+                .await
+                .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            Ok(json!({
+                "ok": outcome.ok,
+                "latencyMs": outcome.latency_ms,
+                "reply": outcome.reply,
+                "models": outcome.models,
+            }))
+        }
+        Method::ProviderKeySet => {
+            let credential_id = req_str(&params, "credentialId")?;
+            let api_key = req_str(&params, "apiKey")?;
+            core.provider_key_set(credential_id, api_key)
+                .map_err(IpcError::invalid_params)?;
+            Ok(json!({ "ok": true }))
+        }
+        Method::ProviderKeyDelete => {
+            let credential_id = req_str(&params, "credentialId")?;
+            core.provider_key_delete(credential_id)
+                .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            Ok(json!({ "ok": true }))
+        }
         Method::McpStatus => {
             let settings = core.config().settings();
-            let lan_ip = if settings.agent_access.lan_access {
+            let lan_active = settings.agent_access.lan_access && settings.agent_access.enabled;
+            let lan_ip = if lan_active {
                 detect_lan_ipv4().map(|ip| ip.to_string())
             } else {
                 Some("127.0.0.1".to_owned())
             };
+            let handles = lock_unpoisoned(core.mcp_handles());
             let listeners = settings
                 .agent_access
                 .listeners
                 .iter()
-                .map(|l| McpListenerStatusDto {
-                    listener_id: l.id.clone(),
-                    dut_id: l.dut_id.clone(),
-                    port: l.port,
-                    running: true,
-                    error: None,
+                .map(|l| {
+                    let running = handles.listener_running(&l.id, l.dut_id.as_deref());
+                    let error = (!running)
+                        .then(|| handles.failure_for_port(l.port).map(str::to_owned))
+                        .flatten();
+                    McpListenerStatusDto {
+                        listener_id: l.id.clone(),
+                        dut_id: l.dut_id.clone(),
+                        port: l.port,
+                        running,
+                        error,
+                    }
                 })
                 .collect();
+            drop(handles);
             let status = McpStatusDto {
                 enabled: settings.agent_access.enabled,
                 lan_access: settings.agent_access.lan_access,
                 main_port: settings.agent_access.http_port,
                 advertised_host: lan_ip,
+                lan_ip: detect_lan_ipv4().map(|ip| ip.to_string()),
                 listeners,
             };
             serde_json::to_value(status)
                 .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
         }
-        Method::McpExportConfig => {
-            let settings = core.config().settings();
+        Method::McpExportSkill => {
             let dut_id = params.get("dutId").and_then(Value::as_str);
-            let lan_ip = settings
-                .agent_access
-                .lan_access
+            let skill_markdown = core.mcp_export_skill(dut_id);
+            Ok(json!({ "skillMarkdown": skill_markdown }))
+        }
+        Method::McpCredentialUpsert => {
+            let cred: AgentCredential = serde_json::from_value(
+                params
+                    .get("credential")
+                    .cloned()
+                    .ok_or_else(|| IpcError::invalid_params("missing 'credential'"))?,
+            )
+            .map_err(|e| IpcError::invalid_params(format!("invalid credential: {e}")))?;
+            let (revisions, token) = core.mcp_credential_upsert(cred).map_err(map_config_err)?;
+            Ok(json!({ "revisions": revisions, "token": token }))
+        }
+        Method::McpCredentialRotate => {
+            let credential_id = req_str(&params, "credentialId")?;
+            let (revisions, token) = core
+                .mcp_credential_rotate(credential_id)
+                .map_err(map_config_err)?;
+            Ok(json!({ "revisions": revisions, "token": token }))
+        }
+        Method::McpCredentialDelete => {
+            let credential_id = req_str(&params, "credentialId")?;
+            let revisions = core
+                .mcp_credential_delete(credential_id)
+                .map_err(map_config_err)?;
+            Ok(json!({ "revisions": revisions }))
+        }
+        Method::McpExportConfig => {
+            let dut_id = params.get("dutId").and_then(Value::as_str);
+            if let Some(id) = dut_id {
+                let current = core.config().settings();
+                let needs_provision = match current.agent_access.listener_for_dut(id) {
+                    None => true,
+                    Some(listener) => {
+                        listener.port == 0
+                            || current
+                                .agent_access
+                                .credential_for_listener(&listener.id)
+                                .is_none_or(|cred| cred.token.trim().is_empty())
+                    }
+                };
+                if needs_provision {
+                    let duts = core.config().duts();
+                    if !duts.disabled_mcp_duts.contains(id)
+                        && duts.duts.iter().any(|dut| dut.id == id)
+                    {
+                        let _ = core.ensure_dut_mcp_endpoints(&duts);
+                    }
+                }
+            }
+            let settings = core.config().settings();
+            let lan_active = settings.agent_access.lan_access && settings.agent_access.enabled;
+            let lan_ip = match dut_id {
+                // DUT-dedicated listeners follow the LAN master switch; a DUT
+                // can opt into loopback-only on top of the master switch.
+                Some(id) => (settings.agent_access.lan_access
+                    && !core.config().duts().mcp_loopback_only_duts.contains(id))
                 .then(detect_lan_ipv4)
-                .flatten();
+                .flatten(),
+                None => lan_active.then(detect_lan_ipv4).flatten(),
+            };
             let (server_name, port, token) = if let Some(dut_id) = dut_id {
                 let listener = settings
                     .agent_access
@@ -1027,12 +1530,95 @@ async fn dispatch_request(
                 server_name,
                 url,
                 config_json,
+                token,
             };
             serde_json::to_value(dto).map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
         }
         Method::A2aStatus => {
             let dut_id = req_str(&params, "dutId")?;
-            Ok(json!({ "dutId": dut_id, "status": "ok" }))
+            let (status, detail) = core.a2a_status_summary(dut_id);
+            Ok(json!({ "dutId": dut_id, "status": status, "detail": detail }))
+        }
+        Method::A2aGetToken => {
+            let dut_id = req_str(&params, "dutId")?;
+            let token = core
+                .a2a_get_or_create_token(dut_id)
+                .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            Ok(json!({ "dutId": dut_id, "token": token }))
+        }
+        Method::A2aRotateToken => {
+            let dut_id = req_str(&params, "dutId")?.to_owned();
+            let token = core
+                .a2a_persist_rotated_token(&dut_id)
+                .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            if let Some(rt) = core.a2a_inner() {
+                rt.set_token(&dut_id, &token)
+                    .await
+                    .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            }
+            Ok(json!({ "dutId": dut_id, "token": token }))
+        }
+        Method::A2aExportConfig => {
+            let dut_id = req_str(&params, "dutId")?;
+            let duts = core.config().duts();
+            let dut = duts
+                .duts
+                .iter()
+                .find(|d| d.id == dut_id)
+                .ok_or_else(|| IpcError::not_found(format!("DUT not found: {dut_id}")))?;
+            let token = core
+                .a2a_get_or_create_token(dut_id)
+                .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            let card_url = core.a2a_endpoint_url(dut);
+            let config_json = a2a_client_config(&card_url, &token);
+            Ok(json!({
+                "dutId": dut_id,
+                "url": card_url,
+                "configJson": config_json,
+            }))
+        }
+        Method::LeaseStatus => {
+            let dut_id = req_str(&params, "dutId")?;
+            let view = core.lease_status(dut_id);
+            let dto = LeaseStatusDto {
+                dut_id: view.dut_id,
+                phase: view.phase.to_owned(),
+                holder: view.holder,
+                session_name: view.session_name,
+                manual_control: view.manual_control,
+                occupied_secs: view.occupied_secs,
+                remaining_secs: view.remaining_secs,
+                generation: view.generation,
+                queue_len: view.queue_len,
+            };
+            serde_json::to_value(dto).map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
+        }
+        Method::LeaseSetManualControl => {
+            let enabled = params
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| IpcError::invalid_params("missing boolean 'enabled'"))?;
+            core.lease_set_manual_control(enabled)
+                .map_err(|msg| IpcError::new(ErrorCode::Busy, msg))?;
+            Ok(json!({ "ok": true, "enabled": enabled }))
+        }
+        Method::LeaseForceTakeover => {
+            let dut_id = req_str(&params, "dutId")?;
+            let view = core
+                .lease_force_takeover(dut_id)
+                .map_err(|msg| IpcError::new(ErrorCode::Busy, msg))?;
+            let dto = LeaseStatusDto {
+                dut_id: view.dut_id,
+                phase: view.phase.to_owned(),
+                holder: view.holder,
+                session_name: view.session_name,
+                manual_control: view.manual_control,
+                occupied_secs: view.occupied_secs,
+                remaining_secs: view.remaining_secs,
+                generation: view.generation,
+                queue_len: view.queue_len,
+            };
+            serde_json::to_value(dto).map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
         }
         Method::LeaseReleaseGui => {
             let dut_id = req_str(&params, "dutId")?;
@@ -1051,9 +1637,299 @@ async fn dispatch_request(
             let urls = core.mcp_state().media_streams(dut_id);
             Ok(json!({ "dutId": dut_id, "urls": urls }))
         }
+        Method::MediaListDevices => {
+            let core = core.clone();
+            let (video_choices, audio_devices, raw_output) =
+                tokio::task::spawn_blocking(move || core.media_list_devices())
+                    .await
+                    .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+                    .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            let dto = MediaDeviceChoicesDto {
+                video_choices,
+                audio_devices,
+                raw_output,
+            };
+            serde_json::to_value(dto).map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
+        }
+        Method::MediaVideoModes => {
+            let endpoint = req_str(&params, "endpoint")?.to_owned();
+            let core = core.clone();
+            let modes = tokio::task::spawn_blocking(move || core.media_video_modes(&endpoint))
+                .await
+                .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+                .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            let dto = VideoModesDto {
+                sizes: modes.sizes,
+                rates: modes.rates,
+                preferred_size: modes.preferred_size,
+                preferred_rate: modes.preferred_rate,
+            };
+            serde_json::to_value(dto).map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
+        }
+        Method::MediaStart => {
+            let dut_id = req_str(&params, "dutId")?.to_owned();
+            let source = params
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let core = core.clone();
+            let url = tokio::task::spawn_blocking(move || {
+                core.media_start(client_id, &dut_id, source.as_deref())
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+            .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            Ok(json!({ "ok": true, "url": url }))
+        }
+        Method::MediaStop => {
+            let dut_id = req_str(&params, "dutId")?.to_owned();
+            let source = params
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let force = params
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let core = core.clone();
+            tokio::task::spawn_blocking(move || {
+                core.media_stop(client_id, &dut_id, source.as_deref(), force)
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+            .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            Ok(json!({ "ok": true }))
+        }
+        Method::MediaStatus => {
+            let streams: Vec<MediaStreamStatusDto> = core
+                .media_status()
+                .into_iter()
+                .map(|s| MediaStreamStatusDto {
+                    dut_id: s.dut_id,
+                    source: s.source,
+                    url: s.url,
+                    ready: s.ready,
+                    ended: s.ended,
+                    recording: s.recording,
+                    status: s.status,
+                })
+                .collect();
+            Ok(json!({ "streams": streams }))
+        }
+        Method::MediaFrame => {
+            let dut_id = req_str(&params, "dutId")?.to_owned();
+            let source = params
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let after_seq = params.get("afterSeq").and_then(Value::as_u64).unwrap_or(0);
+            let core = core.clone();
+            let maybe = tokio::task::spawn_blocking(move || {
+                core.media_frame_b64(client_id, &dut_id, source.as_deref(), after_seq)
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+            .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            let dto = match maybe {
+                Some((seq, width, height, jpeg_base64)) => MediaFrameDto {
+                    changed: true,
+                    seq,
+                    width,
+                    height,
+                    jpeg_base64,
+                },
+                None => MediaFrameDto {
+                    changed: false,
+                    seq: after_seq,
+                    width: 0,
+                    height: 0,
+                    jpeg_base64: String::new(),
+                },
+            };
+            serde_json::to_value(dto).map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
+        }
+        Method::MediaScreenshot => {
+            let dut_id = req_str(&params, "dutId")?.to_owned();
+            let source = params
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let core = core.clone();
+            let path = tokio::task::spawn_blocking(move || {
+                core.media_screenshot(&dut_id, source.as_deref())
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+            .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            Ok(json!({ "path": path }))
+        }
+        Method::MediaRecordStart => {
+            let dut_id = req_str(&params, "dutId")?.to_owned();
+            let source = params
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let core = core.clone();
+            let path = tokio::task::spawn_blocking(move || {
+                core.media_record_start(&dut_id, source.as_deref())
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+            .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            Ok(json!({ "path": path }))
+        }
+        Method::MediaRecordStop => {
+            let dut_id = req_str(&params, "dutId")?.to_owned();
+            let source = params
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let core = core.clone();
+            tokio::task::spawn_blocking(move || core.media_record_stop(&dut_id, source.as_deref()))
+                .await
+                .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+                .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            Ok(json!({ "ok": true }))
+        }
+        Method::MediaPreviewExternal => {
+            let dut_id = req_str(&params, "dutId")?.to_owned();
+            let source = params
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let core = core.clone();
+            let url = tokio::task::spawn_blocking(move || {
+                core.media_preview_external(&dut_id, source.as_deref())
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+            .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            Ok(json!({ "url": url }))
+        }
         Method::AdbListDevices => {
             let devices = core.mcp_state().adb_list();
             Ok(json!({ "devices": devices }))
+        }
+        Method::UsbListDevices => {
+            let core = core.clone();
+            let entries = tokio::task::spawn_blocking(move || core.list_usb_devices())
+                .await
+                .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?;
+            let devices: Vec<UsbDeviceDto> = entries
+                .into_iter()
+                .map(|d| UsbDeviceDto {
+                    protocol: d.protocol,
+                    serial: d.serial,
+                    state: d.state,
+                    model: d.model,
+                })
+                .collect();
+            Ok(json!({ "devices": devices }))
+        }
+        Method::AdbScreencap => {
+            let dut_id = req_str(&params, "dutId")?.to_owned();
+            let core = core.clone();
+            let png_base64 = tokio::task::spawn_blocking(move || core.adb_screencap_b64(&dut_id))
+                .await
+                .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+                .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            Ok(json!({ "pngBase64": png_base64 }))
+        }
+        Method::UsbShellOpen => {
+            let dut_id = req_str(&params, "dutId")?.to_owned();
+            let rows = params
+                .get("rows")
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok())
+                .unwrap_or(24);
+            let cols = params
+                .get("cols")
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok())
+                .unwrap_or(80);
+            let core = core.clone();
+            tokio::task::spawn_blocking(move || core.open_usb_shell(&dut_id, rows, cols))
+                .await
+                .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+                .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            Ok(json!({ "ok": true }))
+        }
+        Method::UsbShellClose => {
+            let dut_id = req_str(&params, "dutId")?;
+            let closed = core.close_usb_shell(dut_id);
+            Ok(json!({ "closed": closed }))
+        }
+        Method::UsbShellWrite => {
+            let dut_id = req_str(&params, "dutId")?;
+            let bytes: Vec<u8> = if let Some(arr) = params.get("bytes").and_then(Value::as_array) {
+                arr.iter()
+                    .filter_map(|v| v.as_u64().and_then(|b| u8::try_from(b).ok()))
+                    .collect()
+            } else if let Some(text) = params.get("text").and_then(Value::as_str) {
+                text.as_bytes().to_vec()
+            } else {
+                return Err(IpcError::invalid_params("expected 'bytes' or 'text'"));
+            };
+            core.write_usb_shell(dut_id, bytes)
+                .map_err(|msg| IpcError::new(ErrorCode::Denied, msg))?;
+            Ok(json!({ "ok": true }))
+        }
+        Method::UsbShellResize => {
+            let dut_id = req_str(&params, "dutId")?;
+            let rows = params
+                .get("rows")
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok())
+                .unwrap_or(24);
+            let cols = params
+                .get("cols")
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok())
+                .unwrap_or(80);
+            core.resize_usb_shell(dut_id, rows, cols)
+                .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            Ok(json!({ "ok": true }))
+        }
+        Method::UsbShellScreen => {
+            let dut_id = req_str(&params, "dutId")?;
+            match core.screen_usb_shell(dut_id) {
+                Some((screen, stopped)) => {
+                    Ok(json!({ "dutId": dut_id, "screen": screen, "stopped": stopped }))
+                }
+                None => Ok(json!({ "dutId": dut_id, "screen": null })),
+            }
+        }
+        Method::ToolsStatus => {
+            let tools: Vec<ToolStatusDto> = core
+                .list_tool_statuses()
+                .into_iter()
+                .map(|t| ToolStatusDto {
+                    id: t.id,
+                    name: t.name,
+                    version: t.version,
+                    installed: t.installed,
+                    installing: t.installing,
+                    bytes_received: t.bytes_received,
+                    bytes_total: t.bytes_total,
+                    effective_path: t.effective_path,
+                })
+                .collect();
+            Ok(json!({ "tools": tools }))
+        }
+        Method::ToolsInstall => {
+            let tool_id = req_str(&params, "toolId")?;
+            let force = params
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            core.start_tool_install(tool_id, force)
+                .map_err(|err| IpcError::new(ErrorCode::Busy, err))?;
+            Ok(json!({ "started": true, "toolId": tool_id }))
+        }
+        Method::ToolsCancel => {
+            let tool_id = req_str(&params, "toolId")?;
+            let cancelled = core.cancel_tool_install(tool_id);
+            Ok(json!({ "cancelled": cancelled, "toolId": tool_id }))
         }
         Method::AlertPending => {
             let items = lock_unpoisoned(core.alerts()).pending_items();
@@ -1061,11 +1937,23 @@ async fn dispatch_request(
         }
         Method::AlertAck => {
             let id = params.get("id").and_then(Value::as_u64);
+            let dut_id = params.get("dutId").and_then(Value::as_str);
+            let source = params
+                .get("source")
+                .and_then(Value::as_str)
+                .and_then(AlertSource::from_key);
+            let ack_all = params.get("all").and_then(Value::as_bool).unwrap_or(false);
             let mut center = lock_unpoisoned(core.alerts());
             if let Some(id) = id {
                 let _ = center.acknowledge_id(id);
-            } else {
+            } else if let (Some(dut), Some(src)) = (dut_id, source) {
+                let _ = center.drop_source_for(dut, src);
+            } else if ack_all {
                 center.acknowledge_pending();
+            } else {
+                return Err(IpcError::invalid_params(
+                    "expected 'id', ('dutId' + 'source'), or 'all: true'",
+                ));
             }
             Ok(json!({ "ok": true }))
         }
@@ -1076,19 +1964,101 @@ async fn dispatch_request(
                     "unknown alert source: {raw_source}"
                 )));
             };
-            let mut center = lock_unpoisoned(core.alerts());
-            if matches!(method, Method::AlertSuppress) {
-                let _ = center.suppress(source);
-            } else {
-                let mut keys = center.suppressed_keys();
-                keys.retain(|k| k != source.key());
-                center.set_suppressed_sources(&keys);
-            }
+            let suppress = matches!(method, Method::AlertSuppress);
+            core.suppress_alert_source(source, suppress)
+                .map_err(map_config_err)?;
             Ok(json!({ "ok": true }))
+        }
+        Method::DutTakeoverDir => {
+            let dut_id = req_str(&params, "dutId")?;
+            match core.takeover_dut_directory(dut_id) {
+                Ok(Some(previous)) => Ok(json!({
+                    "dutId": dut_id,
+                    "directory": previous.directory,
+                    "previousOwner": previous.owner,
+                })),
+                Ok(None) => Ok(json!({ "dutId": dut_id })),
+                Err(TakeoverDirError::DutNotFound(_)) => {
+                    Err(IpcError::invalid_params(format!("unknown DUT: {dut_id}")))
+                }
+                Err(TakeoverDirError::Directory(error))
+                    if error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    Err(IpcError::not_found(error.to_string()))
+                }
+                Err(TakeoverDirError::Directory(error)) => {
+                    Err(IpcError::new(ErrorCode::Conflict, error.to_string()))
+                }
+            }
         }
         _ => Err(IpcError::new(
             ErrorCode::Unsupported,
             format!("method {method:?} is not supported by this daemon version"),
         )),
+    }
+}
+
+fn heartbeat_view_to_dto(
+    dut_id: &str,
+    view: duthub_headless::ops::HeartbeatView,
+) -> HeartbeatStatusDto {
+    let paused_remaining_secs = view.config.paused_until_unix_ms.and_then(|until| {
+        let now = duthub_core::util::unix_ms();
+        (until > now).then(|| (until - now) / 1000)
+    });
+    let status = if !view.config.enabled {
+        "disabled"
+    } else if paused_remaining_secs.is_some() || view.state.paused_by_lease {
+        "paused"
+    } else if view.state.last_ok == Some(true) {
+        "ok"
+    } else if view.state.loss_count > 0 {
+        "lost"
+    } else {
+        "idle"
+    };
+    let detail = if view.state.last_response.is_empty() {
+        None
+    } else {
+        Some(view.state.last_response)
+    };
+    HeartbeatStatusDto {
+        dut_id: dut_id.to_owned(),
+        enabled: view.config.enabled,
+        status: status.to_owned(),
+        detail,
+        consecutive_failures: view.state.loss_count,
+        paused_remaining_secs,
+    }
+}
+
+fn process_result_to_dto(res: duthub_core::backend::ProcessResult) -> ProcessResultDto {
+    ProcessResultDto {
+        exit_code: res.exit_code,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        elapsed_ms: res.elapsed_ms,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_session_write_bytes;
+    use duthub_proto::ErrorCode;
+    use serde_json::json;
+
+    #[test]
+    fn parse_session_write_bytes_rejects_out_of_range_and_non_integer_items() {
+        let valid = json!([0, 13, 255]);
+        assert_eq!(
+            parse_session_write_bytes(valid.as_array().unwrap()).unwrap(),
+            vec![0, 13, 255]
+        );
+
+        for bad in [json!([256]), json!([-1]), json!(["a"]), json!([1, null])] {
+            let err = parse_session_write_bytes(bad.as_array().unwrap())
+                .expect_err("invalid byte array element must be rejected");
+            assert_eq!(err.code, ErrorCode::InvalidParams);
+        }
     }
 }
