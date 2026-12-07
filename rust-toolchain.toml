@@ -1,0 +1,6 @@
+[toolchain]
+# Pinned nightly: nightly enables the next-generation trait solver globally by
+# default. Use RUSTFLAGS=-Znext-solver=coherence to fall back temporarily.
+channel = "nightly-2026-11-26"
+profile = "minimal"
+components = ["rustfmt", "clippy", "rust-analyzer", "rust-src"]

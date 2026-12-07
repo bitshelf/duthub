@@ -1,0 +1,71 @@
+# prek configuration for duthub.
+# Mirrors cargo xtask check: fmt, clippy, and tests.
+minimum_prek_version = "0.6.0"
+
+# A plain `prek install` only writes the pre-commit shim by default.
+default_install_hook_types = ["pre-commit", "pre-push"]
+
+[[repos]]
+repo = "local"
+
+# cargo lives in $HOME/.cargo/bin, which is not on the system PATH.
+# typos is pinned in Cargo.toml and auto-installed by cargo-run-bin.
+# Each hook prepends the cargo bin directory so cargo resolves outside interactive shells.
+[[repos.hooks]]
+id = "cargo-fmt-check"
+name = "cargo fmt --all --check"
+language = "system"
+shell = "bash"
+entry = """
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo fmt --all --check
+"""
+files = "\\.rs$|rustfmt\\.toml$"
+pass_filenames = false
+stages = ["pre-commit", "pre-push"]
+
+[[repos.hooks]]
+id = "typos"
+name = "typos"
+language = "system"
+shell = "bash"
+entry = """
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo bin typos --force-exclude --config .config/typos.toml "$@"
+"""
+types = ["text"]
+require_serial = true
+stages = ["pre-commit"]
+
+[[repos.hooks]]
+id = "cargo-clippy"
+name = "cargo clippy --workspace --all-targets --all-features"
+language = "system"
+shell = "bash"
+entry = """
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+"""
+files = "\\.rs$|Cargo\\.toml$|Cargo\\.lock$|locales/.*\\.json$|\\.cargo/.*\\.toml$|clippy\\.toml$|rust-toolchain\\.toml$"
+pass_filenames = false
+stages = ["pre-push"]
+
+[[repos.hooks]]
+id = "cargo-test"
+name = "cargo test --workspace"
+language = "system"
+shell = "bash"
+entry = """
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo test --workspace --quiet
+"""
+files = "\\.rs$|Cargo\\.toml$|Cargo\\.lock$|locales/.*\\.json$|\\.cargo/.*\\.toml$|clippy\\.toml$|rust-toolchain\\.toml$"
+pass_filenames = false
+stages = ["pre-push"]
+
+[[repos]]
+repo = "builtin"
+
+[[repos.hooks]]
+id = "check-merge-conflict"
+stages = ["pre-commit"]

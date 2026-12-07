@@ -1,0 +1,16 @@
+# Release packaging overrides:
+#   cargo --config .cargo/bundle-config.toml build --release ...
+# Only release jobs use this file; local builds keep Cargo's default profile.
+
+[profile.release]
+# Size-first for workspace crates; GPUI and other dependencies keep full speed.
+opt-level = "z"
+
+[profile.release.package."*"]
+opt-level = 3
+
+[profile.release.package.duthub]
+codegen-units = 1
+
+[profile.release.package.duthubd]
+codegen-units = 1

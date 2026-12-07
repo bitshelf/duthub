@@ -14,9 +14,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # nightly-2026-11-26
         with:
-          toolchain: stable
+          toolchain: nightly-2026-11-26
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - name: Locate Windows SDK fxc.exe for GPUI shaders
@@ -30,17 +30,17 @@ jobs:
       - name: Format check
         run: cargo fmt --all --check
       - name: Clippy pedantic (all targets, all features)
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --config .cargo/ci-config.toml -- -D warnings
       - name: Workspace tests (all features)
-        run: cargo test --workspace --all-features
+        run: cargo test --workspace --all-features --config .cargo/ci-config.toml
 
   linux-native:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # nightly-2026-11-26
         with:
-          toolchain: stable
+          toolchain: nightly-2026-11-26
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - name: Install Linux system dependencies
@@ -48,17 +48,17 @@ jobs:
       - name: Format check
         run: cargo fmt --all --check
       - name: Clippy workspace (all targets)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --config .cargo/ci-config.toml -- -D warnings
       - name: Test headless, daemon, and TUI crates
-        run: cargo test --workspace --exclude duthub-desktop --exclude duthub
+        run: cargo test --workspace --exclude duthub-desktop --exclude duthub --config .cargo/ci-config.toml
 
   linux-aarch64-musl:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # nightly-2026-11-26
         with:
-          toolchain: stable
+          toolchain: nightly-2026-11-26
           targets: aarch64-unknown-linux-musl
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - name: Install aarch64-linux-musl cross toolchain

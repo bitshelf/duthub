@@ -22,7 +22,7 @@ if ! command -v "${CC_aarch64_unknown_linux_musl}" >/dev/null 2>&1; then
 fi
 
 echo "[cross-aarch64] building static duthubd for ${TARGET} (CARGO_TARGET_DIR=${CARGO_TARGET_DIR})..."
-cargo build --release --target "${TARGET}" -p duthubd
+cargo --config .cargo/bundle-config.toml build --release --target "${TARGET}" -p duthubd
 
 BIN="${CARGO_TARGET_DIR}/${TARGET}/release/duthubd"
 if [[ ! -f "${BIN}" ]]; then

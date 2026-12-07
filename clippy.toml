@@ -1,0 +1,26 @@
+# Clippy configuration shared by local gates and CI.
+# Keep `msrv` aligned with rust-toolchain.toml and the workspace `rust-version`.
+msrv = "1.100"
+
+# Project vocabulary for rustdoc; `..` keeps Clippy's built-in list.
+doc-valid-idents = [
+    "duthub",
+    "duthubd",
+    "DUT",
+    "GPUI",
+    "MCP",
+    "A2A",
+    "ADB",
+    "HDC",
+    "OpenOCD",
+    "RockUSB",
+    "fastboot",
+    "mxc",
+    "..",
+]
+
+# Requires `disallowed_methods = "warn"` in the workspace clippy lints.
+disallowed-methods = [
+    { path = "serde_json::from_reader", reason = "Parsing through a reader is slower than reading a buffer and parsing a slice.", replacement = "serde_json::from_slice" },
+    { path = "std::env::set_var", reason = "Process-wide environment mutation races with parallel tests; pass variables through Command::env or inject dependencies.", replacement = "std::process::Command::env" },
+]

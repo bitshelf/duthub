@@ -1,0 +1,11 @@
+# cargo-nextest configuration. Optional: the regression gate still uses
+# `cargo test`; this file only affects developers or CI that opt into nextest.
+
+[profile.default]
+# Keep local runs responsive; use the ci profile for a full report.
+fail-fast = true
+# Hardware-adjacent integration tests can be slow under CI load.
+slow-timeout = { period = "120s", terminate-after = 2 }
+
+[profile.ci]
+fail-fast = false

@@ -47,27 +47,46 @@ winget install @wingetArgs --id Microsoft.VisualStudio.2022.BuildTools --overrid
 winget install @wingetArgs --id Rustlang.Rustup
 ```
 
-### 编译应用
+### 编译与运行
 
-rust stable 须为 1.100 或更高。已有源码时，在仓库根目录从 `$arch` 一行开始执行。
+仓库通过 `rust-toolchain.toml` 固定 Rust `nightly-2026-11-26`，默认成员为 `apps/duthub`，rustup 在首次构建时会自动安装对应工具链与组件。已有源码时，在仓库根目录执行：
 
 ```powershell
 git clone https://github.com/bitshelf/duthub.git
 Set-Location duthub
 
-$arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { 'aarch64' } else { 'x86_64' }
-$toolchain = "stable-$arch-pc-windows-msvc"
-rustup update $toolchain
-rustup run $toolchain rustc --version
+# Debug 运行（保留控制台日志输出）
+cargo run
 
-$fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" |
-    Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
-if (-not $fxc) { throw 'fxc.exe was not found in the Windows SDK.' }
-$env:GPUI_FXC_PATH = $fxc
-cargo "+$toolchain" build --locked --release --target-dir target -p duthub-desktop --bin duthub
+# Release 运行（无控制台窗口）
+cargo run --release
+
+# 运行全部工作区测试
+cargo test --workspace
+
+# 本地全量门禁（fmt + clippy + test）
+cargo xtask check
 ```
 
-编译产物为 `target\release\duthub.exe`。在仓库根目录运行 `& .\target\release\duthub.exe` 启动应用。
+如需仅编译 Release 可执行文件，运行 `cargo build --release`，产物位于 `target\release\duthub.exe`。`gpui-pre` 默认会自动探测 Windows SDK 中的 `fxc.exe`，仅在探测失败时手动设置 `$env:GPUI_FXC_PATH`。
+
+### 开发工具
+
+typos、lychee、cargo-nextest 的版本固定在 `Cargo.toml` 的 `[workspace.metadata.bin]`，由 cargo-run-bin 安装到项目内 `.bin/`，不需要全局安装：
+
+```bash
+cargo bin --install
+cargo bin typos --config .config/typos.toml
+cargo bin lychee --config .config/lychee.toml README.md
+cargo bin cargo-nextest list --workspace
+```
+
+Git 钩子由 prek 管理，prek 作为钩子运行器全局安装：
+
+```bash
+cargo install --locked prek --version 0.6.0
+prek install
+```
 
 ## Roadmap
  - [x] 支持 HDMI，camera 采集设备信息

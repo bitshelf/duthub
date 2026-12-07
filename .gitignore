@@ -2,6 +2,9 @@
 target/
 **/target/
 
+# Project-local development tools installed by cargo-run-bin
+/.bin/
+
 # Node (历史遗留防御)
 node_modules/
 
