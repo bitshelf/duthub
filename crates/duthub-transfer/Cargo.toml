@@ -10,7 +10,7 @@ description = "Board image receiving endpoint: tus 1.0.0 resumable uploads publi
 workspace = true
 
 [dependencies]
-blake3 = { version = "1.8.8", features = ["mmap", "rayon"] }
+blake3 = { version = "1.8.9", features = ["mmap", "rayon"] }
 chrono = { workspace = true, features = ["std"] }
 duthub-core = { path = "../duthub-core" }
 fs4 = "1.1"

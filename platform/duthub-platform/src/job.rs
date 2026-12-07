@@ -4,6 +4,7 @@ use std::io;
 
 /// Keeps the OS containment handle alive for the lifetime of the process.
 #[derive(Debug)]
+#[must_use = "dropping the Job handle immediately terminates the contained process tree"]
 pub struct Job {
     #[cfg(windows)]
     inner: crate::win32::job::Job,
@@ -42,6 +43,7 @@ impl Job {
 ///
 /// Clients must call this **after** spawning a detached `duthubd` process so
 /// killing the UI never terminates the background daemon.
+#[must_use = "the returned Job handle must stay alive for the process lifetime"]
 pub fn contain_current_process() -> io::Result<Job> {
     let job = Job::create_containment()?;
     job.assign_current_process()?;

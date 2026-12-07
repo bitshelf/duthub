@@ -30,6 +30,8 @@ fn main() {
         )
         .try_init();
 
+    tracing::info!(self_test, "duthub-desktop starting");
+
     // Keep single-instance lock alive in normal mode; skip in --self-test so
     // CI/regression runs never collide with a developer's open desktop window.
     let _instance_guard = if self_test {
@@ -74,16 +76,23 @@ fn main() {
     // the desktop UI process inside a Windows Job Object so killing `duthub.exe`
     // never terminates the daemon or its serial/Agent sessions.
     let initial_alerts = match core.connect_local(Lang::current().code()) {
-        Ok(alerts) => alerts,
+        Ok(alerts) => {
+            tracing::info!(alerts = alerts.len(), "connected to local duthubd");
+            alerts
+        }
         Err(err) => {
             eprintln!("duthub-desktop: failed to connect to local duthubd: {err:#}");
             exit(1);
         }
     };
 
-    if let Err(err) = duthub_platform::job::contain_current_process() {
-        eprintln!("duthub-desktop: job containment warning: {err}");
-    }
+    let _job_guard = match duthub_platform::job::contain_current_process() {
+        Ok(guard) => Some(guard),
+        Err(err) => {
+            eprintln!("duthub-desktop: job containment warning: {err}");
+            None
+        }
+    };
 
     // In --self-test mode, verify a real round-trip serial DEMO session over IPC.
     if self_test {
@@ -114,6 +123,7 @@ fn main() {
     let core_for_app = core.clone();
 
     gpui_kit::application().run(move |cx: &mut gpui_kit::App| {
+        tracing::info!("entering GPUI application callback");
         gpui_kit::init(cx);
         let bounds = Bounds::centered(None, size(px(1200.0), px(760.0)), cx);
         let options = WindowOptions {
@@ -139,6 +149,7 @@ fn main() {
             }
             exit(1);
         }
+        tracing::info!("main GPUI window opened");
         cx.activate(true);
 
         if self_test {
