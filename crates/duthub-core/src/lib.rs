@@ -29,6 +29,7 @@ pub mod process;
 pub mod restart;
 pub mod store;
 pub mod util;
+pub mod workspace_fs;
 
 pub use agent_access::{
     AgentAccessRuntime, AgentAccessSettings, AgentCredential, AgentListener, AuthError, DutAction,

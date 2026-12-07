@@ -49,6 +49,8 @@ struct InteractiveTestState {
     marks: Mutex<Vec<String>>,
     control_log: Mutex<Vec<String>>,
     tx_log: Mutex<Vec<String>>,
+    /// Raw control-key writes, recorded per call so a test can count repeats.
+    raw_writes: Mutex<Vec<Vec<u8>>>,
     locale: Mutex<McpLocale>,
 }
 
@@ -77,10 +79,12 @@ impl InteractiveTestState {
             lines: Mutex::new(vec![LogLineDto {
                 seq: 1,
                 text: "Linux test-board login: ".into(),
+                is_tx: false,
             }]),
             marks: Mutex::new(Vec::new()),
             control_log: Mutex::new(Vec::new()),
             tx_log: Mutex::new(Vec::new()),
+            raw_writes: Mutex::new(Vec::new()),
             locale: Mutex::default(),
         }
     }
@@ -91,6 +95,17 @@ impl InteractiveTestState {
         lines.push(LogLineDto {
             seq: next_seq,
             text: text.to_owned(),
+            is_tx: false,
+        });
+    }
+
+    fn push_tx(&self, text: &str) {
+        let mut lines = self.lines.lock().unwrap();
+        let next_seq = lines.last().map_or(1, |l| l.seq + 1);
+        lines.push(LogLineDto {
+            seq: next_seq,
+            text: text.to_owned(),
+            is_tx: true,
         });
     }
 }
@@ -274,6 +289,27 @@ impl McpState for InteractiveTestState {
         Ok(())
     }
 
+    /// Control-key writes are only recorded: the board is assumed to stay
+    /// silent, so a test can observe how long the key keeps being repeated.
+    /// They also land in the line log, matching the trait default that routes
+    /// printable raw bytes through `serial_write`.
+    fn serial_write_raw(
+        &self,
+        dut_id: &str,
+        bytes: &[u8],
+        _writer: WriteIdentity,
+    ) -> Result<(), String> {
+        if self.lease.manual_control() {
+            return Err("LeaseRequired/MANUAL_CONTROL: manual takeover active".into());
+        }
+        let _ = dut_id;
+        self.raw_writes.lock().unwrap().push(bytes.to_vec());
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            self.tx_log.lock().unwrap().push(text.to_owned());
+        }
+        Ok(())
+    }
+
     fn adb_list(&self) -> Vec<AdbDeviceDto> {
         vec![AdbDeviceDto {
             serial: "TESTADB001".into(),
@@ -299,6 +335,25 @@ impl McpState for InteractiveTestState {
         _writer: WriteIdentity,
     ) -> Result<(), String> {
         self.control_log.lock().unwrap().push(format!("power:{on}"));
+        Ok(())
+    }
+
+    /// Power cycling only records the off time: this board stays silent
+    /// afterwards, so a test can observe how long a key keeps being repeated.
+    fn control_power_cycle(
+        &self,
+        _dut_id: &str,
+        off_ms: u64,
+        _approval_token: &str,
+        _writer: WriteIdentity,
+    ) -> Result<(), String> {
+        if self.lease.manual_control() {
+            return Err("LeaseRequired/MANUAL_CONTROL: manual takeover active".into());
+        }
+        self.control_log
+            .lock()
+            .unwrap()
+            .push(format!("power_cycle:{off_ms}"));
         Ok(())
     }
 
@@ -334,10 +389,13 @@ impl McpState for InteractiveTestState {
     fn control_enter_maskrom(
         &self,
         _dut_id: &str,
-        _hold_ms: u64,
+        hold_ms: u64,
         _approval_token: &str,
         _writer: WriteIdentity,
     ) -> Result<(), String> {
+        if self.lease.manual_control() {
+            return Err("LeaseRequired/MANUAL_CONTROL: manual takeover active".into());
+        }
         let relay = self.relay_brief.lock().unwrap();
         if relay.channels.maskrom.is_none() {
             return Err(
@@ -345,10 +403,31 @@ impl McpState for InteractiveTestState {
                     .into(),
             );
         }
+        // MaskROM listens on the USB port, not the console: nothing shows up.
         self.control_log
             .lock()
             .unwrap()
-            .push("enter_maskrom:released_off".into());
+            .push(format!("enter_maskrom:hold:{hold_ms}"));
+        Ok(())
+    }
+
+    /// Loader entry records the hold time and shows the recovery boot
+    /// loader's countdown: the window a serial key has to catch.
+    fn control_enter_loader(
+        &self,
+        _dut_id: &str,
+        hold_ms: u64,
+        _approval_token: &str,
+        _writer: WriteIdentity,
+    ) -> Result<(), String> {
+        if self.lease.manual_control() {
+            return Err("LeaseRequired/MANUAL_CONTROL: manual takeover active".into());
+        }
+        self.control_log
+            .lock()
+            .unwrap()
+            .push(format!("enter_loader:{hold_ms}"));
+        self.push_rx("U-Boot 2017.09 Test Board\r\nHit any key to stop autoboot:  2\r\n");
         Ok(())
     }
 
@@ -548,7 +627,6 @@ async fn call_json(
 /// CANNOT read, traverse, or write anywhere outside duthub's directory.
 #[tokio::test]
 async fn mcp_file_fence_blocks_traversal_junctions_and_outside_writes() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let sandbox = tempfile::tempdir().unwrap();
     let duthub_root = sandbox.path().join("duthub-home");
     let outside_dir = sandbox.path().join("windows-outside-secret");
@@ -783,7 +861,6 @@ async fn mcp_file_fence_blocks_traversal_junctions_and_outside_writes() {
 /// does.
 #[tokio::test]
 async fn read_only_status_probes_leave_no_denials_in_the_audit_log() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let sandbox = tempfile::tempdir().unwrap();
     let lease = Arc::new(ControlLeaseManager::new(None));
     let state = Arc::new(InteractiveTestState::new(
@@ -909,7 +986,6 @@ async fn read_only_status_probes_leave_no_denials_in_the_audit_log() {
 /// blocks agent control immediately.
 #[tokio::test]
 async fn mcp_board_control_reset_loader_and_manual_takeover() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let sandbox = tempfile::tempdir().unwrap();
     let lease = Arc::new(ControlLeaseManager::new(None));
     let state = Arc::new(InteractiveTestState::new(
@@ -1093,10 +1169,772 @@ async fn mcp_board_control_reset_loader_and_manual_takeover() {
     assert!(handle.shutdown_and_join_with_timeout(Duration::from_secs(5)));
 }
 
+/// A DUT endpoint token holds every action for its DUT. Manual takeover is
+/// the operator's stop button: with it on, that token can still look at the
+/// board, but none of its write paths reaches the hardware.
+#[tokio::test]
+async fn manual_takeover_leaves_a_full_grant_dut_endpoint_token_read_only() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let lease = Arc::new(ControlLeaseManager::new(None));
+    let state = Arc::new(InteractiveTestState::new(
+        sandbox.path().to_path_buf(),
+        sandbox.path().join(".duthub").join("data"),
+        lease.clone(),
+    ));
+    let token = generate_token();
+    let auth = AgentAccessRuntime::from_settings(AgentAccessSettings {
+        enabled: true,
+        agents: vec![AgentCredential {
+            id: format!("{}{TEST_DUT_ID}", DutAction::DUT_ENDPOINT_CREDENTIAL_PREFIX),
+            listener_id: None,
+            agent_name: "endpoint-agent".into(),
+            token: token.clone(),
+            enabled: true,
+            grants: vec![DutGrant::dut_endpoint(TEST_DUT_ID)],
+        }],
+        ..Default::default()
+    });
+    let access = Arc::new(AccessContext::new(auth, lease.clone(), AuditSink::memory()));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let handle = spawn_http_listener_on(
+        listener,
+        state.clone(),
+        Some(access),
+        None,
+        None,
+        Some(Arc::new(NoopNotifier)),
+    )
+    .unwrap();
+    let client = serve_client(
+        ClientConfig::default(),
+        StreamableHttpClientTransport::with_client(
+            reqwest::Client::new(),
+            StreamableHttpClientTransportConfig::with_uri(format!(
+                "http://{}/mcp",
+                handle.endpoint
+            ))
+            .auth_header(token),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // The endpoint token holds every action a DUT endpoint can grant.
+    let status = call_json(&client, "dut_status", json!({"dutId": TEST_DUT_ID}))
+        .await
+        .unwrap();
+    for action in DutAction::DEDICATED_ENDPOINT_ACTIONS {
+        assert_eq!(
+            status["capabilities"][action.as_str()],
+            true,
+            "{} must be granted to the endpoint token: {status}",
+            action.as_str()
+        );
+    }
+
+    lease.set_manual_control(true).unwrap();
+
+    for (tool, mut args) in [
+        ("dut_control", json!({"action": "reset"})),
+        ("dut_control", json!({"action": "power_cycle"})),
+        ("dut_control", json!({"action": "enter_loader"})),
+        ("dut_control", json!({"action": "relay_test", "channel": 1})),
+        (
+            "dut_control",
+            json!({"action": "flash_update", "fileId": "test-firmware.img"}),
+        ),
+        ("serial_exec", json!({"text": "reboot\r"})),
+        (
+            "serial_exec",
+            json!({"reboot": "reset", "keys": ["ctrl+c"]}),
+        ),
+        ("adb_exec", json!({"op": "shell", "command": "uname -a"})),
+    ] {
+        args["dutId"] = json!(TEST_DUT_ID);
+        let err = call_json(&client, tool, args.clone())
+            .await
+            .expect_err("manual takeover must block every write path");
+        assert!(
+            err.contains("MANUAL_CONTROL") || err.contains("DUT_BUSY"),
+            "{tool} {args} must be refused with a takeover error: {err}"
+        );
+    }
+    assert!(
+        state.control_log.lock().unwrap().is_empty(),
+        "no relay, power, or flash action may run: {:?}",
+        state.control_log.lock().unwrap()
+    );
+    assert!(
+        state.tx_log.lock().unwrap().is_empty(),
+        "no serial byte may be written: {:?}",
+        state.tx_log.lock().unwrap()
+    );
+
+    // Looking at the board is not controlling it.
+    call_json(&client, "dut_status", json!({"dutId": TEST_DUT_ID}))
+        .await
+        .expect("dut_status stays readable under manual takeover");
+    call_json(
+        &client,
+        "serial_read",
+        json!({"dutId": TEST_DUT_ID, "tail": 10}),
+    )
+    .await
+    .expect("serial_read stays readable under manual takeover");
+    let listed = call_json(
+        &client,
+        "dut_control",
+        json!({"dutId": TEST_DUT_ID, "action": "flash_list"}),
+    )
+    .await
+    .expect("flash_list only reads and stays available");
+    assert_eq!(listed["exitCode"], 0, "{listed}");
+
+    // Releasing the takeover hands the board back to the token.
+    lease.set_manual_control(false).unwrap();
+    let res = call_json(
+        &client,
+        "serial_exec",
+        json!({"dutId": TEST_DUT_ID, "text": "uptime\r"}),
+    )
+    .await
+    .expect("writes resume once manual takeover is off");
+    assert_eq!(res["ok"], true, "{res}");
+    assert!(
+        state
+            .tx_log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|text| text == "uptime\r"),
+        "the write reached the board: {:?}",
+        state.tx_log.lock().unwrap()
+    );
+
+    client.cancel().await.ok();
+    assert!(handle.shutdown_and_join_with_timeout(Duration::from_secs(5)));
+}
+
+/// A board whose boot loader counts down in zero seconds cannot be caught by
+/// wait-then-press. With a `reboot` trigger + `keys` the key goes out the
+/// moment the trigger returns and keeps repeating until `waitFor` matches or
+/// the `keysRepeatMs` budget is spent.
+#[tokio::test]
+async fn serial_exec_repeats_keys_through_a_reset_until_the_prompt_appears() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let lease = Arc::new(ControlLeaseManager::new(None));
+    let state = Arc::new(InteractiveTestState::new(
+        sandbox.path().to_path_buf(),
+        sandbox.path().join(".duthub").join("data"),
+        lease.clone(),
+    ));
+    let token = generate_token();
+    let auth = AgentAccessRuntime::from_settings(AgentAccessSettings {
+        enabled: true,
+        agents: vec![AgentCredential {
+            id: "cred-rw".into(),
+            listener_id: None,
+            agent_name: "control-agent".into(),
+            token: token.clone(),
+            enabled: true,
+            grants: vec![DutGrant {
+                dut_id: TEST_DUT_ID.into(),
+                actions: vec![
+                    DutAction::Read,
+                    DutAction::SerialWrite,
+                    DutAction::Reset,
+                    DutAction::Power,
+                ],
+            }],
+        }],
+        ..Default::default()
+    });
+    let access = Arc::new(AccessContext::new(auth, lease.clone(), AuditSink::memory()));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let handle = spawn_http_listener_on(
+        listener,
+        state.clone(),
+        Some(access),
+        None,
+        None,
+        Some(Arc::new(NoopNotifier)),
+    )
+    .unwrap();
+    let client = serve_client(
+        ClientConfig::default(),
+        StreamableHttpClientTransport::with_client(
+            reqwest::Client::new(),
+            StreamableHttpClientTransportConfig::with_uri(format!(
+                "http://{}/mcp",
+                handle.endpoint
+            ))
+            .auth_header(token),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // The fixture's reset pushes the U-Boot banner and then the prompt, the
+    // way a real board does, and stays silent to the raw Ctrl+C writes.
+    let res = call_json(
+        &client,
+        "serial_exec",
+        json!({
+            "dutId": TEST_DUT_ID,
+            "triggerReset": true,
+            "keys": ["ctrl+c"],
+            "waitFor": "Hit any key to stop autoboot",
+            "thenSend": "rockusb 0 mmc 0\r",
+            "expect": "ready in loader mode",
+            "timeoutMs": 5000
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["resetTriggered"], true);
+    assert_eq!(res["waitMatched"], true);
+    assert_eq!(res["expectMatched"], true);
+    assert!(
+        res["output"]
+            .as_str()
+            .unwrap()
+            .contains("ready in loader mode"),
+        "{}",
+        res["output"]
+    );
+    let repeats = res["keysRepeated"]
+        .as_u64()
+        .expect("keysRepeated is reported");
+    assert!(
+        repeats >= 1,
+        "the key must be sent right after the reset: {res}"
+    );
+    assert!(
+        state
+            .tx_log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.contains("rockusb")),
+        "thenSend still follows the matched prompt"
+    );
+
+    // A board that stays silent after a power cycle: the key repeats for the
+    // whole budget and then stops. This trigger needs the power grant.
+    state.lines.lock().unwrap().clear();
+    state.raw_writes.lock().unwrap().clear();
+    let started = Instant::now();
+    let res = call_json(
+        &client,
+        "serial_exec",
+        json!({
+            "dutId": TEST_DUT_ID,
+            "reboot": "powerCycle",
+            "offMs": 200,
+            "keys": ["ctrl+c"],
+            "keysRepeatMs": 600,
+            "timeoutMs": 5000
+        }),
+    )
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+    let raw_writes = state.raw_writes.lock().unwrap().clone();
+    assert!(
+        raw_writes.len() >= 3,
+        "600ms at a 100ms cadence must produce several repeats: {raw_writes:?}"
+    );
+    assert!(
+        raw_writes.iter().all(|b| b == &[0x03]),
+        "every repeat is exactly one Ctrl+C: {raw_writes:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(700) && elapsed < Duration::from_secs(3),
+        "the repeat loop honours keysRepeatMs on top of the power-off time: {elapsed:?}"
+    );
+    assert_eq!(
+        res["keysRepeated"].as_u64(),
+        Some(raw_writes.len() as u64),
+        "keysRepeated reports every write that went out: {res}"
+    );
+    assert_eq!(
+        res["rebootTriggered"], "powerCycle",
+        "the response names the trigger that ran: {res}"
+    );
+    assert_eq!(
+        res["resetTriggered"], false,
+        "a power cycle is not a relay reset: {res}"
+    );
+    assert!(
+        state
+            .control_log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry == "power_cycle:200"),
+        "the power cycle ran with the requested off time"
+    );
+
+    // Repeating belongs to the reboot path: without a trigger the key is sent
+    // exactly once, whatever budget is offered.
+    state.raw_writes.lock().unwrap().clear();
+    let res = call_json(
+        &client,
+        "serial_exec",
+        json!({
+            "dutId": TEST_DUT_ID,
+            "keys": ["ctrl+c"],
+            "keysRepeatMs": 500
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        state.raw_writes.lock().unwrap().len(),
+        1,
+        "no reboot trigger means a single key press: {res}"
+    );
+
+    client.cancel().await.ok();
+    assert!(handle.shutdown_and_join_with_timeout(Duration::from_secs(5)));
+}
+
+/// Every way of restarting a board goes through `reboot`, each needing the
+/// grant of the channel it drives, and a trigger on its own is a complete
+/// call. Boot loaders that watch for a key other than Ctrl+C are covered by
+/// custom keys.
+#[tokio::test]
+async fn serial_exec_reboot_triggers_drive_their_channel_and_need_their_grant() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let lease = Arc::new(ControlLeaseManager::new(None));
+    let state = Arc::new(InteractiveTestState::new(
+        sandbox.path().to_path_buf(),
+        sandbox.path().join(".duthub").join("data"),
+        lease.clone(),
+    ));
+    let token = generate_token();
+    let serial_only_token = generate_token();
+    let credential = |id: &str, token: &str, actions: Vec<DutAction>| AgentCredential {
+        id: id.into(),
+        listener_id: None,
+        agent_name: format!("agent-{id}"),
+        token: token.to_owned(),
+        enabled: true,
+        grants: vec![DutGrant {
+            dut_id: TEST_DUT_ID.into(),
+            actions,
+        }],
+    };
+    let auth = AgentAccessRuntime::from_settings(AgentAccessSettings {
+        enabled: true,
+        agents: vec![
+            credential(
+                "cred-hardware",
+                &token,
+                vec![
+                    DutAction::Read,
+                    DutAction::SerialWrite,
+                    DutAction::Reset,
+                    DutAction::Power,
+                    DutAction::Relay,
+                ],
+            ),
+            credential(
+                "cred-serial-only",
+                &serial_only_token,
+                vec![DutAction::Read, DutAction::SerialWrite],
+            ),
+        ],
+        ..Default::default()
+    });
+    let access = Arc::new(AccessContext::new(auth, lease.clone(), AuditSink::memory()));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let handle = spawn_http_listener_on(
+        listener,
+        state.clone(),
+        Some(access),
+        None,
+        None,
+        Some(Arc::new(NoopNotifier)),
+    )
+    .unwrap();
+    let url = format!("http://{}/mcp", handle.endpoint);
+    let connect = |bearer: &str| {
+        let url = url.clone();
+        let bearer = bearer.to_owned();
+        async move {
+            serve_client(
+                ClientConfig::default(),
+                StreamableHttpClientTransport::with_client(
+                    reqwest::Client::new(),
+                    StreamableHttpClientTransportConfig::with_uri(url).auth_header(bearer),
+                ),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let client = connect(&token).await;
+    let serial_only = connect(&serial_only_token).await;
+    let control_log = |state: &Arc<InteractiveTestState>| state.control_log.lock().unwrap().clone();
+
+    // A reboot on its own is a complete call: the board restarts and nothing
+    // else is written.
+    let res = call_json(
+        &client,
+        "serial_exec",
+        json!({"dutId": TEST_DUT_ID, "reboot": "reset"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["resetTriggered"], true);
+    assert_eq!(res["rebootTriggered"], "reset");
+    assert_eq!(control_log(&state), vec!["reset"]);
+    assert!(
+        state.raw_writes.lock().unwrap().is_empty(),
+        "no keys were requested: {res}"
+    );
+
+    // A soft reboot is the console command itself, with no relay involved.
+    state.control_log.lock().unwrap().clear();
+    let res = call_json(
+        &client,
+        "serial_exec",
+        json!({"dutId": TEST_DUT_ID, "reboot": "soft"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["rebootTriggered"], "soft");
+    assert_eq!(res["resetTriggered"], false);
+    assert!(
+        state
+            .tx_log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|text| text == "reboot\r"),
+        "the default reboot command went out: {res}"
+    );
+    assert!(
+        control_log(&state).is_empty(),
+        "a soft reboot drives no relay"
+    );
+    let res = call_json(
+        &client,
+        "serial_exec",
+        json!({"dutId": TEST_DUT_ID, "reboot": "soft", "rebootCommand": "reboot recovery\r"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["rebootTriggered"], "soft");
+    assert!(
+        state
+            .tx_log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|text| text == "reboot recovery\r"),
+        "rebootCommand replaces the default command: {res}"
+    );
+
+    // Recovery holds the boot-strap relay through the reset. The first key
+    // goes out before the countdown can be missed, whatever key the SoC
+    // watches for.
+    state.lines.lock().unwrap().clear();
+    state.raw_writes.lock().unwrap().clear();
+    state.control_log.lock().unwrap().clear();
+    let res = call_json(
+        &client,
+        "serial_exec",
+        json!({
+            "dutId": TEST_DUT_ID,
+            "reboot": "recovery",
+            "holdMs": 800,
+            "keys": ["ctrl+b", "s", "2"],
+            "waitFor": "Hit any key to stop autoboot",
+            "thenSend": "rockusb 0 mmc 0\r",
+            "expect": "ready in loader mode",
+            "timeoutMs": 5000
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["rebootTriggered"], "recovery");
+    assert_eq!(res["waitMatched"], true);
+    assert_eq!(res["expectMatched"], true);
+    assert_eq!(
+        *state.raw_writes.lock().unwrap(),
+        vec![b"\x02s2".to_vec()],
+        "custom keys go out verbatim as soon as the relay returns: {res}"
+    );
+    assert_eq!(
+        res["keysRepeated"].as_u64(),
+        Some(1),
+        "the countdown was already there, so one press was enough: {res}"
+    );
+    assert_eq!(control_log(&state), vec!["enter_loader:800"]);
+
+    // MaskROM listens on USB, so nothing shows on the console and the key
+    // repeats until its budget is spent.
+    state.relay_brief.lock().unwrap().channels.maskrom = Some(2);
+    state.control_log.lock().unwrap().clear();
+    let res = call_json(
+        &client,
+        "serial_exec",
+        json!({
+            "dutId": TEST_DUT_ID,
+            "reboot": "maskrom",
+            "holdMs": 600,
+            "keys": ["ctrl+c"],
+            "keysRepeatMs": 500,
+            "timeoutMs": 5000
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["rebootTriggered"], "maskrom");
+    assert!(
+        res["keysRepeated"].as_u64().is_some_and(|count| count >= 2),
+        "a silent board keeps the key repeating: {res}"
+    );
+    assert_eq!(control_log(&state), vec!["enter_maskrom:hold:600"]);
+
+    // A mark plus a reboot is a reboot, not a read-only mark.
+    state.control_log.lock().unwrap().clear();
+    let res = call_json(
+        &client,
+        "serial_exec",
+        json!({"dutId": TEST_DUT_ID, "markLabel": "before-reset", "reboot": "reset"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["resetTriggered"], true, "{res}");
+    assert_eq!(control_log(&state), vec!["reset"]);
+    assert!(
+        state
+            .marks
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|mark| mark == "before-reset"),
+        "the mark still lands in the log: {res}"
+    );
+
+    // Contradictory triggers are rejected before anything is driven.
+    state.control_log.lock().unwrap().clear();
+    let err = call_json(
+        &client,
+        "serial_exec",
+        json!({"dutId": TEST_DUT_ID, "reboot": "powerCycle", "triggerReset": true}),
+    )
+    .await
+    .expect_err("triggerReset cannot name another trigger");
+    assert!(err.contains("INVALID_REBOOT"), "{err}");
+
+    // Each hardware trigger needs the grant of the channel it drives; the
+    // console command needs only the serial grant.
+    for trigger in ["reset", "powerCycle", "recovery", "maskrom"] {
+        let err = call_json(
+            &serial_only,
+            "serial_exec",
+            json!({"dutId": TEST_DUT_ID, "reboot": trigger, "keys": ["ctrl+c"]}),
+        )
+        .await
+        .expect_err("a hardware trigger must need more than the serial grant");
+        assert!(err.contains("UNAUTHORIZED"), "{trigger}: {err}");
+    }
+    assert!(
+        control_log(&state).is_empty(),
+        "a denied trigger drives no hardware: {:?}",
+        control_log(&state)
+    );
+    let res = call_json(
+        &serial_only,
+        "serial_exec",
+        json!({"dutId": TEST_DUT_ID, "reboot": "soft"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["rebootTriggered"], "soft");
+
+    client.cancel().await.ok();
+    serial_only.cancel().await.ok();
+    assert!(handle.shutdown_and_join_with_timeout(Duration::from_secs(5)));
+}
+
+/// `[TX] ` lines in the serial stream are this side's own echo. They are kept
+/// in `output` so a silent board still shows what was sent, but they never
+/// satisfy `waitFor`/`expect` and never count as device output.
+#[tokio::test]
+async fn serial_exec_does_not_match_its_own_tx_annotations() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let lease = Arc::new(ControlLeaseManager::new(None));
+    let state = Arc::new(InteractiveTestState::new(
+        sandbox.path().to_path_buf(),
+        sandbox.path().join(".duthub").join("data"),
+        lease.clone(),
+    ));
+    let token = generate_token();
+    let auth = AgentAccessRuntime::from_settings(AgentAccessSettings {
+        enabled: true,
+        agents: vec![AgentCredential {
+            id: "cred-rw".into(),
+            listener_id: None,
+            agent_name: "control-agent".into(),
+            token: token.clone(),
+            enabled: true,
+            grants: vec![DutGrant {
+                dut_id: TEST_DUT_ID.into(),
+                actions: vec![DutAction::Read, DutAction::SerialWrite],
+            }],
+        }],
+        ..Default::default()
+    });
+    let access = Arc::new(AccessContext::new(auth, lease, AuditSink::memory()));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let handle = spawn_http_listener_on(
+        listener,
+        state.clone(),
+        Some(access),
+        None,
+        None,
+        Some(Arc::new(NoopNotifier)),
+    )
+    .unwrap();
+    let client = serve_client(
+        ClientConfig::default(),
+        StreamableHttpClientTransport::with_client(
+            reqwest::Client::new(),
+            StreamableHttpClientTransportConfig::with_uri(format!(
+                "http://{}/mcp",
+                handle.endpoint
+            ))
+            .auth_header(token),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // The echo of a line this side wrote arrives in the stream right after
+    // the write, the way the device layer annotates agent writes. It carries
+    // the word `expect` looks for, without any device output behind it.
+    let echo_state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        echo_state.push_tx("[TX] rockusb 0 mmc 0\\r\r\n");
+    });
+    let res = call_json(
+        &client,
+        "serial_exec",
+        json!({
+            "dutId": TEST_DUT_ID,
+            "text": "\r",
+            "expect": "rockusb",
+            "timeoutMs": 600,
+            "stallTimeoutMs": 200
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res["expectMatched"], false,
+        "the agent's own echo must not satisfy expect: {res}"
+    );
+    assert_eq!(res["matchedBy"], "timeout");
+    assert!(
+        res["output"].as_str().unwrap().contains("[TX] rockusb"),
+        "the annotation is still returned for the agent to read: {}",
+        res["output"]
+    );
+    // The device answered the bare CR with its prompt, so output was observed.
+    assert!(
+        res["bytesObserved"].as_u64().unwrap() > 0,
+        "real device bytes are still counted: {res}"
+    );
+    assert_eq!(res["stalled"], false);
+
+    // The read-only wait cannot be satisfied by an annotation either: the
+    // line is returned, but only the device can end the wait.
+    let since = res["lastSeq"].as_u64().unwrap();
+    let echo_state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        echo_state.push_tx("[TX] rockusb 0 mmc 0\\r\r\n");
+    });
+    let res = call_json(
+        &client,
+        "serial_read",
+        json!({
+            "dutId": TEST_DUT_ID,
+            "sinceSeq": since,
+            "waitFor": "rockusb",
+            "timeoutMs": 400
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res["matched"], false,
+        "serial_read must not match this side's own annotation: {res}"
+    );
+    assert_eq!(res["matchedBy"], "timeout");
+    assert!(
+        res["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line["text"].as_str().unwrap().starts_with("[TX] rockusb")),
+        "the annotation is still returned for the agent to read: {res}"
+    );
+
+    // Real device output that happens to start with `[TX] ` (`is_tx == false`)
+    // MUST still satisfy expect/waitFor and count in bytesObserved.
+    let device_tx_state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        device_tx_state.push_rx("[TX] radio packet 42 sent\r\n");
+    });
+    let dev_res = call_json(
+        &client,
+        "serial_exec",
+        json!({
+            "dutId": TEST_DUT_ID,
+            "text": "radio-ping\r",
+            "expect": "radio packet 42",
+            "timeoutMs": 600
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dev_res["expectMatched"], true);
+    assert_eq!(dev_res["matchedBy"], "expect");
+    assert!(dev_res["bytesObserved"].as_u64().unwrap() > 0);
+
+    // `reboot: "soft"` with both `rebootCommand` and `text` fails with INVALID_REBOOT.
+    let conflict_err = call_json(
+        &client,
+        "serial_exec",
+        json!({
+            "dutId": TEST_DUT_ID,
+            "reboot": "soft",
+            "rebootCommand": "reboot -f\r",
+            "text": "uname -a\r"
+        }),
+    )
+    .await
+    .expect_err("ambiguous rebootCommand + text for soft reboot must fail");
+    assert!(
+        conflict_err.contains("INVALID_REBOOT") || conflict_err.contains("rebootCommand"),
+        "{conflict_err}"
+    );
+
+    client.cancel().await.ok();
+    assert!(handle.shutdown_and_join_with_timeout(Duration::from_secs(5)));
+}
+
 /// High-concurrency MCP HTTP stress test + >1 MiB payload defense.
 #[tokio::test]
 async fn mcp_http_concurrent_stress_and_oversized_body_defense() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let sandbox = tempfile::tempdir().unwrap();
     let lease = Arc::new(ControlLeaseManager::new(None));
     let state = Arc::new(InteractiveTestState::new(
@@ -1203,7 +2041,6 @@ async fn mcp_http_concurrent_stress_and_oversized_body_defense() {
 /// per-action grants and enforce the DUT workdir file fence.
 #[tokio::test]
 async fn mcp_adb_and_flash_respect_grants_and_file_fence() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let sandbox = tempfile::tempdir().unwrap();
     let duthub_root = sandbox.path().join("duthub-home");
     let outside_dir = sandbox.path().join("outside");
@@ -1467,7 +2304,6 @@ async fn assert_localized_block(
 ///    explaining WHO requested WHAT and WHY, unless `notifyOnBlocked: false`.
 #[tokio::test]
 async fn mcp_multi_agent_arbitration_and_human_intervention_alerts() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let sandbox = tempfile::tempdir().unwrap();
     let lease = Arc::new(ControlLeaseManager::new(None).with_wait_poll(Duration::from_millis(20)));
     let state = Arc::new(InteractiveTestState::new(
@@ -1690,7 +2526,7 @@ async fn mcp_multi_agent_arbitration_and_human_intervention_alerts() {
             (
                 "需要人工介入：Agent 权限不足",
                 "缺少对应的 DUT 授权",
-                "授予所需的 DUT 权限",
+                "设置 → MCP → 凭据",
             ),
         ),
         (
@@ -1707,8 +2543,8 @@ async fn mcp_multi_agent_arbitration_and_human_intervention_alerts() {
             ),
             (
                 "Human intervention: Agent permission denied",
-                "missing required DUT grant",
-                "Grant the required DUT permission",
+                "lacks the required DUT grant",
+                "Settings → MCP → Credentials",
             ),
         ),
     ] {
@@ -1861,7 +2697,6 @@ async fn mcp_multi_agent_arbitration_and_human_intervention_alerts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dut_state_screen_wait_and_logical_keys_work_end_to_end() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
     let lease = Arc::new(ControlLeaseManager::new(None).with_wait_poll(Duration::from_millis(20)));
     let state = Arc::new(InteractiveTestState::new(
@@ -2141,6 +2976,29 @@ async fn dut_state_screen_wait_and_logical_keys_work_end_to_end() {
     assert_eq!(stalled["bytesObserved"], 0);
     assert_eq!(stalled["stalled"], true);
     assert!(stalled["screenTail"].is_string());
+
+    // Non-waitFor repeat_keys must obey timeoutMs rather than sleeping full keysRepeatMs.
+    let started = std::time::Instant::now();
+    let bounded_repeat = call_json(
+        &client,
+        "serial_exec",
+        json!({
+            "dutId": TEST_DUT_ID,
+            "reboot": "reset",
+            "keys": ["ctrl+c"],
+            "keysRepeatMs": 5000,
+            "timeoutMs": 300
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "repeat loop must honor timeoutMs: elapsed={:?}",
+        started.elapsed()
+    );
+    assert_eq!(bounded_repeat["rebootTriggered"], "reset");
+    assert!(bounded_repeat["keysRepeated"].as_u64().unwrap() <= 4);
 
     client.cancel().await.ok();
     assert!(handle.shutdown_and_join_with_timeout(Duration::from_secs(5)));

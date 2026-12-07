@@ -184,6 +184,18 @@ pub struct DutGrant {
     pub actions: Vec<DutAction>,
 }
 
+impl DutGrant {
+    /// The grant a dedicated per-DUT MCP endpoint holds for its own DUT: every
+    /// action in [`DutAction::DEDICATED_ENDPOINT_ACTIONS`].
+    #[must_use]
+    pub fn dut_endpoint(dut_id: &str) -> Self {
+        Self {
+            dut_id: dut_id.to_owned(),
+            actions: DutAction::DEDICATED_ENDPOINT_ACTIONS.to_vec(),
+        }
+    }
+}
+
 fn deserialize_known_actions<'de, D>(deserializer: D) -> Result<Vec<DutAction>, D::Error>
 where
     D: Deserializer<'de>,
@@ -223,6 +235,27 @@ pub enum DutAction {
 }
 
 impl DutAction {
+    /// Prefix of the credential ids the daemon creates for dedicated DUT
+    /// endpoints. Only credentials carrying it are realigned to
+    /// [`Self::DEDICATED_ENDPOINT_ACTIONS`]; a credential with another id on
+    /// the same listener keeps the grants it was given.
+    pub const DUT_ENDPOINT_CREDENTIAL_PREFIX: &str = "cred-dut-";
+
+    /// Every action a dedicated per-DUT MCP endpoint grants for its own DUT,
+    /// in the order the desktop lists them. Enabling the endpoint is the one
+    /// switch that hands out this grant, so the list is the whole definition
+    /// and nothing narrows it.
+    pub const DEDICATED_ENDPOINT_ACTIONS: &'static [Self] = &[
+        Self::Read,
+        Self::Capture,
+        Self::SerialWrite,
+        Self::Reset,
+        Self::Power,
+        Self::Relay,
+        Self::Adb,
+        Self::Flash,
+    ];
+
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -753,8 +786,10 @@ impl AgentAccessRuntime {
     }
 
     /// Require an enabled HTTP endpoint and a listener-scoped credential.
-    /// Dedicated DUT listeners are the exception: they authenticate with their
-    /// own read-only token even when the global auth switch is off.
+    /// While the global auth switch is off every HTTP endpoint fails closed,
+    /// the dedicated DUT listeners included: their tokens carry every action
+    /// for the DUT, so an operator who switched authentication off must not
+    /// leave a full-control endpoint listening.
     /// **Only check persistent tables**: The runtime overlay token cannot be used to enable
     /// persistent listeners.
     pub fn authenticate_http(
@@ -772,20 +807,10 @@ impl AgentAccessRuntime {
         require_enabled: bool,
     ) -> Result<Principal, AuthError> {
         let snapshot = crate::util::read_unpoisoned(&self.snapshot).clone();
-        // Dedicated DUT endpoints authenticate with their own credential even
-        // when the global auth switch is off; every other HTTP endpoint stays
-        // fail-closed while authentication is disabled.
+        // Every HTTP endpoint stays fail-closed while authentication is
+        // disabled; no listener kind is exempt.
         if require_enabled && !snapshot.settings.enabled {
-            let dedicated = listener_id.is_some_and(|id| {
-                snapshot
-                    .settings
-                    .listeners
-                    .iter()
-                    .any(|listener| listener.id == id && listener.dut_id.is_some())
-            });
-            if !dedicated {
-                return Err(AuthError::Unauthorized);
-            }
+            return Err(AuthError::Unauthorized);
         }
         if let Some(id) = listener_id {
             if !snapshot
@@ -936,37 +961,60 @@ mod tests {
     }
 
     #[test]
-    fn dedicated_listener_authenticates_while_global_auth_is_off() {
+    fn dedicated_listener_follows_the_global_auth_switch() {
         let token = generate_token();
+        let listener = AgentListener {
+            id: "listener-dut-a".into(),
+            port: 33_612,
+            dut_id: Some("dut-a".into()),
+        };
+        let credential = AgentCredential {
+            listener_id: Some("listener-dut-a".into()),
+            ..cred(
+                "cred-dut-a",
+                &token,
+                true,
+                vec![DutGrant::dut_endpoint("dut-a")],
+            )
+        };
         let rt = AgentAccessRuntime::from_settings(AgentAccessSettings {
             enabled: false,
-            listeners: vec![AgentListener {
-                id: "listener-dut-a".into(),
-                port: 33_612,
-                dut_id: Some("dut-a".into()),
-            }],
-            agents: vec![AgentCredential {
-                listener_id: Some("listener-dut-a".into()),
-                ..cred(
-                    "cred-dut-a",
-                    &token,
-                    true,
-                    vec![DutGrant {
-                        dut_id: "dut-a".into(),
-                        actions: vec![DutAction::Read],
-                    }],
-                )
-            }],
+            listeners: vec![listener.clone()],
+            agents: vec![credential.clone()],
             ..Default::default()
         });
-        // The auth switch stays the single source of truth even when a
-        // dedicated listener is provisioned.
+        // The auth switch is the single source of truth: while it is off, a
+        // dedicated listener holding a full-control token fails closed like
+        // every other endpoint, with or without the right bearer.
         assert!(!rt.enabled());
+        assert_eq!(
+            rt.authenticate_http(Some("listener-dut-a"), Some(&token)),
+            Err(AuthError::Unauthorized),
+            "a full-control endpoint must not answer while authentication is off"
+        );
+        assert_eq!(
+            rt.authenticate_http(Some("listener-dut-a"), None),
+            Err(AuthError::Unauthorized)
+        );
+
+        // Switching authentication on brings the dedicated endpoint back with
+        // the grants its credential carries.
+        rt.update(AgentAccessSettings {
+            enabled: true,
+            listeners: vec![listener],
+            agents: vec![credential],
+            ..Default::default()
+        });
         let p = rt
             .authenticate_http(Some("listener-dut-a"), Some(&token))
             .expect("dedicated listeners authenticate with their own token");
         rt.authorize(&p, "dut-a", DutAction::Read).unwrap();
-        assert!(rt.authorize(&p, "dut-a", DutAction::SerialWrite).is_err());
+        rt.authorize(&p, "dut-a", DutAction::SerialWrite).unwrap();
+        rt.authorize(&p, "dut-a", DutAction::Reset).unwrap();
+        assert!(
+            rt.authorize(&p, "dut-b", DutAction::Read).is_err(),
+            "the endpoint grant never reaches another DUT"
+        );
         // Missing or wrong bearer stays 401.
         assert_eq!(
             rt.authenticate_http(Some("listener-dut-a"), None),
@@ -974,15 +1022,6 @@ mod tests {
         );
         assert_eq!(
             rt.authenticate_http(Some("listener-dut-a"), Some("dth-wrong")),
-            Err(AuthError::Unauthorized)
-        );
-        // Generic endpoints keep failing closed while the switch is off.
-        assert_eq!(
-            rt.authenticate_http(None, Some(&token)),
-            Err(AuthError::Unauthorized)
-        );
-        assert_eq!(
-            rt.authenticate_http(None, None),
             Err(AuthError::Unauthorized)
         );
     }
@@ -1243,5 +1282,42 @@ mod tests {
         assert_eq!(value["dutId"], "dut-a");
         let parsed: AgentListener = serde_json::from_value(value).unwrap();
         assert_eq!(parsed, bound);
+    }
+
+    /// The dedicated endpoint grant is the whole switch: every known action
+    /// except the two that need extra hardware, no duplicates, and it always
+    /// serializes to the camelCase names the desktop and the skill footer read.
+    #[test]
+    fn dedicated_endpoint_grant_covers_every_switch_action() {
+        let grant = DutGrant::dut_endpoint("dut-a");
+        assert_eq!(grant.dut_id, "dut-a");
+        assert_eq!(grant.actions, DutAction::DEDICATED_ENDPOINT_ACTIONS);
+        let mut unique = grant.actions.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), grant.actions.len(), "no duplicated action");
+        assert!(unique.contains(&DutAction::Reset));
+        assert!(unique.contains(&DutAction::SerialWrite));
+        assert!(unique.contains(&DutAction::Adb));
+        assert!(unique.contains(&DutAction::Capture));
+        assert!(unique.contains(&DutAction::Flash));
+        assert!(
+            !unique.contains(&DutAction::Probe) && !unique.contains(&DutAction::Hid),
+            "probe and HID control are not part of the dedicated endpoint grant"
+        );
+        let value = serde_json::to_value(&grant).unwrap();
+        assert_eq!(
+            value["actions"],
+            serde_json::json!([
+                "read",
+                "capture",
+                "serialWrite",
+                "reset",
+                "power",
+                "relay",
+                "adb",
+                "flash"
+            ])
+        );
     }
 }

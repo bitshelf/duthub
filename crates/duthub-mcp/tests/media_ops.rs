@@ -343,7 +343,6 @@ async fn start(
     bound_dut: Option<&str>,
     token: &str,
 ) -> Harness {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let router = http_router_on_dut(state, Some(access), None, bound_dut.map(Arc::from));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -578,6 +577,42 @@ async fn snapshot_reply_maps_to_the_documented_artifact() {
             }
         })
     );
+    harness.shutdown().await;
+}
+
+/// Manual takeover makes an agent read-only on the board. Watching the board
+/// is not controlling it: a snapshot keeps working, so the agent can still
+/// see what the person at the console is doing.
+#[tokio::test]
+async fn manual_takeover_keeps_capture_available() {
+    let lease = Arc::new(ControlLeaseManager::new(None));
+    lease
+        .set_manual_control(true)
+        .expect("enable manual takeover");
+    let access = Arc::new(AccessContext::new(
+        duthub_core::AgentAccessRuntime::from_settings(AgentAccessSettings {
+            enabled: true,
+            agents: vec![credential(
+                "cred-dut-dut-a",
+                CAPTURE_TOKEN,
+                DutAction::DEDICATED_ENDPOINT_ACTIONS.to_vec(),
+            )],
+            ..Default::default()
+        }),
+        lease,
+        AuditSink::memory(),
+    ));
+    let harness = start(FakeState::new(Reply::Snapshot), access, None, CAPTURE_TOKEN).await;
+
+    let data = call(
+        &harness.client,
+        "media_streams",
+        json!({"dutId": "dut-a", "op": {"kind": "snapshot"}}),
+    )
+    .await
+    .expect("a snapshot still works under manual takeover");
+    assert_eq!(data["artifact"]["fileId"], "0f2c.png", "{data}");
+
     harness.shutdown().await;
 }
 

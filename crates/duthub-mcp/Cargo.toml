@@ -23,7 +23,7 @@ http-body-util = "0.1.5"
 hyper = { version = "1.13.0", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "http1", "http2", "server-auto", "service"] }
 fancy-regex.workspace = true
-reqwest = { workspace = true, features = ["rustls-no-provider"] }
+reqwest = { workspace = true, features = ["rustls"] }
 rmcp = { version = "=3.12.0", features = [
     "server",
     "transport-io",
@@ -47,7 +47,7 @@ tempfile.workspace = true
 yaml_serde = "0.10.7"
 
 [dev-dependencies]
-reqwest = { workspace = true, features = ["http2", "rustls-no-provider"] }
+reqwest = { workspace = true, features = ["http2", "rustls"] }
 rmcp = { version = "=3.12.0", features = ["transport-child-process"] }
 
 [[bin]]

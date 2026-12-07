@@ -199,7 +199,6 @@ async fn connect(
     RunningService<rmcp::RoleClient, ClientConfig>,
     tokio::task::JoinHandle<()>,
 ) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let access = AccessContext::new(
         duthub_core::AgentAccessRuntime::from_settings(AgentAccessSettings {
             enabled: true,

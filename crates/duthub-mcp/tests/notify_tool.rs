@@ -139,7 +139,6 @@ async fn connect(
     RunningService<rmcp::RoleClient, ClientConfig>,
     tokio::task::JoinHandle<()>,
 ) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
     let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -243,8 +242,8 @@ async fn endpoint_without_a_notifier_hides_and_rejects_notify_user() {
     let names = tool_names(&tools);
     assert_eq!(
         names.len(),
-        11,
-        "no notifier keeps the 11-tool read-only surface: {names:?}"
+        13,
+        "no notifier keeps the 13-tool read-only surface: {names:?}"
     );
     assert!(!names.iter().any(|name| name == NOTIFY), "{names:?}");
     assert!(!names.iter().any(|name| name == "dut_control"), "{names:?}");
@@ -286,7 +285,7 @@ async fn dut_bound_endpoint_lists_fourteen_tools_and_queues_a_notice() {
 
     let tools = client.list_all_tools().await.expect("tools/list");
     let names = tool_names(&tools);
-    assert_eq!(names.len(), 19, "{names:?}");
+    assert_eq!(names.len(), 21, "{names:?}");
     assert!(names.iter().any(|name| name == NOTIFY), "{names:?}");
     assert!(names.iter().any(|name| name == "dut_control"), "{names:?}");
     assert!(names.iter().any(|name| name == "serial_exec"), "{names:?}");

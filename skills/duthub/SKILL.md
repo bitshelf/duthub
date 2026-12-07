@@ -13,7 +13,13 @@ metadata:
 ## Connection Model (Single-Binary `duthub.exe` + Streamable HTTP)
 
 - Only the Windows host connected to the boards runs **`duthub.exe`**. Remote Linux clients do **not** install any duthub binary — connect over **Streamable HTTP (`POST /mcp`)** with `Authorization: Bearer <TOKEN>` and `Accept: application/json, text/event-stream`:
-  - Endpoint: `http://127.0.0.1:8797/mcp` (or the LAN URL `http://<LAN-IP>:<port>/mcp` when `agentAccess.lanAccess` is enabled, or an operator-configured local tunnel).
+  - Endpoint: `http://127.0.0.1:8797/mcp`. For a DUT's own dedicated endpoint use the address shown on the duthub connection page (`http://<HOST>:<PORT>/mcp`; LAN-reachable by default, or loopback-only when that DUT's switch is ticked). The global endpoint's credentials each list the DUTs they may control.
+- **Token scope**:
+  - A **DUT-dedicated endpoint** token holds **every action for that one DUT** (`read`, `serialWrite`, `adb`, `relay`, `power`, `reset`, `flash`, `capture`) and reaches no other DUT. Enabling that DUT's MCP service is the single switch that grants it.
+  - A **global endpoint** credential reaches whichever DUTs the operator ticked for it; tick all for an administrator. Manage both under **Settings → MCP** in duthub.
+  - Neither works while the MCP master switch is off: every endpoint, dedicated ones included, stops listening.
+- **Manual takeover**: when the operator takes manual control, every write-class call (`dut_control` reset/relay/power/flash, `serial_exec`, `adb_exec`, uploads) is refused until it is released. Read-only tools and HDMI snapshot/recording keep working so you can keep watching the board.
+- **Visible input**: every line or key you write is shown to the operator as a `[TX]` line in the duthub terminal and published in the serial stream. `[TX]` lines are this side's own echo: `waitFor` / `expect` never match them, so a board that stays silent cannot end a wait.
 - **HTTP Transport Rules (Avoid Common Pitfalls)**:
   - **Bypass HTTP proxies for LAN endpoints**: configure `NO_PROXY` to include the duthub LAN IP so corporate/local HTTP proxies do not intercept LAN traffic and return empty `502 Bad Gateway` (`Proxy-Connection`) responses.
   - **Do not send a browser `Origin` header**: duthub enforces strict Origin validation and rejects present `Origin` headers with `403` to block CSRF / DNS rebinding.
@@ -40,18 +46,18 @@ metadata:
 
 ## Firmware Image Upload & 8-Step Safe Flashing
 
-Never try to pass local Linux paths to `flash_update` or send multi-GB images over JSON-RPC. Use duthub's streaming HTTP upload endpoints on the **same MCP port** (requires `capabilities.flash == true`; read-only tokens are rejected with `403 UNAUTHORIZED`):
+Never try to pass local Linux paths to `flash_update` or send multi-GB images over JSON-RPC. Use duthub's streaming HTTP upload endpoints on the **same MCP port** (requires `capabilities.flash == true`; a credential without it is rejected with `UNAUTHORIZED`):
 
-- **Single-command streaming upload (`curl`)**: `PUT http://<HOST>:<PORT>/dut/<dutId>/image/<filename>` (supports `.img`, `.bin`, `.iso`, optional `X-Content-SHA256: <64-hex>`, optional `?overwrite=true`).
-- **Resumable high-speed upload (`ztus` or `curl` tus 1.0.0 — recommended for multi-GB images)**: `POST`/`HEAD`/`PATCH`/`DELETE http://<HOST>:<PORT>/dut/<dutId>/transfer` (supports `ztus` HTTP/2 `h2c` with large tuned flow-control windows and `Upload-Checksum: sha256 <hex>`).
+- **Single-command streaming upload (`curl` — the default for a remote Linux agent)**: `PUT http://<HOST>:<PORT>/dut/<dutId>/image/<filename>` (supports `.img`, `.bin`, `.iso`, optional `X-Content-SHA256: <64-hex>`, optional `?overwrite=true`).
+- **Optional resumable upload (any tus 1.0.0 client, e.g. `ztus`)**: `POST`/`HEAD`/`PATCH`/`DELETE http://<HOST>:<PORT>/dut/<dutId>/transfer` with `Upload-Checksum: sha256 <hex>`. Use it for multi-GB images or an unreliable link; `ztus` is not shipped with duthub, so do not assume it is installed.
 - **Streaming file download (`curl` — mirrored artifacts, screenshots, logs, anything `dut_files` lists)**: `GET http://<HOST>:<PORT>/dut/<dutId>/files/<fileId>` (requires `capabilities.read`; `<fileId>` is the `dut_files` id, e.g. `image/<name>.img`, percent-encode Chinese category segments). Supports single-range `Range: bytes=start-end|start-|-suffix` (206 + `Content-Range`, unsatisfiable → 416), streams with O(1) memory, and always returns `X-Content-SHA256` / `ETag` so multi-range reassembly can be verified.
 - **Concurrent upload & flashing**: You MAY upload a **different** image filename while another image is flashing (`dutState == "flashing"`). Uploading/overwriting the **same** `activeFlashFile` fails closed with `409 FILE_IN_USE`, and flashing a file whose upload is still in progress fails closed with `UPLOAD_IN_PROGRESS`.
 
 Always execute the full 8-step flash flow (exact copy-paste commands in [`references/recipes.md`](references/recipes.md)):
 1. Preflight `dut_status` (`capabilities.flash`, `bootModes`, `flashPresets`, `transfer`) + `dut_files(category="image")`.
-2. If the image is missing, upload via `curl -T` (`PUT`) or `ztus` (`tus 1.0.0`) with SHA-256 verification and confirm via `dut_files(category="image")`.
+2. If the image is missing, upload via `curl -T` (`PUT`) with SHA-256 verification (or a tus 1.0.0 client when resumability is needed) and confirm via `dut_files(category="image")`.
 3. Acquire exclusive lease: `dut_control(action="acquire_lease", sessionName="...", waitMs=15000)`.
-4. Enter Loader/MaskROM per `bootModes.recommendedLoaderFlow` (`adb_exec(op="reboot_loader")`, `serial_exec`, or hardware `enter_loader`/`enter_maskrom`).
+4. Enter Loader/MaskROM per `bootModes`: hardware `enter_loader`/`enter_maskrom` when available; `adb_exec(op="reboot_loader")` only after `adb_list_devices` lists this DUT as `device` (the flag reflects configuration, not presence); otherwise the relay-reset + U-Boot recipe (`serial_exec` with `triggerReset`, `keys`, `waitFor`, `thenSend`) from `references/recipes.md`.
 5. Confirm device state: `dut_control(action="flash_list")` (`inLoader == true` or `inMaskrom == true`).
 6. Flash: `dut_control(action="flash_update", fileId="image/<name.img>", presetId="<optional>", leaseId="<leaseId>")` (set MCP HTTP client timeout ≥ 300s).
 7. Reboot & verify: `dut_control(action="flash_reboot")` → verify boot banner with `serial_read(sinceSeq, waitRegex)` and version via `adb_exec(op="shell")`.
@@ -83,6 +89,7 @@ Always execute the full 8-step flash flow (exact copy-paste commands in [`refere
 | `log_export` | `read` | Snapshot-bounded bulk export of all/filtered archived log segments with SHA-256 (inline ≤256 KiB or single HTTP GET `downloadUrl` / `gzipDownloadUrl`). |
 | `log_segments` / `log_segment_read` | `read` | List and paginate individual persisted serial log segments. |
 | `dut_files` / `dut_file_read` | `read` | Browse and Base64-read DUT folder files; `category`: `image` (includes `image/`, `images/data/`, and root `.img`/`.bin`/`.iso`), `TEST`, `压力&老化`, `串口日志`, `misc`, `feedback`. Each listing entry carries `sha256` once known (upload or first download) plus `mtimeUnixMs`; large files download via `GET /dut/<dutId>/files/<fileId>` (Bearer, Range-capable streaming). |
+| `workspace_list` / `workspace_read_text` | `read` | Browse and UTF-8 read files under the confined virtual workspace root `/` (hides `.duthub` internals, symlinks/junctions, and unauthorized DUT folders; DUT-dedicated endpoints restrict `/` to that DUT's own folder); download files via `GET /workspace/files/<path>` (Bearer, Range-capable streaming). |
 | `adb_list_devices` | `read` | List online ADB devices bound to authorized DUTs. |
 | `media_streams` | `read` / `capture` | Query HDMI/camera streams; `op`: `snapshot` (PNG), `recordStart`, `recordStop`. |
 | `skill_export` | `read` | Return this `SKILL.md` text with live endpoint and actual credential permissions. |
@@ -98,6 +105,7 @@ Always execute the full 8-step flash flow (exact copy-paste commands in [`refere
 | `duthub://dut/{dutId}/serial/tail` | Resource | Latest 150 ANSI-free chunks of live serial output. |
 | `duthub://dut/{dutId}/logs/{segmentId}` | Resource | Archived log segment (ANSI-free, ≤256 KiB; use `log_export` or `log_segment_read` if larger). |
 | `duthub://dut/{dutId}/files/{fileId}` | Resource | Screenshot PNG, ADB pull file, or DUT artifact (≤4 MiB; use `dut_file_read` if larger). |
+| `duthub://workspace/{path}` | Resource | UTF-8 text or binary artifact under virtual workspace root `/` (≤4 MiB; use `workspace_read_text` or HTTP download if larger). |
 
 > **Full parameter schemas, HTTP troubleshooting, and copy-paste recipes**:
 > - Parameters, error codes & HTTP troubleshooting: [`references/tools-and-errors.md`](references/tools-and-errors.md)

@@ -213,6 +213,64 @@ pub struct AdbExecArgs {
     pub notify_on_blocked: Option<bool>,
 }
 
+/// How `serial_exec` restarts the board before repeating `keys`. The
+/// shorthand `triggerReset: true` maps to `Reset`. The two boot-strap
+/// triggers drive the configured `recovery` / `maskrom` relay channel, so
+/// they enter the vendor's flashing mode by hardware while `keys` covers the
+/// boards whose boot loader wants a key instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum RebootTrigger {
+    /// Send a command on the serial console (the board must already run a shell).
+    Soft,
+    /// Pulse the relay reset channel.
+    Reset,
+    /// Cycle the power relay.
+    PowerCycle,
+    /// Hold the `recovery` relay channel through a reset (Loader mode on Rockchip).
+    Recovery,
+    /// Hold the `maskrom` relay channel through a reset (`MaskROM` mode on Rockchip).
+    Maskrom,
+}
+
+impl RebootTrigger {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RebootTrigger::Soft => "soft",
+            RebootTrigger::Reset => "reset",
+            RebootTrigger::PowerCycle => "powerCycle",
+            RebootTrigger::Recovery => "recovery",
+            RebootTrigger::Maskrom => "maskrom",
+        }
+    }
+
+    /// The grant the trigger needs on top of `serialWrite`: the channel it
+    /// drives, or none for a console command.
+    #[must_use]
+    pub fn extra_grant(self) -> Option<DutAction> {
+        match self {
+            RebootTrigger::Soft => None,
+            RebootTrigger::Reset => Some(DutAction::Reset),
+            RebootTrigger::PowerCycle => Some(DutAction::Power),
+            RebootTrigger::Recovery | RebootTrigger::Maskrom => Some(DutAction::Relay),
+        }
+    }
+
+    /// Label used in audit entries and blocked notices for a `serial_exec`
+    /// call that restarts the board this way.
+    #[must_use]
+    fn notice_action(self) -> &'static str {
+        match self {
+            RebootTrigger::Reset => "serial_exec(triggerReset)",
+            RebootTrigger::Soft => "serial_exec(reboot:soft)",
+            RebootTrigger::PowerCycle => "serial_exec(reboot:powerCycle)",
+            RebootTrigger::Recovery => "serial_exec(reboot:recovery)",
+            RebootTrigger::Maskrom => "serial_exec(reboot:maskrom)",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SerialExecArgs {
@@ -221,11 +279,38 @@ pub struct SerialExecArgs {
     #[serde(default)]
     pub text: Option<String>,
     /// Validated logical terminal keys to send as raw control bytes (e.g. `["ctrl+c"]`, `["esc"]`, `["up", "enter"]`).
+    /// Combined with `reboot` (or `triggerReset`) they are sent the moment the
+    /// reboot is triggered and then repeated every 100 ms until `waitFor`
+    /// matches or `keysRepeatMs` elapses, so a zero-second autoboot window is
+    /// still caught.
     #[serde(default)]
     pub keys: Option<Vec<String>>,
     /// Bookmark serial cursor before triggering relay `reset` so boot prompts are never missed.
+    /// Shorthand for `reboot: "reset"`.
     #[serde(default)]
     pub trigger_reset: bool,
+    /// How the board is restarted before `keys` are repeated (default `reset`
+    /// when `triggerReset` is set, otherwise none):
+    /// `soft` sends `rebootCommand` over the serial console (needs a shell),
+    /// `reset` pulses the relay reset channel, `powerCycle` cycles the power
+    /// relay for `offMs`, `recovery` / `maskrom` hold that boot-strap relay
+    /// channel through a reset to enter Loader or `MaskROM` mode by hardware.
+    #[serde(default)]
+    pub reboot: Option<RebootTrigger>,
+    /// Command sent for `reboot: "soft"` (default "reboot\r").
+    #[serde(default)]
+    pub reboot_command: Option<String>,
+    /// Power-off duration for `reboot: "powerCycle"` (default 1500, clamped 200..=10000).
+    #[serde(default)]
+    pub off_ms: Option<u64>,
+    /// How long the `recovery` / `maskrom` channel is held for `reboot:
+    /// "recovery"` / `"maskrom"` (default 1500, clamped 200..=10000).
+    #[serde(default)]
+    pub hold_ms: Option<u64>,
+    /// How long to keep repeating `keys` after the reboot trigger (default
+    /// 3000, clamped 500..=10000). Ignored without `keys` and a reboot trigger.
+    #[serde(default)]
+    pub keys_repeat_ms: Option<u64>,
     /// Wait until serial output contains this substring before sending `send` (e.g. "Hit any key").
     #[serde(default)]
     pub wait_for: Option<String>,
@@ -324,6 +409,40 @@ struct DutFilesArgs {
     offset: usize,
     #[serde(default = "default_limit")]
     limit: usize,
+}
+
+const fn default_workspace_text_bytes() -> usize {
+    64 * 1024
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceListArgs {
+    /// Virtual POSIX path relative to the working directory root `/`. Defaults to `"/"`.
+    #[serde(default)]
+    path: Option<String>,
+    /// Walk subdirectories recursively up to `maxDepth` (default shallow listing).
+    #[serde(default)]
+    recursive: bool,
+    /// Maximum directory recursion depth (`1..=8`) when `recursive` is true.
+    #[serde(default)]
+    max_depth: Option<usize>,
+    #[serde(default)]
+    offset: usize,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceReadTextArgs {
+    /// Virtual POSIX path relative to the working directory root `/`, e.g. `"/README.txt"` or `"/BoardA/misc/notes.log"`.
+    path: String,
+    #[serde(default)]
+    offset: u64,
+    /// Maximum UTF-8 bytes per call (`1..=262144`, default 65536).
+    #[serde(default = "default_workspace_text_bytes")]
+    max_bytes: usize,
 }
 
 /// Arguments of `agent_feedback`: record structured Agent usage feedback under `feedback/`.
@@ -902,6 +1021,48 @@ impl McpServerCore {
             "ADB Shell 经此运行时不可用。请使用桌面 DUT 的 ADB/HDC Shell。",
             Some(serde_json::json!({ "kind": "capability", "code": "TOOL_UNAVAILABLE" })),
         ))
+    }
+
+    fn readable_dut_ids(&self, principal: &Principal) -> Option<std::collections::HashSet<String>> {
+        if let Some(bound) = self.listener_dut.as_deref() {
+            let mut set = std::collections::HashSet::new();
+            if self.has_grant(principal, bound, DutAction::Read) {
+                set.insert(bound.to_owned());
+            }
+            return Some(set);
+        }
+        if matches!(principal, Principal::LocalAdmin) || self.access.is_none() {
+            return None;
+        }
+        Some(
+            self.state
+                .list_duts()
+                .into_iter()
+                .filter(|dut| self.has_grant(principal, &dut.dut_id, DutAction::Read))
+                .map(|dut| dut.dut_id)
+                .collect(),
+        )
+    }
+
+    fn workspace_root_policy(&self) -> duthub_core::workspace_fs::WorkspaceRootPolicy {
+        if self.listener_dut.is_some() {
+            duthub_core::workspace_fs::WorkspaceRootPolicy::DutOwnedOnly
+        } else {
+            duthub_core::workspace_fs::WorkspaceRootPolicy::AllowSharedRoot
+        }
+    }
+
+    fn workspace_url_paths(&self, canonical: &str) -> (String, Option<String>) {
+        let encoded = encode_virtual_url_path(canonical);
+        let download_path = format!("/workspace/files/{encoded}");
+        let download_url = (self.has_access() || self.listener_endpoint.is_some()).then(|| {
+            let base = self.listener_endpoint.map_or_else(
+                || "http://127.0.0.1:8797".to_owned(),
+                |ep| format!("http://{ep}"),
+            );
+            format!("{base}{download_path}")
+        });
+        (download_path, download_url)
     }
 
     fn readable_adb_serials(
@@ -2069,7 +2230,9 @@ impl McpServerCore {
                 session_id = page.session_id;
                 cursor = page.last_seq;
                 for line in page.lines {
-                    if raw_buf.len() < 128 * 1024 {
+                    // This side's own `[TX]` annotation stays in `lines` but never
+                    // satisfies a wait pattern: the caller may have just sent it.
+                    if !line.is_tx && raw_buf.len() < 128 * 1024 {
                         raw_buf.push_str(&line.text);
                     }
                     collected.push(line);
@@ -2483,6 +2646,125 @@ impl McpServerCore {
         Ok(Json(
             serde_json::json!({ "base64": data, "nextOffset": next, "eof": eof }),
         ))
+    }
+
+    #[tool(
+        description = "浏览工作目录（对 Agent 等同于根路径 `/`）下的文件与子目录。严格限制在工作目录内，自动隐藏 `.duthub`/点文件及无权访问的 DUT 目录，并返回 HTTP 下载路径。"
+    )]
+    async fn workspace_list(
+        &self,
+        Parameters(args): Parameters<WorkspaceListArgs>,
+        principal: CurrentPrincipal,
+    ) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+        self.authorize_any_read(&principal.0)?;
+        let root = self
+            .state
+            .dut_artifact_root()
+            .ok_or_else(|| state_err("Workspace root directory unavailable"))?;
+        let allowed_duts = self.readable_dut_ids(&principal.0);
+        let raw_path = args.path.unwrap_or_else(|| "/".to_owned());
+        let segments = duthub_core::workspace_fs::parse_virtual_path(&raw_path)
+            .map_err(|err| workspace_io_err(&err))?;
+        let is_root = segments.is_empty();
+        let recursive = args.recursive;
+        let max_depth = args.max_depth.unwrap_or(if recursive { 4 } else { 1 });
+        let limit = args.limit.clamp(1, 200);
+        let offset = args.offset;
+
+        let policy = self.workspace_root_policy();
+        let listed =
+            tokio::task::spawn_blocking(move || {
+                match duthub_core::workspace_fs::list_dir(
+                    &root,
+                    &raw_path,
+                    recursive,
+                    max_depth,
+                    policy,
+                    |id| allowed_duts.as_ref().is_none_or(|set| set.contains(id)),
+                ) {
+                    Ok(res) => Ok(res),
+                    Err(err) if is_root && err.kind() == std::io::ErrorKind::NotFound => {
+                        Ok(("/".to_owned(), Vec::new(), false))
+                    }
+                    Err(err) => Err(err),
+                }
+            })
+            .await
+            .map_err(|join| state_err(&format!("workspace_list worker failed: {join}")))?
+            .map_err(|err| workspace_io_err(&err))?;
+
+        let (canonical, entries, truncated) = listed;
+        let next = (entries.len() > offset.saturating_add(limit)).then(|| offset + limit);
+        let entries: Vec<serde_json::Value> = entries
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|entry| {
+                let mut val = serde_json::to_value(&entry).unwrap_or(serde_json::Value::Null);
+                if entry.kind == duthub_core::workspace_fs::WorkspaceEntryKind::File {
+                    let (download_path, download_url) = self.workspace_url_paths(&entry.path);
+                    let encoded_rel = encode_virtual_url_path(&entry.path);
+                    val["mimeType"] = serde_json::json!(mime_for_filename(&entry.name));
+                    val["downloadPath"] = serde_json::json!(download_path);
+                    if let Some(url) = download_url {
+                        val["downloadUrl"] = serde_json::json!(url);
+                    }
+                    val["resourceUri"] =
+                        serde_json::json!(format!("duthub://workspace/{encoded_rel}"));
+                }
+                val
+            })
+            .collect();
+
+        Ok(Json(serde_json::json!({
+            "root": "/",
+            "path": canonical,
+            "entries": entries,
+            "truncated": truncated,
+            "nextOffset": next,
+        })))
+    }
+
+    #[tool(
+        description = "按只读 UTF-8 文本分块读取工作目录（根路径 `/`）下的文本文件，返回 text、nextOffset 与 HTTP 下载地址；二进制或越界路径将被拒绝。"
+    )]
+    async fn workspace_read_text(
+        &self,
+        Parameters(args): Parameters<WorkspaceReadTextArgs>,
+        principal: CurrentPrincipal,
+    ) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+        self.authorize_any_read(&principal.0)?;
+        let root = self
+            .state
+            .dut_artifact_root()
+            .ok_or_else(|| state_err("Workspace root directory unavailable"))?;
+        let allowed_duts = self.readable_dut_ids(&principal.0);
+        let path = args.path;
+        let offset = args.offset;
+        let max_bytes = args.max_bytes;
+
+        let policy = self.workspace_root_policy();
+        let chunk = tokio::task::spawn_blocking(move || {
+            duthub_core::workspace_fs::read_text_file(
+                &root,
+                &path,
+                offset,
+                max_bytes,
+                policy,
+                |id| allowed_duts.as_ref().is_none_or(|set| set.contains(id)),
+            )
+        })
+        .await
+        .map_err(|join| state_err(&format!("workspace_read_text worker failed: {join}")))?
+        .map_err(|err| workspace_io_err(&err))?;
+
+        let (download_path, download_url) = self.workspace_url_paths(&chunk.path);
+        let mut payload = serde_json::to_value(&chunk).unwrap_or(serde_json::Value::Null);
+        payload["downloadPath"] = serde_json::json!(download_path);
+        if let Some(url) = download_url {
+            payload["downloadUrl"] = serde_json::json!(url);
+        }
+        Ok(Json(payload))
     }
 
     #[tool(
@@ -3963,7 +4245,7 @@ impl McpServerCore {
 
     #[tool(
         name = "serial_exec",
-        description = "向 DUT 串口发指令、发送经白名单校验的逻辑控制键（keys，如 ctrl+c / esc / enter）、生成日志分段标记（markLabel），或以本地毫秒级触发器拦截启动窗口（triggerReset + waitFor + send + thenSend + expect / expectRegex / settleMs）。返回 matchedBy、bytesObserved、stalled 及超时/停滞时的 screenTail。需 serialWrite 权限（triggerReset 时还需 reset 权限），绝不执行宿主机命令。"
+        description = "向 DUT 串口发指令、发送经白名单校验的逻辑键（keys：ctrl+a..ctrl+z、enter/tab/space/esc/方向键，或任意单个可打印 ASCII 字符如 s / 2——不同 SoC 进入烧录模式的按键不同）、生成日志分段标记（markLabel），或「重启 + 不断发键」拦截启动窗口：reboot 指定重启方式（soft=串口敲 rebootCommand，默认 reboot；reset=继电器复位，等同 triggerReset；powerCycle=电源重启 offMs；recovery / maskrom=吸合对应继电器通道过复位，进入 Loader / MaskROM），keys 在重启触发后立即发出并每 100ms 重发，直到 waitFor 命中或 keysRepeatMs 用完（默认 3000ms）——用于打断 bootdelay=0 的 autoboot；随后 send + thenSend + expect / expectRegex / settleMs。waitFor/expect 只匹配设备输出，流里 `[TX] ` 开头的是本端写入的回显。返回 rebootTriggered、matchedBy、bytesObserved、stalled、keysRepeated 及超时/停滞时的 screenTail。需 serialWrite 权限；reset 另需 reset 权限，powerCycle 需 power，recovery / maskrom 需 relay。绝不执行宿主机命令。"
     )]
     async fn serial_exec(
         &self,
@@ -3973,6 +4255,32 @@ impl McpServerCore {
         const MAX_SERIAL_PAYLOAD_BYTES: usize = 4096;
         const MAX_PATTERN_CHARS: usize = 256;
         const MAX_CAPTURED_BYTES: usize = 64 * 1024;
+
+        // `triggerReset` is the historical shorthand for `reboot: "reset"`;
+        // naming both with a different trigger is a contradiction.
+        let reboot = match (args.reboot, args.trigger_reset) {
+            (Some(explicit), true) if explicit != RebootTrigger::Reset => {
+                return Err(rmcp::ErrorData::invalid_params(
+                    "triggerReset cannot be combined with reboot other than \"reset\"",
+                    Some(serde_json::json!({ "code": "INVALID_REBOOT" })),
+                ));
+            }
+            (Some(explicit), _) => Some(explicit),
+            (None, true) => Some(RebootTrigger::Reset),
+            (None, false) => None,
+        };
+        if reboot == Some(RebootTrigger::Soft)
+            && args
+                .reboot_command
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+            && args.text.as_deref().is_some_and(|s| !s.is_empty())
+        {
+            return Err(rmcp::ErrorData::invalid_params(
+                "specify either rebootCommand or text for reboot: \"soft\", not both",
+                Some(serde_json::json!({ "code": "INVALID_REBOOT" })),
+            ));
+        }
 
         let encoded_keys = match args.keys.as_deref() {
             Some(keys) if !keys.is_empty() => {
@@ -3992,7 +4300,7 @@ impl McpServerCore {
             || args.send.is_some()
             || args.then_send.is_some()
             || args.wait_for.is_some();
-        let needs_mark_only = args.mark_label.is_some() && !needs_write && !args.trigger_reset;
+        let needs_mark_only = args.mark_label.is_some() && !needs_write && reboot.is_none();
 
         if needs_mark_only {
             self.authorize_read(&principal.0, &args.dut_id)?;
@@ -4013,9 +4321,11 @@ impl McpServerCore {
             })));
         }
 
-        if !needs_write && !args.trigger_reset {
+        // A reboot on its own is a complete call: it restarts the board and
+        // returns what the console showed afterwards.
+        if !needs_write && reboot.is_none() {
             return Err(rmcp::ErrorData::invalid_params(
-                "provide at least one of text, keys, waitFor, send, triggerReset, or markLabel",
+                "provide at least one of text, keys, waitFor, send, reboot, triggerReset, or markLabel",
                 None,
             ));
         }
@@ -4052,11 +4362,7 @@ impl McpServerCore {
             None => None,
         };
 
-        let action_label = if args.trigger_reset {
-            "serial_exec(triggerReset)"
-        } else {
-            "serial_exec"
-        };
+        let action_label = reboot.map_or("serial_exec", RebootTrigger::notice_action);
         self.authorize(&principal.0, &args.dut_id, DutAction::SerialWrite)
             .map_err(|err| {
                 self.attach_blocked_notice(
@@ -4068,8 +4374,10 @@ impl McpServerCore {
                     args.notify_on_blocked,
                 )
             })?;
-        if args.trigger_reset {
-            self.authorize(&principal.0, &args.dut_id, DutAction::Reset)
+        // A hardware reboot needs the grant of the channel it drives; the
+        // soft reboot is just another serial write.
+        if let Some(grant) = reboot.and_then(RebootTrigger::extra_grant) {
+            self.authorize(&principal.0, &args.dut_id, grant)
                 .map_err(|err| {
                     self.attach_blocked_notice(
                         err,
@@ -4098,10 +4406,14 @@ impl McpServerCore {
             };
             let key = (credential, args.dut_id.clone(), req_id.to_owned());
             let fingerprint_src = format!(
-                "{}|{}|{:?}|{:?}|{:?}|{:?}",
-                args.trigger_reset,
+                "{:?}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+                reboot,
+                args.off_ms,
+                args.hold_ms,
+                args.reboot_command.as_deref().unwrap_or_default(),
                 args.text.as_deref().unwrap_or_default(),
                 args.keys,
+                args.keys_repeat_ms,
                 args.wait_for,
                 args.send,
                 args.then_send
@@ -4170,71 +4482,191 @@ impl McpServerCore {
             Duration::from_millis(args.stall_timeout_ms.unwrap_or(3_000).clamp(200, 30_000));
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
 
-        // Bookmark the current serial sequence BEFORE resetting or writing so
+        // Bookmark the current sequence BEFORE resetting or writing so
         // no fast boot bytes are lost between reset and the first poll.
         let mut cursor = self
             .state
             .serial_read(&args.dut_id, 0, usize::MAX)
             .map_or(0, |res| res.last_seq);
         let mut captured = String::new();
+        // The serial stream also carries `[TX] ` annotations of what this side
+        // wrote. They confirm a send but are not device output: matching on
+        // them would let the agent's own `rockusb 0 mmc 0` satisfy
+        // `expect: "rockusb"`, and counting them would hide a silent device.
+        // `captured` keeps everything for the returned `output`; `device_text`
+        // and the returned byte count hold device output only.
+        let mut device_text = String::new();
+        let append = |buffer: &mut String, text: &str| {
+            if buffer.len() < MAX_CAPTURED_BYTES {
+                let remaining = MAX_CAPTURED_BYTES - buffer.len();
+                if text.len() <= remaining {
+                    buffer.push_str(text);
+                } else {
+                    let mut cut = remaining;
+                    while cut > 0 && !text.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    buffer.push_str(&text[..cut]);
+                }
+            }
+        };
         let append_chunks = |state: &Arc<dyn McpState>,
                              dut_id: &str,
                              cursor: &mut u64,
-                             captured: &mut String|
+                             captured: &mut String,
+                             device_text: &mut String|
          -> usize {
             let mut added_bytes = 0usize;
             if let Some(page) = state.serial_read(dut_id, *cursor, 400) {
                 *cursor = page.last_seq;
                 for line in page.lines {
-                    added_bytes += line.text.len();
-                    if captured.len() < MAX_CAPTURED_BYTES {
-                        let remaining = MAX_CAPTURED_BYTES - captured.len();
-                        if line.text.len() <= remaining {
-                            captured.push_str(&line.text);
-                        } else {
-                            let mut cut = remaining;
-                            while cut > 0 && !line.text.is_char_boundary(cut) {
-                                cut -= 1;
-                            }
-                            captured.push_str(&line.text[..cut]);
-                        }
+                    append(captured, &line.text);
+                    if line.is_tx {
+                        continue;
                     }
+                    added_bytes += line.text.len();
+                    append(device_text, &line.text);
                 }
             }
             added_bytes
         };
 
+        // Restart the board the way the caller asked. A hardware trigger
+        // returns once the relay has acted, a soft trigger once the command
+        // is queued; either way the boot loader's "hit any key" window can be
+        // zero seconds long, so the first key must follow immediately.
         let mut reset_triggered = false;
-        if args.trigger_reset {
-            let state = self.state.clone();
-            let dut_id = args.dut_id.clone();
-            let id_clone = identity.clone();
-            tokio::task::spawn_blocking(move || {
-                let tok = state.approval_issue(&dut_id, "control.reset", "{}");
-                state.control_reset(&dut_id, &tok.token, id_clone)
-            })
-            .await
-            .map_err(|_| state_err("Reset worker failed"))?
-            .map_err(|e| state_err(&e))?;
-            reset_triggered = true;
+        let mut reboot_triggered: Option<&'static str> = None;
+        let mut soft_reboot_sent = false;
+        let mut payload_dispatched = false;
+        match reboot {
+            Some(RebootTrigger::Reset) => {
+                let state = self.state.clone();
+                let dut_id = args.dut_id.clone();
+                let id_clone = identity.clone();
+                tokio::task::spawn_blocking(move || {
+                    let tok = state.approval_issue(&dut_id, "control.reset", "{}");
+                    state.control_reset(&dut_id, &tok.token, id_clone)
+                })
+                .await
+                .map_err(|_| state_err("Reset worker failed"))?
+                .map_err(|e| state_err(&e))?;
+                reset_triggered = true;
+                reboot_triggered = Some("reset");
+            }
+            Some(RebootTrigger::PowerCycle) => {
+                let state = self.state.clone();
+                let dut_id = args.dut_id.clone();
+                let id_clone = identity.clone();
+                let off_ms = args.off_ms.unwrap_or(1_500).clamp(200, 10_000);
+                tokio::task::spawn_blocking(move || {
+                    let args_json = serde_json::json!({ "offMs": off_ms }).to_string();
+                    let tok = state.approval_issue(&dut_id, "control.power_cycle", &args_json);
+                    state.control_power_cycle(&dut_id, off_ms, &tok.token, id_clone)
+                })
+                .await
+                .map_err(|_| state_err("Power cycle worker failed"))?
+                .map_err(|e| state_err(&e))?;
+                reboot_triggered = Some("powerCycle");
+            }
+            Some(trigger @ (RebootTrigger::Recovery | RebootTrigger::Maskrom)) => {
+                // Same relay sequence `dut_control(enter_loader / enter_maskrom)`
+                // runs: the boot-strap channel is held through a reset and
+                // released afterwards, so the board never stays latched.
+                let state = self.state.clone();
+                let dut_id = args.dut_id.clone();
+                let id_clone = identity.clone();
+                let hold_ms = args.hold_ms.unwrap_or(1_500).clamp(200, 10_000);
+                tokio::task::spawn_blocking(move || {
+                    let args_json = serde_json::json!({ "holdMs": hold_ms }).to_string();
+                    if trigger == RebootTrigger::Recovery {
+                        let tok = state.approval_issue(&dut_id, "control.enter_loader", &args_json);
+                        state.control_enter_loader(&dut_id, hold_ms, &tok.token, id_clone)
+                    } else {
+                        let tok =
+                            state.approval_issue(&dut_id, "control.enter_maskrom", &args_json);
+                        state.control_enter_maskrom(&dut_id, hold_ms, &tok.token, id_clone)
+                    }
+                })
+                .await
+                .map_err(|_| state_err("Boot-strap worker failed"))?
+                .map_err(|e| state_err(&e))?;
+                reboot_triggered = Some(trigger.as_str());
+            }
+            Some(RebootTrigger::Soft) => {
+                let command = args
+                    .reboot_command
+                    .clone()
+                    .or_else(|| args.text.clone())
+                    .unwrap_or_else(|| "reboot\r".to_owned());
+                self.state
+                    .serial_write(&args.dut_id, &command, identity.clone())
+                    .map_err(|e| state_err(&e))?;
+                soft_reboot_sent = true;
+                reboot_triggered = Some("soft");
+                // The command already went out, so a board that stays silent
+                // after it must be reported as stalled.
+                payload_dispatched = true;
+            }
+            None => {}
+        }
+
+        // Keep pressing the key every 100 ms until the device shows the
+        // prompt or the repeat budget runs out. Only a restart followed by
+        // repeated keys makes sense: without a trigger the key is sent once.
+        let mut keys_repeated = 0u32;
+        let repeat_keys = encoded_keys.is_some() && reboot.is_some();
+        let mut repeat_deadline: Option<Instant> = None;
+        let mut next_key_at: Option<Instant> = None;
+        if repeat_keys {
+            let budget =
+                Duration::from_millis(args.keys_repeat_ms.unwrap_or(3_000).clamp(500, 10_000));
+            let now = Instant::now();
+            repeat_deadline = Some(now + budget);
+            if let Some(raw_keys) = encoded_keys.as_ref() {
+                self.state
+                    .serial_write_raw(&args.dut_id, raw_keys, identity.clone())
+                    .map_err(|e| state_err(&e))?;
+                keys_repeated += 1;
+                next_key_at = Some(now + Duration::from_millis(100));
+            }
         }
 
         let mut wait_matched = false;
-        let mut payload_dispatched = false;
+        // Repeated keys already reached the board before any wait.
+        payload_dispatched |= repeat_keys;
         if let Some(wait_for) = args.wait_for.as_deref().filter(|s| !s.is_empty()) {
             loop {
-                let _ = append_chunks(&self.state, &args.dut_id, &mut cursor, &mut captured);
-                if captured.contains(wait_for) {
+                let _ = append_chunks(
+                    &self.state,
+                    &args.dut_id,
+                    &mut cursor,
+                    &mut captured,
+                    &mut device_text,
+                );
+                if device_text.contains(wait_for) {
                     wait_matched = true;
                     break;
                 }
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     break;
+                }
+                if let (Some(raw_keys), Some(until), Some(next_at)) =
+                    (encoded_keys.as_ref(), repeat_deadline, next_key_at)
+                    && now >= next_at
+                    && now < until
+                {
+                    self.state
+                        .serial_write_raw(&args.dut_id, raw_keys, identity.clone())
+                        .map_err(|e| state_err(&e))?;
+                    keys_repeated += 1;
+                    next_key_at = Some(now + Duration::from_millis(100));
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             if wait_matched {
-                if let Some(ref raw_keys) = encoded_keys {
+                if !repeat_keys && let Some(ref raw_keys) = encoded_keys {
                     self.state
                         .serial_write_raw(&args.dut_id, raw_keys, identity.clone())
                         .map_err(|e| state_err(&e))?;
@@ -4249,13 +4681,46 @@ impl McpServerCore {
                 }
             }
         } else {
-            if let Some(payload) = args.text.as_deref().or(args.send.as_deref()) {
+            if repeat_keys
+                && let Some(raw_keys) = encoded_keys.as_ref()
+                && let Some(until) = repeat_deadline
+            {
+                let repeat_end = until.min(deadline);
+                loop {
+                    let now = Instant::now();
+                    if now >= repeat_end {
+                        break;
+                    }
+                    let wake = next_key_at.map_or(repeat_end, |at| at.min(repeat_end));
+                    if now < wake {
+                        tokio::time::sleep(wake.saturating_duration_since(now)).await;
+                    }
+                    let send_now = Instant::now();
+                    if send_now >= repeat_end {
+                        break;
+                    }
+                    if next_key_at.is_some_and(|at| send_now >= at) {
+                        self.state
+                            .serial_write_raw(&args.dut_id, raw_keys, identity.clone())
+                            .map_err(|e| state_err(&e))?;
+                        keys_repeated += 1;
+                        next_key_at = Some(send_now + Duration::from_millis(100));
+                    }
+                }
+                payload_dispatched = true;
+            }
+            if let Some(payload) = args
+                .text
+                .as_deref()
+                .filter(|_| !soft_reboot_sent)
+                .or(args.send.as_deref())
+            {
                 self.state
                     .serial_write(&args.dut_id, payload, identity.clone())
                     .map_err(|e| state_err(&e))?;
                 payload_dispatched = true;
             }
-            if let Some(ref raw_keys) = encoded_keys {
+            if !repeat_keys && let Some(ref raw_keys) = encoded_keys {
                 self.state
                     .serial_write_raw(&args.dut_id, raw_keys, identity.clone())
                     .map_err(|e| state_err(&e))?;
@@ -4290,21 +4755,27 @@ impl McpServerCore {
         if has_wait_condition {
             matched_by = "timeout";
             loop {
-                let added = append_chunks(&self.state, &args.dut_id, &mut cursor, &mut captured);
+                let added = append_chunks(
+                    &self.state,
+                    &args.dut_id,
+                    &mut cursor,
+                    &mut captured,
+                    &mut device_text,
+                );
                 if added > 0 {
                     bytes_observed = bytes_observed.saturating_add(added);
                     last_rx_at = Some(Instant::now());
                 }
-                let cleaned = crate::keys::strip_ansi_escapes(&captured);
+                let cleaned = crate::keys::strip_ansi_escapes(&device_text);
                 if let Some(expect) = expect_lit
-                    && (captured.contains(expect) || cleaned.contains(expect))
+                    && (device_text.contains(expect) || cleaned.contains(expect))
                 {
                     expect_matched = true;
                     matched_by = "expect";
                     break;
                 }
                 if let Some(re) = expect_regex.as_ref()
-                    && matches_serial_regex(re, &captured, &cleaned, "expectRegex")?
+                    && matches_serial_regex(re, &device_text, &cleaned, "expectRegex")?
                 {
                     expect_matched = true;
                     matched_by = "expectRegex";
@@ -4329,7 +4800,13 @@ impl McpServerCore {
             if !brief.is_zero() {
                 tokio::time::sleep(brief).await;
             }
-            bytes_observed = append_chunks(&self.state, &args.dut_id, &mut cursor, &mut captured);
+            bytes_observed = append_chunks(
+                &self.state,
+                &args.dut_id,
+                &mut cursor,
+                &mut captured,
+                &mut device_text,
+            );
         }
 
         let stalled = payload_dispatched
@@ -4353,6 +4830,12 @@ impl McpServerCore {
         });
         if keys_sent_count > 0 {
             response["keysSent"] = serde_json::json!(keys_sent_count);
+        }
+        if let Some(trigger) = reboot_triggered {
+            response["rebootTriggered"] = serde_json::json!(trigger);
+        }
+        if keys_repeated > 0 {
+            response["keysRepeated"] = serde_json::json!(keys_repeated);
         }
         if matched_by == "timeout" || stalled {
             response["screenTail"] = serde_json::json!(
@@ -4762,7 +5245,7 @@ fn notify_response(outcome: NotifyOutcome) -> serde_json::Value {
     payload
 }
 
-/// The 11 read-only Plan tools exposed by every authenticated duthub MCP listener.
+/// The 13 read-only Plan tools exposed by every authenticated duthub MCP listener.
 pub const PLAN_TOOL_NAMES: &[&str] = &[
     "dut_list",
     "dut_status",
@@ -4772,6 +5255,8 @@ pub const PLAN_TOOL_NAMES: &[&str] = &[
     "log_export",
     "dut_files",
     "dut_file_read",
+    "workspace_list",
+    "workspace_read_text",
     "media_streams",
     "adb_list_devices",
     "skill_export",
@@ -5200,6 +5685,12 @@ impl ServerHandler for McpServerCore {
             )
             .with_description("Read a screenshot PNG or artifact strictly inside the DUT folder (up to 4 MiB; use dut_file_read for larger files).")
             .with_mime_type("application/octet-stream"),
+            rmcp::model::ResourceTemplate::new(
+                "duthub://workspace/{path}",
+                "Workspace Virtual Root File",
+            )
+            .with_description("Read a text or binary file strictly inside the workspace virtual root '/' (use workspace_read_text or HTTP /workspace/files/{path} for large files).")
+            .with_mime_type("application/octet-stream"),
         ];
         Ok(rmcp::model::ListResourceTemplatesResult::with_all_items(
             templates,
@@ -5234,9 +5725,83 @@ impl ServerHandler for McpServerCore {
             ])
             .into());
         }
+        if let Some(rel) = uri.strip_prefix("duthub://workspace/") {
+            self.authorize_any_read(&principal)?;
+            let root = self
+                .state
+                .dut_artifact_root()
+                .ok_or_else(|| state_err("Workspace root directory unavailable"))?;
+            let allowed_duts = self.readable_dut_ids(&principal);
+            let policy = self.workspace_root_policy();
+            let decoded_rel = decode_virtual_url_path(rel).map_err(|err| workspace_io_err(&err))?;
+            let max_bin = usize::try_from(self.max_binary_resource_bytes).unwrap_or(usize::MAX);
+            let (mut file, canonical, size, _) = tokio::task::spawn_blocking(move || {
+                duthub_core::workspace_fs::open_file(&root, &decoded_rel, policy, |id| {
+                    allowed_duts.as_ref().is_none_or(|set| set.contains(id))
+                })
+            })
+            .await
+            .map_err(|join| state_err(&format!("workspace resource worker failed: {join}")))?
+            .map_err(|err| workspace_io_err(&err))?;
+
+            let mime = mime_for_filename(&canonical);
+            let is_text = mime.starts_with("text/") || mime == "application/json";
+            let limit = if is_text {
+                MAX_TEXT_RESOURCE_BYTES
+            } else {
+                max_bin
+            };
+            if usize::try_from(size).unwrap_or(usize::MAX) > limit {
+                return Err(rmcp::ErrorData::invalid_params(
+                    format!(
+                        "Workspace file exceeds {limit}-byte resource limit; use workspace_read_text or GET /workspace/files/..."
+                    ),
+                    Some(serde_json::json!({ "code": "RESOURCE_TOO_LARGE" })),
+                ));
+            }
+            let bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+                use std::io::Read as _;
+                let mut buf = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+                std::io::Read::take(
+                    &mut file,
+                    u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1),
+                )
+                .read_to_end(&mut buf)?;
+                Ok(buf)
+            })
+            .await
+            .map_err(|join| state_err(&format!("workspace resource read failed: {join}")))?
+            .map_err(|err| workspace_io_err(&err))?;
+            if bytes.len() > limit {
+                return Err(rmcp::ErrorData::invalid_params(
+                    format!(
+                        "Workspace file exceeds {limit}-byte resource limit; use workspace_read_text or GET /workspace/files/..."
+                    ),
+                    Some(serde_json::json!({ "code": "RESOURCE_TOO_LARGE" })),
+                ));
+            }
+
+            let resource = if is_text {
+                match String::from_utf8(bytes) {
+                    Ok(text) => rmcp::model::ResourceContents::text(text, uri).with_mime_type(mime),
+                    Err(err) => {
+                        let b64 =
+                            base64::engine::general_purpose::STANDARD.encode(err.into_bytes());
+                        rmcp::model::ResourceContents::blob(b64, uri)
+                            .with_mime_type("application/octet-stream")
+                    }
+                }
+            } else {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                rmcp::model::ResourceContents::blob(b64, uri).with_mime_type(mime)
+            };
+            return Ok(rmcp::model::ReadResourceResponse::Complete(
+                rmcp::model::ReadResourceResult::new(vec![resource]),
+            ));
+        }
         let Some(rest) = uri.strip_prefix("duthub://dut/") else {
             return Err(rmcp::ErrorData::invalid_params(
-                "URI must start with duthub://dut/{dutId}/...",
+                "URI must start with duthub://dut/{dutId}/... or duthub://workspace/{path}",
                 None,
             ));
         };
@@ -5463,8 +6028,8 @@ impl ServerHandler for McpServerCore {
 4. Enter Loader/MaskROM per `bootModes`:\n\
    - If target is `maskrom` and `bootModes.canEnterMaskrom == true`: `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"enter_maskrom\",\"leaseId\":\"<leaseId>\"}}`.\n\
    - If target is `loader` and `bootModes.canEnterLoaderByHardware == true`: `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"enter_loader\",\"leaseId\":\"<leaseId>\"}}`.\n\
-   - If `bootModes.canEnterLoaderByAdb == true`: `adb_exec` `{{\"dutId\":\"{dut}\",\"op\":\"reboot_loader\",\"leaseId\":\"<leaseId>\"}}`.\n\
-   - Otherwise via serial: `serial_exec` `{{\"dutId\":\"{dut}\",\"triggerReset\":true,\"waitFor\":\"Hit any key\",\"send\":\"\\r\",\"thenSend\":\"rockusb 0 mmc 0\\r\",\"expect\":\"rockusb\",\"markLabel\":\"enter-{mode}\",\"leaseId\":\"<leaseId>\",\"timeoutMs\":15000}}` or `text: \"reboot loader\\r\"`.\n\
+   - If `bootModes.canEnterLoaderByAdb == true` AND `adb_list_devices` lists this DUT's serial as `device`: `adb_exec` `{{\"dutId\":\"{dut}\",\"op\":\"reboot_loader\",\"leaseId\":\"<leaseId>\"}}`. `canEnterLoaderByAdb` only reflects configuration; an unlisted or `unauthorized` device must not be tried.\n\
+   - Otherwise via serial (the board's U-Boot counts down in zero seconds, so the key must already be pressed when the banner appears): `serial_exec` `{{\"dutId\":\"{dut}\",\"triggerReset\":true,\"keys\":[\"ctrl+c\"],\"waitFor\":\"=>\",\"thenSend\":\"rockusb 0 mmc 0\\r\",\"expect\":\"rockusb\",\"markLabel\":\"enter-{mode}\",\"leaseId\":\"<leaseId>\",\"timeoutMs\":20000}}`. `keys` is sent the moment the reset returns and repeated every 100 ms until `waitFor` matches; tune `keysRepeatMs` (default 3000) to the board's time to banner. On a running Linux console with a shell prompt, `text: \"reboot loader\\r\"` is enough and needs no reset.\n\
 5. Confirm device in Loader/MaskROM: call `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"flash_list\"}}` and verify `inLoader == true` or `inMaskrom == true`.\n\
 6. Flash image (set MCP HTTP timeout >= 300s): call `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"flash_update\",\"fileId\":\"image/<image.img>\",\"presetId\":\"<optional-from-flashPresets>\",\"leaseId\":\"<leaseId>\"}}`. Note: if `flash_update` reports `leaseReleasedAfterProtected == true`, re-acquire a lease for follow-up actions if needed.\n\
 7. Reboot & verify boot: call `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"flash_reboot\",\"leaseId\":\"<leaseId>\"}}`, wait on boot logs with `serial_read` (`sinceSeq` + `waitRegex`) and confirm version via `adb_exec(op=\"shell\", command=\"uname -a\")`.\n\
@@ -5536,6 +6101,7 @@ QUICK RECIPES (one-shot, zero guessing):\n\
    - Live tail: resource `duthub://dut/{{dutId}}/serial/tail` OR `serial_read` {{\"dutId\":\"<id>\",\"tail\":100}} (track `sessionEpoch` to detect restarts).\n\
    - Bulk logs: `log_export` {{\"dutId\":\"<id>\"}} (inline if <=256 KiB, or single HTTP GET on `downloadUrl`/`gzipDownloadUrl` with SHA-256); per-segment pagination via `log_segments` + `log_segment_read`. Always save Agent-side downloaded logs and transfer logs under `.duthub/logs/<dutId>/` in your workspace (never repo root or `/tmp`).\n\
    - Screenshot/Recording: `media_streams` {{\"dutId\":\"<id>\",\"op\":{{\"kind\":\"snapshot\"}}}} (read returned PNG via `artifact.resourceUri`) or `recordStart`/`recordStop`.\n\
+   - Workspace virtual `/` files: treat `workDir` strictly as root `/`; call `workspace_list` (`{{\"path\":\"/\"}}`), `workspace_read_text` (`{{\"path\":\"/...\"}}`), or HTTP `GET /workspace/files/<path>` (Bearer). Dot-entries and out-of-root paths are forbidden.\n\
 3. Upload images, control board, ADB debug & flash (user-configured listeners with matching DUT grants):\n\
    - Image upload (requires `flash` grant): stream `.img`/`.bin`/`.iso` via `PUT /dut/{{dutId}}/image/{{filename}}` (`curl -T`, optional `X-Content-SHA256`) or resumable high-speed tus 1.0.0 `/dut/{{dutId}}/transfer` (`ztus` / `curl`), then verify via `dut_files` {{\"dutId\":\"<id>\",\"category\":\"image\"}}. Uploading a different filename is allowed concurrently while flashing; uploading the same `activeFlashFile` returns `409 FILE_IN_USE`.\n\
    - Hardware control: `dut_control` {{\"dutId\":\"<id>\",\"action\":\"reset\"|\"power_cycle\"|\"enter_maskrom\"|\"enter_loader\"|\"flash_list\"|\"flash_update\"|\"flash_reboot\"}}.\n\
@@ -5560,8 +6126,93 @@ pub(crate) fn mime_for_filename(name: &str) -> &'static str {
         Some("ts") => "video/mp2t",
         Some("mp4") => "video/mp4",
         Some("json") => "application/json",
-        Some("log" | "txt" | "md") => "text/plain",
+        Some(
+            "log" | "txt" | "md" | "csv" | "yaml" | "yml" | "toml" | "ini" | "conf" | "sh" | "py"
+            | "rs" | "c" | "h",
+        ) => "text/plain",
         _ => "application/octet-stream",
+    }
+}
+
+fn encode_virtual_url_path(canonical: &str) -> String {
+    use std::fmt::Write as _;
+
+    canonical
+        .strip_prefix('/')
+        .unwrap_or(canonical)
+        .split('/')
+        .map(|segment| {
+            let mut out = String::with_capacity(segment.len());
+            for byte in segment.bytes() {
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'~') {
+                    out.push(char::from(byte));
+                } else {
+                    let _ = write!(out, "%{byte:02X}");
+                }
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn decode_virtual_url_path(raw: &str) -> std::io::Result<String> {
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid percent-encoding in workspace resource URI",
+        )
+    };
+    let mut decoded_segments = Vec::new();
+    for segment in raw.split('/') {
+        let bytes = segment.as_bytes();
+        let mut buf = Vec::with_capacity(bytes.len());
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            if bytes[idx] == b'%' {
+                if idx + 2 >= bytes.len() {
+                    return Err(invalid());
+                }
+                let hex = std::str::from_utf8(&bytes[idx + 1..idx + 3]).map_err(|_| invalid())?;
+                let val = u8::from_str_radix(hex, 16).map_err(|_| invalid())?;
+                buf.push(val);
+                idx += 3;
+            } else {
+                buf.push(bytes[idx]);
+                idx += 1;
+            }
+        }
+        let seg = String::from_utf8(buf).map_err(|_| invalid())?;
+        if seg.contains(['/', '\\', '\0']) {
+            return Err(invalid());
+        }
+        decoded_segments.push(seg);
+    }
+    Ok(decoded_segments.join("/"))
+}
+
+fn workspace_io_err(error: &std::io::Error) -> rmcp::ErrorData {
+    match error.kind() {
+        std::io::ErrorKind::InvalidInput => rmcp::ErrorData::invalid_params(
+            "Invalid virtual workspace path inside '/' (dot-entries, traversal, backslashes, and host paths are rejected)",
+            Some(serde_json::json!({ "code": "INVALID_WORKSPACE_PATH" })),
+        ),
+        std::io::ErrorKind::PermissionDenied => rmcp::ErrorData::invalid_params(
+            "Workspace path access denied (not authorized or restricted file type)",
+            Some(serde_json::json!({ "kind": "authorization", "code": "UNAUTHORIZED" })),
+        ),
+        std::io::ErrorKind::NotFound => rmcp::ErrorData::invalid_params(
+            "Workspace path not found inside '/'",
+            Some(serde_json::json!({ "code": "NOT_FOUND" })),
+        ),
+        std::io::ErrorKind::InvalidData => rmcp::ErrorData::invalid_params(
+            error.to_string(),
+            Some(serde_json::json!({ "code": "BINARY_OR_NON_UTF8" })),
+        ),
+        _ => state_err("Workspace filesystem operation failed"),
     }
 }
 

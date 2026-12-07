@@ -99,6 +99,9 @@ pub struct RelayBrief {
 pub struct LogLineDto {
     pub seq: u64,
     pub text: String,
+    /// True when the line is a daemon-generated `[TX] ` annotation rather than device output.
+    #[serde(skip)]
+    pub is_tx: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]

@@ -167,7 +167,6 @@ fn assert_port_released(endpoint: SocketAddr) {
 /// retains global read), not a boundary to remove.
 #[tokio::test]
 async fn general_token_in_settings_json_can_read_every_dut() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let token = generate_token();
     let dir = tempfile::tempdir().unwrap();
     let mut settings_file = duthub_core::store::default_settings();
@@ -294,7 +293,6 @@ async fn stolen_persistent_or_session_token_cannot_cross_listeners() {
 /// allowed and denied calls, without recording tokens or response bodies.
 #[tokio::test]
 async fn tool_call_audit_records_metadata_but_no_token_or_body() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let token = generate_token();
     let auth = duthub_core::AgentAccessRuntime::from_settings(AgentAccessSettings::default());
     let (listener, credential) = session_registration(&token);

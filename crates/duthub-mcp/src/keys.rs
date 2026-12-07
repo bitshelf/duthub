@@ -18,7 +18,8 @@ pub fn encode_logical_keys(keys: &[String]) -> Result<Vec<u8>, String> {
     }
     let mut out = Vec::with_capacity(keys.len() * 3);
     for raw in keys {
-        let normalized = raw.trim().to_ascii_lowercase();
+        let trimmed = raw.trim();
+        let normalized = trimmed.to_ascii_lowercase();
         if normalized.is_empty() {
             return Err("logical key name cannot be empty".into());
         }
@@ -42,8 +43,18 @@ pub fn encode_logical_keys(keys: &[String]) -> Result<Vec<u8>, String> {
                         continue;
                     }
                 }
+                // A single printable ASCII character is a key of its own: boot
+                // loaders differ in what they watch for (`s`, `2`, a space),
+                // not only in control characters. It goes out exactly as
+                // written, because a serial line carries `S` and `s` as
+                // different bytes and some SoCs tell them apart.
+                let typed = trimmed.as_bytes();
+                if typed.len() == 1 && typed[0].is_ascii_graphic() {
+                    out.push(typed[0]);
+                    continue;
+                }
                 return Err(format!(
-                    "unsupported logical key '{raw}'; allowed keys: enter, tab, space, esc, backspace, up, down, left, right, home, end, ctrl+a..ctrl+z"
+                    "unsupported logical key '{raw}'; allowed keys: enter, tab, space, esc, backspace, up, down, left, right, home, end, ctrl+a..ctrl+z, or any single printable ASCII character"
                 ));
             }
         }
@@ -186,6 +197,35 @@ mod tests {
         ]
         .concat();
         assert_eq!(encoded, expected);
+    }
+
+    /// Boot loaders watch for different keys: Rockchip and U-Boot take Ctrl+C,
+    /// others take Ctrl+B, a bare letter or a digit. Every `SoC`'s key must be
+    /// expressible without loosening the whitelist for anything else.
+    #[test]
+    fn encodes_single_printable_characters_as_keys() {
+        // A lone space is trimmed away, so it keeps its dedicated name.
+        let keys: Vec<String> = ["s", "2", "S", "space"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let encoded = encode_logical_keys(&keys).expect("single characters are keys");
+        assert_eq!(encoded, b"s2S ");
+        assert_eq!(
+            encode_logical_keys(&["ctrl+b".into()]).unwrap(),
+            vec![0x02],
+            "Ctrl+B is the UART download key on several SoCs"
+        );
+    }
+
+    #[test]
+    fn still_rejects_keys_that_are_not_single_characters_or_known_names() {
+        for bad in ["ab", "ctrl+ab", "ctrl+1", "f5", "é", "\u{7f}x", "ctrl+"] {
+            assert!(
+                encode_logical_keys(&[bad.to_owned()]).is_err(),
+                "{bad:?} must stay rejected"
+            );
+        }
     }
 
     #[test]

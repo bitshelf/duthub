@@ -133,6 +133,7 @@ impl McpState for SnapshotState {
             .map(|l| LogLineDto {
                 seq: l.seq,
                 text: l.text.clone(),
+                is_tx: false,
             })
             .collect();
         Some(LogReadResult {

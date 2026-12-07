@@ -375,6 +375,54 @@ impl HttpTransferState {
         Ok(())
     }
 
+    fn authorize_any_read(&self, principal: &Principal) -> Result<(), Box<Response>> {
+        if let Some(bound) = self.listener_dut.as_deref() {
+            return self.authorize_dut_action(principal, bound, DutAction::Read);
+        }
+        let Some(ctx) = self.access.as_ref() else {
+            return Err(Box::new(unauthorized_response()));
+        };
+        match principal {
+            Principal::LocalAdmin => Ok(()),
+            Principal::Agent { credential_id, .. } => {
+                let any_read = ctx.auth.grants_for(credential_id).is_some_and(|grants| {
+                    grants
+                        .iter()
+                        .any(|grant| grant.actions.contains(&DutAction::Read))
+                });
+                if any_read {
+                    Ok(())
+                } else {
+                    Err(Box::new(json_error(
+                        StatusCode::FORBIDDEN,
+                        serde_json::json!({
+                            "error": "unauthorized",
+                            "code": "UNAUTHORIZED",
+                            "requiredAction": "read",
+                            "hint": "Credential lacks a 'read' permission grant on any DUT."
+                        }),
+                    )))
+                }
+            }
+        }
+    }
+
+    fn can_read_dut(&self, principal: &Principal, dut_id: &str) -> bool {
+        if self
+            .listener_dut
+            .as_deref()
+            .is_some_and(|bound| bound != dut_id)
+        {
+            return false;
+        }
+        let Some(ctx) = self.access.as_ref() else {
+            return false;
+        };
+        ctx.auth
+            .authorize(principal, dut_id, DutAction::Read)
+            .is_ok()
+    }
+
     fn ensure_upload_slot_open(
         &self,
         dut_id: &str,
@@ -580,6 +628,10 @@ pub(crate) fn mount_transfer_routes(
         )
         .route("/dut/{dut_id}/logs/export", get(handle_logs_export))
         .route("/dut/{dut_id}/files/{*file_id}", get(handle_file_download))
+        .route(
+            "/workspace/files/{*path}",
+            get(handle_workspace_file_download),
+        )
         .with_state(transfer.clone());
     let files = axum::Router::new()
         .route(
@@ -1870,9 +1922,6 @@ async fn handle_file_download(
         }
     };
 
-    // Headers precede the streamed body, so the whole-file digest must be
-    // known before responding: manifest hits are free, everything else hashes
-    // once (streaming, O(1) memory) and is persisted for later requests.
     let known_sha = duthub_core::dut_artifacts::lookup_file_hash(
         &root,
         &dut_id,
@@ -1881,6 +1930,154 @@ async fn handle_file_download(
         size,
         mtime_unix_ms,
     );
+    stream_opened_file_response(
+        &ctx,
+        &principal,
+        &dut_id,
+        &file_id,
+        std_file,
+        size,
+        mtime_unix_ms,
+        known_sha,
+        Some((root, dut_id.clone(), dut_name, file_id.clone())),
+        &headers,
+    )
+    .await
+}
+
+/// Stream any file strictly confined inside duthub's workspace virtual `/` root.
+///
+/// Enforces Host/Origin validation, forced Bearer authentication, read
+/// authorization, dot-entry/traversal/symlink/reparse rejections, and per-DUT
+/// `.duthub-dut-id` ownership isolation.
+async fn handle_workspace_file_download(
+    State(ctx): State<HttpTransferState>,
+    Path(raw_path): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
+    extensions: Extensions,
+) -> Response {
+    if let Err(resp) = ctx.validate_host_and_origin(&uri, &headers) {
+        return *resp;
+    }
+    let principal =
+        match ctx.authenticate_request(&headers, extensions.get::<ConnectInfo<SocketAddr>>()) {
+            Ok(p) => p,
+            Err(resp) => return *resp,
+        };
+    if let Err(resp) = ctx.authorize_any_read(&principal) {
+        ctx.audit_download(
+            &principal,
+            "workspace",
+            AuditOutcome::Denied,
+            "GET workspace file denied by authorization",
+        );
+        return *resp;
+    }
+    let Some(root) = ctx.state.dut_artifact_root() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": "workspace_root_unavailable" }),
+        );
+    };
+    let policy = if ctx.listener_dut.is_some() {
+        duthub_core::workspace_fs::WorkspaceRootPolicy::DutOwnedOnly
+    } else {
+        duthub_core::workspace_fs::WorkspaceRootPolicy::AllowSharedRoot
+    };
+    let ctx_bg = ctx.clone();
+    let principal_bg = principal.clone();
+    let path_bg = raw_path.clone();
+    let opened = match tokio::task::spawn_blocking(move || {
+        duthub_core::workspace_fs::open_file(&root, &path_bg, policy, |dut_id| {
+            ctx_bg.can_read_dut(&principal_bg, dut_id)
+        })
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(join) => {
+            eprintln!("[mcp] workspace download open worker failed: {join}");
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": "workspace_open_failed" }),
+            );
+        }
+    };
+    let (std_file, canonical, size, mtime_unix_ms) = match opened {
+        Ok(tuple) => tuple,
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => {
+            ctx.audit_download(
+                &principal,
+                "workspace",
+                AuditOutcome::Denied,
+                "GET workspace file rejected: invalid path",
+            );
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({
+                    "error": "invalid_workspace_path",
+                    "hint": "Paths are relative to '/'; dot entries, traversal ('..'), backslashes, and host paths are rejected."
+                }),
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            ctx.audit_download(
+                &principal,
+                "workspace",
+                AuditOutcome::Denied,
+                &format!("GET {raw_path} not found"),
+            );
+            return json_error(
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "error": "file_not_found", "path": raw_path }),
+            );
+        }
+        Err(err) => {
+            ctx.audit_download(
+                &principal,
+                "workspace",
+                AuditOutcome::Denied,
+                &format!("GET workspace file rejected: {}", err.kind()),
+            );
+            return json_error(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({ "error": "file_forbidden" }),
+            );
+        }
+    };
+
+    stream_opened_file_response(
+        &ctx,
+        &principal,
+        "workspace",
+        &canonical,
+        std_file,
+        size,
+        mtime_unix_ms,
+        None,
+        None,
+        &headers,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared streaming file download builder serves both DUT and workspace download routes"
+)]
+async fn stream_opened_file_response(
+    ctx: &HttpTransferState,
+    principal: &Principal,
+    audit_scope: &str,
+    display_id: &str,
+    std_file: std::fs::File,
+    size: u64,
+    mtime_unix_ms: Option<u64>,
+    known_sha: Option<String>,
+    hash_cache_target: Option<(PathBuf, String, String, String)>,
+    headers: &HeaderMap,
+) -> Response {
     let (std_file, sha256) = if let Some(sha) = known_sha {
         (std_file, sha)
     } else {
@@ -1904,28 +2101,30 @@ async fn handle_file_download(
             .await;
         match hashed {
             Ok(Ok((file, sha))) => {
-                let recorded = duthub_core::dut_artifacts::record_file_hash(
-                    &root,
-                    &dut_id,
-                    &dut_name,
-                    &file_id,
-                    &sha,
-                    size,
-                    mtime_unix_ms,
-                );
-                if let Err(err) = recorded {
-                    eprintln!(
-                        "[mcp] file download hash cache failed for {dut_id}/{file_id}: {err}"
+                if let Some((root, dut_id, dut_name, file_id)) = hash_cache_target {
+                    let recorded = duthub_core::dut_artifacts::record_file_hash(
+                        &root,
+                        &dut_id,
+                        &dut_name,
+                        &file_id,
+                        &sha,
+                        size,
+                        mtime_unix_ms,
                     );
+                    if let Err(err) = recorded {
+                        eprintln!(
+                            "[mcp] file download hash cache failed for {dut_id}/{file_id}: {err}"
+                        );
+                    }
                 }
                 (file, sha)
             }
             Ok(Err(err)) => {
                 ctx.audit_download(
-                    &principal,
-                    &dut_id,
+                    principal,
+                    audit_scope,
                     AuditOutcome::Denied,
-                    &format!("GET {file_id} unreadable while hashing"),
+                    &format!("GET {display_id} unreadable while hashing"),
                 );
                 return json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1933,7 +2132,7 @@ async fn handle_file_download(
                 );
             }
             Err(join) => {
-                eprintln!("[mcp] file download hash worker failed for {dut_id}: {join}");
+                eprintln!("[mcp] file download hash worker failed for {audit_scope}: {join}");
                 return json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     serde_json::json!({
@@ -1951,10 +2150,10 @@ async fn handle_file_download(
         RangeOutcome::Satisfiable { start, length } => Some((start, length)),
         RangeOutcome::Unsatisfiable => {
             ctx.audit_download(
-                &principal,
-                &dut_id,
+                principal,
+                audit_scope,
                 AuditOutcome::Ok,
-                &format!("GET {file_id} range unsatisfiable (bytes={size})"),
+                &format!("GET {display_id} range unsatisfiable (bytes={size})"),
             );
             let mut response = json_error(
                 StatusCode::RANGE_NOT_SATISFIABLE,
@@ -1985,7 +2184,7 @@ async fn handle_file_download(
     let hdrs = response.headers_mut();
     hdrs.insert(
         axum::http::header::CONTENT_TYPE,
-        HeaderValue::from_static(crate::server::mime_for_filename(&file_id)),
+        HeaderValue::from_static(crate::server::mime_for_filename(display_id)),
     );
     if let Ok(val) = HeaderValue::from_str(&length.to_string()) {
         hdrs.insert(axum::http::header::CONTENT_LENGTH, val);
@@ -1994,7 +2193,7 @@ async fn handle_file_download(
         axum::http::header::ACCEPT_RANGES,
         HeaderValue::from_static("bytes"),
     );
-    if let Ok(val) = HeaderValue::from_str(&content_disposition(&file_id)) {
+    if let Ok(val) = HeaderValue::from_str(&content_disposition(display_id)) {
         hdrs.insert(axum::http::header::CONTENT_DISPOSITION, val);
     }
     hdrs.insert(
@@ -2023,11 +2222,11 @@ async fn handle_file_download(
         }
     }
     ctx.audit_download(
-        &principal,
-        &dut_id,
+        principal,
+        audit_scope,
         AuditOutcome::Ok,
         &format!(
-            "GET {file_id} bytes={length}/{size} sha256={sha256}{}",
+            "GET {display_id} bytes={length}/{size} sha256={sha256}{}",
             if partial { " (range)" } else { "" }
         ),
     );

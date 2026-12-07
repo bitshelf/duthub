@@ -159,7 +159,6 @@ async fn tool_error(
 
 #[tokio::test]
 async fn zero_grant_general_token_cannot_read_files_or_logs() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let token = generate_token();
     let ctx = access_context(vec![credential("cred-zero", &token, true, Vec::new())]);
     let handle = spawn(snapshot_state(), ctx);

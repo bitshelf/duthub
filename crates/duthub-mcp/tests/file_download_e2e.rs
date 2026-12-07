@@ -286,7 +286,6 @@ async fn get_download(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn file_download_end_to_end() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let work = tempfile::tempdir().expect("tempdir");
     let evidence = b"duthub download fixture evidence\r\nsecond line\n";
     let evidence_path = plant_file(work.path(), "evidence.bin", evidence);
@@ -604,7 +603,6 @@ async fn file_download_end_to_end() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn default_resource_limit_still_rejects_large_files() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let work = tempfile::tempdir().expect("tempdir");
     let image = fixture_bytes(IMAGE_BYTES, 3);
     plant_file(work.path(), "image/firmware.bin", &image);

@@ -223,7 +223,6 @@ async fn get_export(endpoint: &str, token: &str, query: &str) -> reqwest::Respon
 
 #[tokio::test]
 async fn export_serves_plain_and_gzip_with_segment_headers() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let work = tempfile::tempdir().expect("tempdir");
     let prefix = duthub_core::log_archive::archive_prefix(TEST_DUT_ID);
     plant_segment(
@@ -331,7 +330,6 @@ fn lock_segment_exclusively(path: &Path) -> std::fs::File {
 #[cfg(windows)]
 #[tokio::test]
 async fn export_discloses_skipped_segments_with_reason_instead_of_500() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let work = tempfile::tempdir().expect("tempdir");
     let readable = plant_segment(work.path(), 1, b"readable alpha evidence\n");
     let locked_path = plant_segment(work.path(), 2, b"locked beta evidence\n");
@@ -400,7 +398,6 @@ async fn export_discloses_skipped_segments_with_reason_instead_of_500() {
 #[cfg(windows)]
 #[tokio::test]
 async fn total_export_failure_returns_reason_not_silent_500() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let work = tempfile::tempdir().expect("tempdir");
     let locked_path = plant_segment(work.path(), 1, b"locked evidence\n");
     let _lock = lock_segment_exclusively(&locked_path);
@@ -455,7 +452,6 @@ async fn mcp_log_export_discloses_skipped_segments() {
         StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
     };
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let work = tempfile::tempdir().expect("tempdir");
     let readable = plant_segment(work.path(), 1, b"mcp readable evidence\n");
     let locked_path = plant_segment(work.path(), 2, b"mcp locked evidence\n");

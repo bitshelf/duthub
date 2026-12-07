@@ -376,7 +376,6 @@ async fn call_tool_json(
 
 #[tokio::test]
 async fn streaming_put_tus_h2c_flash_and_log_export_enforce_least_privilege() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let tmp = tempfile::tempdir().unwrap();
     let read_token = duthub_core::agent_access::generate_token();
     let flash_token = duthub_core::agent_access::generate_token();
