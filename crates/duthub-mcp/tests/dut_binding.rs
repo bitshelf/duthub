@@ -31,15 +31,18 @@ use duthub_mcp::state::{
 };
 use duthub_mcp::transport::http_router_on_dut;
 
-/// 10 streamlined Plan tools (aligned with `server::PLAN_TOOL_NAMES`).
-const PLAN_TOOLS: [&str; 10] = [
+/// Streamlined Plan tools (aligned with `server::PLAN_TOOL_NAMES`).
+const PLAN_TOOLS: [&str; 13] = [
     "dut_list",
     "dut_status",
     "serial_read",
     "log_segments",
     "log_segment_read",
+    "log_export",
     "dut_files",
     "dut_file_read",
+    "workspace_list",
+    "workspace_read_text",
     "media_streams",
     "adb_list_devices",
     "skill_export",
@@ -97,15 +100,18 @@ impl McpState for FixtureState {
                 LogLineDto {
                     seq: 1,
                     text: "alpha ready".into(),
+                    is_tx: false,
                 },
                 LogLineDto {
                     seq: 2,
                     text: "alpha boot".into(),
+                    is_tx: false,
                 },
             ],
             "dut-b" => vec![LogLineDto {
                 seq: 1,
                 text: "beta secret".into(),
+                is_tx: false,
             }],
             _ => return None,
         };
@@ -280,7 +286,6 @@ async fn connect(
     RunningService<rmcp::RoleClient, ClientConfig>,
     tokio::task::JoinHandle<()>,
 ) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let access = AccessContext::new(
         duthub_core::AgentAccessRuntime::from_settings(AgentAccessSettings {
             enabled: true,

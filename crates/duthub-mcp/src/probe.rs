@@ -73,8 +73,8 @@ pub fn list_tool_names(
         return Err(ProbeError::Invalid("timeout must be greater than 0".into()));
     }
 
-    // Plain HTTP loopback does not need TLS, but installing the provider keeps
-    // the transport usable for https endpoints and matches the MCP bridge.
+    // Plain HTTP loopback does not need TLS. Installing ring selects it for
+    // https endpoints ahead of reqwest's built-in provider, matching the bridge.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

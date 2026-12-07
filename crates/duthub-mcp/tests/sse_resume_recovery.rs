@@ -312,7 +312,6 @@ fn jsonrpc_response_id(data: &str) -> Option<Value> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn same_session_sustained_io_tool_calls_stay_responsive() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let work = tempfile::tempdir().expect("tempdir");
     let segment_id = plant_segment(work.path());
     let state = IoFixtureState::new(work.path().to_path_buf());
@@ -400,7 +399,6 @@ async fn same_session_sustained_io_tool_calls_stay_responsive() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn abandoned_post_response_recovers_via_last_event_id() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let work = tempfile::tempdir().expect("tempdir");
     plant_segment(work.path());
     let state = IoFixtureState::new(work.path().to_path_buf());
@@ -555,7 +553,6 @@ async fn abandoned_post_response_recovers_via_last_event_id() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_of_a_fresh_session_reports_missing_event_id() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let work = tempfile::tempdir().expect("tempdir");
     let state = IoFixtureState::new(work.path().to_path_buf());
     let (handle, endpoint, token) = spawn_fixture_listener(state);
