@@ -1,5 +1,23 @@
-# The Windows build script for GPUI 0.2.2 requires fxc.exe, the HLSL compiler.
-# It checks GPUI_FXC_PATH, PATH, and SDK 10.0.26100. This host has SDK 10.0.22621.
-# Update this path when the Windows SDK changes.
-[env]
-GPUI_FXC_PATH = 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64\fxc.exe'
+# Shared local build settings.
+# CI-only overrides live in .cargo/ci-config.toml.
+# Release packaging overrides live in .cargo/bundle-config.toml.
+# gpui-pre resolves fxc.exe by itself (GPUI_FXC_PATH, PATH, then the Windows
+# SDK registry); never hard-code an SDK path here.
+# The pinned nightly toolchain (rust-toolchain.toml) enables the next-generation
+# trait solver globally by default. Fall back temporarily with
+# RUSTFLAGS=-Znext-solver=coherence.
+
+[target.'cfg(all())']
+# v0 symbol mangling keeps closure frames readable in backtraces.
+rustflags = ["-C", "symbol-mangling-version=v0"]
+
+[alias]
+# Project-local tool runner for the pinned binaries in [workspace.metadata.bin].
+bin = ["run", "--package", "duthub-devtools", "--"]
+# Cross-platform workspace automation tasks (`cargo xtask check`).
+xtask = ["run", "--package", "xtask", "--"]
+# Strict checks matching the GitHub crate-compile workflow.
+ci-check = "clippy --workspace --all-targets --all-features --config .cargo/ci-config.toml -- -D warnings"
+ci-test = "test --workspace --all-features --config .cargo/ci-config.toml"
+# Release build with the bundle profile overrides; append -p/--target as needed.
+bundle = "build --release --config .cargo/bundle-config.toml"

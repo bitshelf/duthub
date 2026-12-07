@@ -1,0 +1,5 @@
+# Pin formatting to the workspace edition so `cargo fmt` does not depend on
+# the invoking toolchain's defaults.
+edition = "2024"
+style_edition = "2024"
+max_width = 100

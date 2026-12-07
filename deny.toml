@@ -1,0 +1,49 @@
+# cargo-deny policy for the duthub workspace.
+#
+# Run from the repository root:
+#   cargo deny check
+#
+# The allow list covers the permissive licenses present in Cargo.lock.
+# License terms for bundled non-crate assets (Cascadia Mono under SIL OFL 1.1,
+# Lucide icons under ISC/MIT) are not part of the crate graph; they are recorded
+# in NOTICE and shown in the desktop app under Settings > About.
+
+[advisories]
+version = 2
+# No advisory exceptions: every advisory is reviewed when the RustSec database
+# updates.
+ignore = []
+# Keep yanked crates visible without failing the gate on already-locked inputs.
+yanked = "warn"
+
+[licenses]
+version = 2
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.8
+exceptions = []
+
+[bans]
+# Duplicate major versions are expected across the GPUI/Zed dependency tree.
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
