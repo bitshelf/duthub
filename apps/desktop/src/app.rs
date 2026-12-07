@@ -145,7 +145,9 @@ pub fn run_desktop_app(args: &[String], embedded_daemon: bool) -> ExitCode {
         .run(move |cx: &mut gpui_kit::App| {
         tracing::info!("entering GPUI application callback");
         gpui_kit::init(cx);
-        crate::theme::apply_brand(cx, crate::theme::ThemeMode::Dark);
+        // Register bundled fonts before any window lays out text.
+        crate::fonts::load_embedded_fonts(cx);
+        crate::theme::apply_brand(cx, crate::theme::ThemeMode::default());
         let bounds = Bounds::centered(None, size(px(1200.0), px(760.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

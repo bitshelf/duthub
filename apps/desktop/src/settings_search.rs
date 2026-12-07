@@ -42,6 +42,7 @@ impl SearchEntry {
 pub const fn page_meta(page: SettingsPage) -> (&'static str, &'static str) {
     match page {
         SettingsPage::Agent => ("spark", "agent"),
+        SettingsPage::Mcp => ("link", "mcpSettingsTitle"),
         SettingsPage::Flash => ("hard-drive", "flashTitle"),
         SettingsPage::UsbDebug => ("usb", "usbDebugTitle"),
         SettingsPage::Relay => ("bolt", "relayTitle"),
@@ -164,7 +165,24 @@ pub const SEARCH_INDEX: &[SearchEntry] = &[
         SettingsPage::General,
         "theme",
         Some("themeDesc"),
-        &["theme", "主题", "dark", "light", "暗色", "浅色", "外观"],
+        &[
+            "theme",
+            "主题",
+            "dark",
+            "light",
+            "暗色",
+            "浅色",
+            "外观",
+            "mocha",
+            "latte",
+            "catppuccin",
+            "tokyo",
+            "one dark",
+            "nord",
+            "github",
+            "配色",
+            "护眼",
+        ],
     ),
     SearchEntry::new(
         SettingsPage::General,
@@ -239,61 +257,61 @@ pub const SEARCH_INDEX: &[SearchEntry] = &[
         &["icon", "图标", "command", "命令"],
     ),
     SearchEntry::new(
-        SettingsPage::General,
+        SettingsPage::Mcp,
         "agentAccessTitle",
         Some("agentAccessSaveHint"),
         &["agent", "access", "接入", "token", "凭据", "credential"],
     ),
     SearchEntry::new(
-        SettingsPage::General,
+        SettingsPage::Mcp,
         "agentAccessAuthSwitch",
         None,
         &["auth", "认证", "开关", "token"],
     ),
     SearchEntry::new(
-        SettingsPage::General,
+        SettingsPage::Mcp,
         "agentAccessHttpPort",
         None,
         &["mcp", "http", "port", "端口", "监听"],
     ),
     SearchEntry::new(
-        SettingsPage::General,
+        SettingsPage::Mcp,
         "agentAccessLeaseTtl",
         Some("agentAccessLeaseTtlHint"),
         &["lease", "租约", "ttl", "timeout", "超时"],
     ),
     SearchEntry::new(
-        SettingsPage::General,
+        SettingsPage::Mcp,
         "agentAccessCredentialsSection",
         None,
         &["credential", "凭据", "token", "密钥"],
     ),
     SearchEntry::new(
-        SettingsPage::General,
+        SettingsPage::Mcp,
         "mcpAddListener",
         None,
         &["mcp", "listener", "监听", "port", "端口", "添加"],
     ),
     SearchEntry::new(
-        SettingsPage::General,
+        SettingsPage::Mcp,
         "mcpExtraPort",
         None,
         &["mcp", "port", "端口", "监听"],
     ),
     SearchEntry::new(
-        SettingsPage::General,
+        SettingsPage::Mcp,
         "mcpLanAccess",
         Some("mcpLanPlaintextWarning"),
         &["mcp", "lan", "局域网", "network", "网络"],
     ),
     SearchEntry::new(
-        SettingsPage::General,
+        SettingsPage::Mcp,
         "mcpLanAddress",
         Some("mcpLanNoIp"),
         &["mcp", "lan", "局域网", "ip", "地址"],
     ),
     SearchEntry::new(
-        SettingsPage::General,
+        SettingsPage::Mcp,
         "mcpExperimentalFiles",
         None,
         &["mcp", "file", "文件", "实验性", "experimental"],
@@ -736,6 +754,14 @@ pub const SEARCH_INDEX: &[SearchEntry] = &[
         Some("trayTooltip"),
         &["about", "关于", "version", "版本", "info", "信息"],
     ),
+    SearchEntry::new(
+        SettingsPage::About,
+        "aboutThirdPartyLicenses",
+        None,
+        &[
+            "license", "licenses", "notice", "许可", "开源", "cascadia", "lucide",
+        ],
+    ),
 ];
 
 /// Return matching entries ordered by label relevance then catalog order.
@@ -860,8 +886,9 @@ mod tests {
 
     #[test]
     fn catalog_covers_every_page() {
-        const PAGES: [SettingsPage; 10] = [
+        const PAGES: [SettingsPage; 11] = [
             SettingsPage::Agent,
+            SettingsPage::Mcp,
             SettingsPage::Flash,
             SettingsPage::UsbDebug,
             SettingsPage::Relay,

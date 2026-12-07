@@ -43,7 +43,7 @@ pub use agent_panel::{connection_agent_panel, render_agent_settings};
 pub use connection::render_connection;
 pub use relay::{relay_panel, render_relay_boards};
 pub use serial_settings::render_serial_settings;
-pub use settings::render_settings;
+pub use settings::{render_mcp_settings, render_settings};
 pub use tools::{
     render_flash_tools, render_tool_downloads, render_usb_debug, tool_install_controls,
 };
@@ -171,6 +171,8 @@ pub struct SettingsUiState {
     pub provider_selected: usize,
     pub provider_test_output: Option<String>,
     pub import_json_draft: String,
+    /// Index of the expanded third-party license notice in Settings > About.
+    pub expanded_license: Option<usize>,
 }
 
 impl SettingsUiState {
@@ -183,6 +185,15 @@ impl SettingsUiState {
         self.agent_probe_result = None;
         self.agent_credential_listener = None;
         self.provider_test_output = None;
+    }
+
+    /// Toggle the expanded third-party license notice in Settings > About.
+    pub fn toggle_license(&mut self, index: usize) {
+        self.expanded_license = if self.expanded_license == Some(index) {
+            None
+        } else {
+            Some(index)
+        };
     }
 }
 
@@ -1210,5 +1221,25 @@ impl Workbench {
             let _ = self.core.alert_unsuppress(source);
             self.refresh_config();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SettingsUiState;
+
+    #[test]
+    fn settings_ui_state_toggles_expanded_license() {
+        let mut ui = SettingsUiState::default();
+        assert_eq!(ui.expanded_license, None);
+
+        ui.toggle_license(0);
+        assert_eq!(ui.expanded_license, Some(0));
+
+        ui.toggle_license(1);
+        assert_eq!(ui.expanded_license, Some(1));
+
+        ui.toggle_license(1);
+        assert_eq!(ui.expanded_license, None);
     }
 }

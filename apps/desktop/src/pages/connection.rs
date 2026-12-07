@@ -1349,6 +1349,10 @@ fn mcp_panel(
                     })),
             );
         token_area = token_area.child(token_actions);
+        // Say plainly what the switch hands out: the token is not a read-only
+        // viewer, and the loopback switch is the only thing that narrows its
+        // reach over the network.
+        token_area = token_area.child(subtle(i18n::label("mcpDutTokenScope"), p));
         body = body.child(token_area);
 
         if expanded {

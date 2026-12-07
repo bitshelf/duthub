@@ -15,8 +15,8 @@ use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::{
     AnyElement, Context, Div, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
     Keystroke, MouseButton, MouseDownEvent, ObjectFit, ParentElement, Pixels, Point, RenderImage,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
-    px, rgba,
+    Rgba, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div,
+    img, px,
 };
 
 use crate::capture_ui::{MonitorAction, MonitorEvent, MonitorPlacement, next};
@@ -1202,7 +1202,12 @@ impl Workbench {
                                 .bottom(px(8.))
                                 .p(px(8.))
                                 .rounded(px(6.))
-                                .bg(rgba(0x00_00_00_CC))
+                                .bg(Rgba {
+                                    a: 0.88,
+                                    ..p.surface
+                                })
+                                .border_1()
+                                .border_color(p.border)
                                 .child(status),
                         );
                 } else {

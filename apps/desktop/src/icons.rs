@@ -68,18 +68,27 @@ pub struct IconAssets;
 
 impl gpui_kit::AssetSource for IconAssets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
-        // Home Page Brand Images (Generated from gen Icon.mjs)
-        if path == "brand/app-256.png" {
-            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/app-256.png"))));
+        // Bundled fonts are served through the same asset source as icons.
+        if let Some((_, bytes)) = crate::fonts::FONT_ASSETS
+            .iter()
+            .find(|(asset_path, _)| *asset_path == path)
+        {
+            return Ok(Some(Cow::Borrowed(*bytes)));
         }
-        if path == "brand/app-1024.png" {
+        // Brand images shared with the Home page and window icon tooling.
+        if path == "images/app-icon.png" {
             return Ok(Some(Cow::Borrowed(include_bytes!(
-                "../assets/brand-1024.png"
+                "../../../assets/images/app-icon.png"
+            ))));
+        }
+        if path == "images/logo.png" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../../../assets/images/logo.png"
             ))));
         }
         if path == "icons/tab-search.svg" {
             return Ok(Some(Cow::Borrowed(include_bytes!(
-                "../assets/tab-search.svg"
+                "../../../assets/icons/tab-search.svg"
             ))));
         }
         let Some(name) = path
@@ -96,7 +105,13 @@ impl gpui_kit::AssetSource for IconAssets {
         }
     }
 
-    fn list(&self, _path: &str) -> gpui_kit::Result<Vec<gpui_kit::SharedString>> {
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<gpui_kit::SharedString>> {
+        if path == crate::fonts::FONT_DIR {
+            return Ok(crate::fonts::FONT_ASSETS
+                .iter()
+                .map(|(asset_path, _)| gpui_kit::SharedString::from(*asset_path))
+                .collect());
+        }
         Ok(ICONS
             .iter()
             .chain(EXTRA_ICONS.iter())

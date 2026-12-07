@@ -40,9 +40,9 @@ use crate::tray::{
 };
 use crate::window::WindowHandle;
 
-/// Tray icon resource id (`assets/app.ico`). `build.rs` embeds it as ID 1.
+/// Tray icon resource id (`assets/images/app-icon.ico`). `build.rs` embeds it as ID 1.
 const RESOURCE_APP_ICON: u16 = 1;
-/// Alert icon resource id expected from `assets/tray-alert.ico`, ID 2.
+/// Alert icon resource id expected from `assets/images/tray-alert.ico`, ID 2.
 ///
 /// That resource is **not embedded yet** (`build.rs` only ships ID 1), so
 /// [`load_alert_icon`] currently falls back to a private copy of the system
@@ -164,7 +164,7 @@ struct TrayCtx {
 thread_local! {
     /// Set on the tray thread before the host window exists. Cloned out before
     /// use so no borrow guard is ever held across a call that can pump messages
-    /// (`TrackPopupMenuEx` re-enters the WndProc).
+    /// (`TrackPopupMenuEx` re-enters the `WndProc`).
     static TRAY_CTX: RefCell<Option<Rc<TrayCtx>>> = const { RefCell::new(None) };
 }
 
