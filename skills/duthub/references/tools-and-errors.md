@@ -16,18 +16,22 @@
 
 Response additions in wait/screen modes: `mode`, `matched`, `matchedBy` (`"waitFor" | "waitRegex" | "timeout"`), `elapsedMs`, and `screen` (always in `"screen"` mode or on wait timeout).
 
-### `serial_exec` (`serialWrite`, plus `reset` when `triggerReset=true`)
+### `serial_exec` (`serialWrite`, plus `reset` / `power` / `relay` for the matching `reboot` trigger)
 | Field | Type | Notes |
 |---|---|---|
 | `dutId` | `string` (required) | Target DUT ID. |
-| `text` | `string` | Text/command to send immediately (≤4096 bytes). |
-| `keys` | `string[]` | Validated logical terminal keys sent as raw bytes (≤64 keys). Allowed: `enter`/`return`/`cr`, `tab`, `space`, `esc`/`escape`, `backspace`/`bs`, `up`, `down`, `left`, `right`, `home`, `end`, `ctrl+a`..`ctrl+z`. |
-| `triggerReset` | `boolean` | Bookmarks serial cursor before triggering relay `reset` so fast boot banners are never lost. |
-| `waitFor` | `string` | Substring to wait for before sending `send` / `keys` (e.g. `"Hit any key"`). |
+| `text` | `string` | Text/command to send immediately (≤4096 bytes). For `reboot: "soft"` it is the reboot command itself. |
+| `keys` | `string[]` | Logical keys sent as raw bytes (≤64 keys). Allowed: `enter`/`return`/`cr`, `tab`, `space`, `esc`/`escape`, `backspace`/`bs`, `up`, `down`, `left`, `right`, `home`, `end`, `ctrl+a`..`ctrl+z`, or any single printable ASCII character (`s`, `2`, case-sensitive). Different SoCs enter flashing mode on different keys. |
+| `reboot` | `string` | How to restart before `keys` are repeated: `soft` (send `rebootCommand` on the console), `reset` (relay reset), `powerCycle` (power relay for `offMs`), `recovery` / `maskrom` (hold that boot-strap relay channel through a reset). |
+| `triggerReset` | `boolean` | Shorthand for `reboot: "reset"`. Bookmarks the serial cursor before the reset so fast boot banners are never lost. |
+| `rebootCommand` | `string` | Command for `reboot: "soft"` (default `"reboot\r"`). |
+| `offMs` / `holdMs` | `number` | Power-off time for `powerCycle` / boot-strap hold time for `recovery`, `maskrom` (`200..=10000`, default `1500`). |
+| `keysRepeatMs` | `number` | With `reboot` and `keys`: send the key as soon as the trigger returns and again every 100 ms until `waitFor` matches or this budget is spent (`500..=10000`, default `3000`). |
+| `waitFor` | `string` | Device-output substring to wait for before sending `send` (e.g. `"=>"` for the U-Boot prompt). `[TX] ` lines are this side's own echo and never match. |
 | `send` | `string` | Payload sent after `waitFor` matches (defaults to `"\r"` if `keys` not set). |
 | `thenSend` | `string` | Follow-up command sent ~250ms after `send`. |
-| `expect` | `string` | Literal completion marker to wait for after sending. |
-| `expectRegex` | `string` | Bounded regex completion marker (≤256 chars). |
+| `expect` | `string` | Literal completion marker to wait for after sending (device output only). |
+| `expectRegex` | `string` | Bounded regex completion marker (≤256 chars, device output only). |
 | `settleMs` | `number` | Quiet-settle window (`200..=5000` ms): completes once output arrives and stays silent for `settleMs`. |
 | `stallTimeoutMs` | `number` | Zero-byte stall detection threshold (`200..=30000` ms, default `3000`). |
 | `timeoutMs` | `number` | Overall wait budget (`200..=30000` ms, default `5000`). |
@@ -35,7 +39,7 @@ Response additions in wait/screen modes: `mode`, `matched`, `matchedBy` (`"waitF
 | `requestId` | `string` | Idempotency key (`1..=128` printable ASCII chars). |
 | `leaseId` / `sessionName` / `waitMs` / `notifyOnBlocked` | lease controls | Reuse an acquired lease or wait in FIFO queue (`waitMs` default `5000`, max `60000`). |
 
-Response diagnostics: `matchedBy` (`"expect" | "expectRegex" | "settled" | "immediate" | "timeout"`), `bytesObserved`, `stalled`, `keysSent` (when `keys` used), `screenTail` (last 30 rendered lines whenever `matchedBy == "timeout"` or `stalled == true`), plus `output` and `lastSeq`.
+Response diagnostics: `rebootTriggered` (`"soft" | "reset" | "powerCycle" | "recovery" | "maskrom"`), `matchedBy` (`"expect" | "expectRegex" | "settled" | "immediate" | "timeout"`), `bytesObserved` (device bytes only), `stalled`, `keysSent` (when `keys` used), `keysRepeated` (when keys were repeated), `screenTail` (last 30 rendered lines whenever `matchedBy == "timeout"` or `stalled == true`), plus `output` and `lastSeq`.
 
 ### `log_export` (Read-Only, Plan-Allowed)
 | Field | Type | Notes |
@@ -58,6 +62,7 @@ Response: `segmentCount`, `totalRawBytes`, `exportBytes`, `sha256`, `snapshotAtU
 - **Streaming `PUT`**: `PUT /dut/{dutId}/image/{filename}` (`?overwrite=true` optional, `X-Content-SHA256: <64-hex>` optional). Requires `DutAction::Flash` grant; accepts `.img`, `.bin`, `.iso` up to 30 GiB; returns `201 Created` with `fileId` and `sha256`.
 - **Resumable tus 1.0.0 (`ztus` / `curl`)**: `OPTIONS|POST /dut/{dutId}/transfer` and `HEAD|PATCH|DELETE /dut/{dutId}/transfer/{uploadId}`. Requires `Tus-Resumable: 1.0.0`, `DutAction::Flash` grant, `Upload-Metadata: filename <base64>`, optional `Upload-Checksum: sha256 <hex|base64>`.
 - **Bulk log download**: `GET /dut/{dutId}/logs/export` (`?sinceSegmentId=&tailSegments=&stripAnsi=true&format=text|gzip`). Requires `DutAction::Read` grant; returns `X-Duthub-Segments`, `X-Duthub-Total-Bytes`, `X-Duthub-Sha256`.
+- **Workspace file download**: `GET /workspace/files/{path}` (virtual root `/`, forced Bearer + `DutAction::Read` on at least one configured DUT, Range-capable streaming, returns `X-Content-SHA256`). Complements `workspace_list` (`path`, `recursive`, `maxDepth`, `offset`, `limit`) and `workspace_read_text` (`path`, `offset`, `maxBytes`) plus `duthub://workspace/{path}` resource reads. Dot-entries (`.duthub`), traversal, symlinks/junctions, and unauthorized DUT folders are always hidden/rejected, and DUT-dedicated endpoints confine `/` strictly to that DUT's own folder.
 
 ### `dut_files` Six Standard Categories
 - `image` — firmware images (`image/*`, legacy `images/data/*`, and root `.img`/`.bin`/`.iso`)
@@ -77,16 +82,17 @@ Response: `segmentCount`, `totalRawBytes`, `exportBytes`, `sha256`, `snapshotAtU
 | `DUT_BUSY` (`holder` = GUI) | Desktop user actively typed (finite TTL) or explicitly took over control (auto-notifies desktop when `notifyOnBlocked != false`) | **Do not retry-loop.** Read-only tools still work. If `remaining_secs` is set, wait briefly or pass `waitMs`; if held indefinitely, call `notify_user` to ask the operator to release control (or launch `duthub.exe --release-gui-lease`). |
 | `DUT_BUSY` (`holder` = Agent) | Another Agent holds lease (`sessionName`, `occupiedSecs`, `queueLen` returned in error `data`) | Increase `waitMs` (up to `60000`, or `120000` for `acquire_lease`) to queue in FIFO order; if `occupiedSecs` looks stuck, call `notify_user`. |
 | `SESSION_NAME_REQUIRED` | `acquire_lease` called without valid `sessionName` | Retry with a concise descriptive `sessionName` (e.g. `"ci-flash-rk3576"`). |
-| `INVALID_KEY` | Unknown logical key in `serial_exec.keys` (zero bytes sent) | Fix the key name to the allowed list (`ctrl+c`, `esc`, `enter`, `up`, etc.) and retry. |
+| `INVALID_KEY` | Unknown logical key in `serial_exec.keys` (zero bytes sent) | Fix the key name to the allowed list (`ctrl+c`, `esc`, `enter`, `up`, etc.) or a single printable ASCII character, and retry. |
+| `INVALID_REBOOT` | `triggerReset: true` combined with a `reboot` other than `reset` | Pass either `triggerReset: true` or `reboot` (`"reset"`, `"powerCycle"`, …), not a different trigger together with `triggerReset`. |
 | `INVALID_REGEX` | Malformed or oversized regex in `waitRegex` / `expectRegex` | Simplify pattern (≤256 chars) and retry. |
 | `DUT_PROTECTED` | Active protected operation (e.g. `flash_update`) | Wait and poll `dut_status` until `dutState == "ready"`. Note: uploading a **different** image filename is allowed concurrently while flashing. |
 | `FILE_IN_USE` (`409`) | Attempted to upload/overwrite the exact image file currently being flashed (`activeFlashFile`) | Upload under a different filename to run concurrently, or wait until `flash_update` completes. |
 | `UPLOAD_IN_PROGRESS` (`409` / MCP) | Same `(dutId, filename)` already has an active upload, or `flash_update` targeted an image still being uploaded | Wait for the active upload to finish before flashing or re-uploading that filename (different filenames can run concurrently). |
-| `MANUAL_CONTROL` | Human Manual Takeover is enabled | Stop all write/control calls; wait until operator turns off Manual Takeover. |
+| `MANUAL_CONTROL` | Human Manual Takeover is enabled | Stop all write/control calls (relay, power, serial input, ADB, flash, upload). Reading the console, screenshots and recording keep working. Wait until the operator turns off Manual Takeover. |
 | `NEEDS_INSPECTION` | Hardware fault locked the DUT | Call `notify_user` summarizing the failure and wait for operator clearance. |
 | `INVALID_FILE_ID` / `IMAGE_NOT_FOUND` | Bad image filename/path or image not staged inside the DUT folder | Pass a plain filename or `image/<name>` (`.img`/`.bin`/`.iso`) from `dut_files(category="image")`; if absent, upload via `PUT /dut/{dutId}/image/{filename}` (`curl -T`) or tus 1.0.0 `/dut/{dutId}/transfer` (`ztus`). |
 | `DUT_DIR_OWNED_BY_ANOTHER` (`data.directory`, `data.ownerDutId`, `data.humanNotified`) | The folder named after the DUT carries the owner marker of another DUT: a removed one (`humanNotified: true`, the operator got a desktop decision alert) or a configured DUT with the same name | **Do not retry.** Wait for the operator to take the folder over, or ask them to rename the DUT that owns it. `agent_feedback` still succeeds and reports `stored: "workspace"`. |
-| `PLAN_MODE_ONLY` / `UNAUTHORIZED` | Credential lacks required DUT/action grant | Do not brute-force retries; inspect `dut_status.capabilities`, report the missing permission (`serialWrite`/`flash`/`adb`/etc.), or ask the administrator to grant it. |
+| `PLAN_MODE_ONLY` / `UNAUTHORIZED` | Credential lacks the required DUT/action grant. A `reboot` trigger needs the grant of the channel it drives on top of `serialWrite` (`reset`, `power` or `relay`). | Do not brute-force retries. Inspect `dut_status.capabilities`. The token of a DUT's dedicated endpoint holds every action for that DUT, so switch to it, or ask the operator to tick the action for this credential under `Settings → MCP → Credentials`. |
 | `REQUEST_ID_CONFLICT` | Same `requestId` reused with a different payload | Generate a fresh `requestId` for the new payload. |
 
 ---
@@ -95,10 +101,10 @@ Response: `segmentCount`, `totalRawBytes`, `exportBytes`, `sha256`, `snapshotAtU
 
 | HTTP Status | Typical Cause | Resolution |
 |---|---|---|
-| `401 Unauthorized` | Missing/invalid/disabled Bearer token, wrong listener port, or `agentAccess.enabled == false` | Verify `Authorization: Bearer <TOKEN>`, listener port, and that Agent Access is enabled in `duthub.exe`. |
+| `401 Unauthorized` | Missing/invalid/disabled Bearer token, or wrong listener port | Verify `Authorization: Bearer <TOKEN>` and the listener port. If nothing listens at all, the MCP master switch (`Settings → MCP`) is off: it stops every endpoint, DUT-dedicated ones included. |
 | `403 Forbidden: Host header is not allowed` | Request `Host` is not loopback, detected host LAN IP/hostname (when `lanAccess` is enabled), or listed in `agentAccess.allowedHosts` | Enable `lanAccess` for LAN IPs, or add custom hostnames/reverse-proxy authorities to `agentAccess.allowedHosts` in `.duthub/settings.json` and restart `duthub.exe`. |
 | `403 Forbidden: Origin header is not allowed` | Client sent a browser `Origin` header | Omit `Origin` from CLI/agent HTTP requests (duthub rejects browser cross-origin requests by design). |
-| `403 Forbidden (UNAUTHORIZED)` on upload/export | Valid token lacks `flash` (for upload) or `read` (for log export), or targets a different DUT on a DUT-scoped listener | Check `dut_status.capabilities`; ask the operator to grant the required permission instead of retrying. |
+| `403 Forbidden (UNAUTHORIZED)` on upload/export | Valid token lacks `flash` (for upload) or `read` (for log export), or targets a different DUT on a DUT-scoped listener | Check `dut_status.capabilities`; ask the operator to tick the action for this credential under `Settings → MCP → Credentials` instead of retrying. |
 | `409 Conflict` on upload | Image already exists without `?overwrite=true`, tus `Upload-Offset` mismatch, or DUT is in `manual_takeover`/`flashing`/`needs_inspection` | For `PUT`, use a new filename or `?overwrite=true`; for tus, query `HEAD` for the server's `Upload-Offset`; for DUT lock states, wait or call `notify_user`. |
 | `422` / `460` on upload | Uploaded bytes did not match declared `X-Content-SHA256` / `Upload-Checksum` | Re-compute SHA-256 and re-upload cleanly (the corrupt temp file was discarded automatically). |
 | `429 Too Many Requests` | Repeated failed Bearer attempts from this source IP | Stop probing; wait for `Retry-After` (60s) and fix the token before retrying. |

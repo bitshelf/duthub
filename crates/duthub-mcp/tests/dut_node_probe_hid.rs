@@ -361,8 +361,8 @@ async fn call_tool(
 }
 
 #[tokio::test]
-async fn plan_tool_surface_stays_at_eleven_tools() {
-    assert_eq!(PLAN_TOOL_NAMES.len(), 11);
+async fn plan_tool_surface_stays_at_expected_count() {
+    assert_eq!(PLAN_TOOL_NAMES.len(), 13);
 }
 
 #[tokio::test]

@@ -919,7 +919,7 @@ pub fn lookup_file_hash(
     (entry.bytes == bytes && entry.mtime_unix_ms == mtime_unix_ms).then(|| entry.sha256.clone())
 }
 
-fn public_filename(filename: &str) -> bool {
+pub(crate) fn public_filename(filename: &str) -> bool {
     !filename.is_empty()
         && !filename.starts_with('.')
         && !filename.ends_with([' ', '.'])

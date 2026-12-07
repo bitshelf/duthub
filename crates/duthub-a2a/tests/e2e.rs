@@ -94,10 +94,12 @@ impl McpState for StubState {
                 LogLineDto {
                     seq: 1,
                     text: "kernel boot".to_owned(),
+                    is_tx: false,
                 },
                 LogLineDto {
                     seq: 2,
                     text: "login:".to_owned(),
+                    is_tx: false,
                 },
             ],
         })

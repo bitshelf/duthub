@@ -1,7 +1,7 @@
 {
   "mcpBlockedUnauthorizedTitle": "需要人工介入：Agent 权限不足",
-  "mcpBlockedUnauthorizedDetail": "Agent「{requester}」无法在 {dut} 上执行「{action}」：缺少对应的 DUT 授权。如需允许，请在「连接管理 → MCP 服务」中开启该权限。",
-  "mcpBlockedUnauthorizedAction": "在「连接管理 → MCP 服务」中授予所需的 DUT 权限，或使用具备该权限的凭据。",
+  "mcpBlockedUnauthorizedDetail": "Agent「{requester}」无法在 {dut} 上执行「{action}」：当前凭据缺少对应的 DUT 授权。如需允许，请在「设置 → MCP → 凭据」中勾选。",
+  "mcpBlockedUnauthorizedAction": "在「设置 → MCP → 凭据」中为该凭据勾选所需动作，或改用该 DUT 专用端点的 Token（端点开启期间拥有本 DUT 的全部动作）。",
   "mcpBlockedManualTakeoverTitle": "需要人工介入：已开启人工接管",
   "mcpBlockedManualTakeoverDetail": "Agent「{requester}」无法在 {dut} 上执行「{action}」：当前处于人工接管模式。准备恢复 Agent 控制时请点击「解除人工接管」。",
   "mcpBlockedManualTakeoverAction": "等待操作员在 duthub 中解除人工接管。",

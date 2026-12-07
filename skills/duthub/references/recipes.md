@@ -109,22 +109,39 @@ Pass `sinceSeq` from your previous `serial_read` / `serial_exec` `lastSeq`:
 }
 ```
 
-## 6. Millisecond U-Boot Intercept to Enter Rockchip Loader
+## 6. Relay Reset + U-Boot Intercept to Enter Rockchip Loader
 
-When only a `reset` relay is wired (check `dut_status.bootModes`):
+When only a `reset` relay is wired (check `dut_status.bootModes`), press the key
+**through** the reset instead of waiting for the banner: many boards count down
+in zero seconds (`Hit key to stop autoboot('CTRL+C'):  0`), so a wait-then-press
+always arrives too late. `keys` is sent the moment the reset returns and repeated
+every 100 ms until `waitFor` matches or `keysRepeatMs` runs out:
 
 ```json
 // Tool: serial_exec
 {
   "dutId": "<id>",
   "triggerReset": true,
-  "waitFor": "Hit any key",
-  "send": "\r",
+  "keys": ["ctrl+c"],
+  "waitFor": "=>",
   "thenSend": "rockusb 0 mmc 0\r",
   "expect": "rockusb",
-  "timeoutMs": 15000
+  "keysRepeatMs": 3000,
+  "timeoutMs": 20000
 }
 ```
+
+- `waitFor` / `expect` match **device output only**. Lines starting with
+  `[TX] ` in the stream are this side's own echo of what was sent; they appear in
+  `output` so a silent device still shows the send, but never satisfy a match.
+- Raise `keysRepeatMs` (up to 10000) if the board takes long to print its
+  banner; lower it if the repeated Ctrl+C would interrupt something later.
+- Confirm with `dut_control(action="flash_list")`: `inLoader == true`.
+- If the board is already in Linux with a shell on the serial console,
+  `serial_exec(text="reboot loader\r")` needs no reset.
+
+What the agent types is visible to the operator: every agent line write shows up
+in the duthub terminal as a `[TX] <text>` line ahead of the device's own echo.
 
 ## 7. Image Upload + Multi-Step Exclusive Lease + Safe Firmware Flash (8 Steps)
 
@@ -134,7 +151,7 @@ When only a `reset` relay is wired (check `dut_status.bootModes`):
 {"dutId": "<id>", "category": "image"}
 ```
 2. If the image is not staged yet, upload it to the **same MCP HTTP port** (requires `flash` grant):
-   - **Option A — Streaming `PUT` (`curl`, single command, supports 5GB+ files)**:
+   - **Option A — Streaming `PUT` (`curl`, single command, works on any Linux agent, supports 5GB+ files — use this unless you already have `ztus`)**:
      ```bash
      SHA=$(sha256sum update.img | awk '{print $1}')
      NO_PROXY=<LAN-IP> curl -fS -T update.img \
@@ -143,7 +160,7 @@ When only a `reset` relay is wired (check `dut_status.bootModes`):
        'http://<LAN-IP>:<PORT>/dut/<id>/image/update.img'
      ```
      *(Append `?overwrite=true` to intentionally replace an existing image of the same name.)*
-   - **Option B — Resumable high-speed tus 1.0.0 (`ztus`, HTTP/2 `h2c` with large tuned windows & automatic resume — recommended for multi-GB images)**:
+   - **Option B — Optional resumable upload (tus 1.0.0, automatic resume) when the link is unreliable or the image is multi-GB. Any tus 1.0.0 client works; `ztus` is one such client but is not shipped with duthub, so a stock Linux agent should use Option A**:
      ```bash
      mkdir -p .duthub/logs/<id>
      NO_PROXY=<LAN-IP> ztus upload update.img \
@@ -162,7 +179,10 @@ When only a `reset` relay is wired (check `dut_status.bootModes`):
   "waitMs": 15000
 }
 ```
-4. Enter Loader (`adb_exec(op="reboot_loader")`, `enter_loader`, or U-Boot recipe), confirm `inLoader == true`, then flash (set HTTP client timeout ≥ 300s):
+4. Enter Loader, confirm `inLoader == true`, then flash (set HTTP client timeout ≥ 300s). Pick the path from `dut_status.bootModes`:
+   - `canEnterLoaderByHardware == true` → `dut_control(action="enter_loader", leaseId)`.
+   - `canEnterLoaderByAdb == true` → **first** call `adb_list_devices` and only use `adb_exec(op="reboot_loader", leaseId)` if this DUT's serial is listed with state `device`. The flag reflects configuration, not presence; an unlisted or `unauthorized` device makes the call fail.
+   - otherwise → the relay-reset + U-Boot recipe in section 6.
 ```json
 // Tool: dut_control
 {"dutId": "<id>", "action": "flash_list", "leaseId": "<leaseId>"}

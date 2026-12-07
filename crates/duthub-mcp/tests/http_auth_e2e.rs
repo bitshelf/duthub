@@ -633,7 +633,6 @@ async fn http_auth_off_rejects_without_bearer() {
 async fn stateless_http_discovery_and_tools_use_json_and_require_bearer() {
     use serde_json::{Value, json};
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let (ctx, token) = access_ctx(true, Duration::from_secs(120));
     let state = RecordingState::new(ctx.lease.clone());
     let router = duthub_mcp::transport::http_router(state.clone(), Some(Arc::new(ctx)));
@@ -719,7 +718,6 @@ async fn valid_bearer_reads_only_its_dut_and_cannot_dispatch_writes() {
         StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
     };
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let (ctx, token) = access_ctx(true, Duration::from_secs(120));
     let root = tempfile::tempdir().unwrap();
     let mut state = RecordingState::new(ctx.lease.clone());
@@ -907,7 +905,6 @@ async fn stdio_bridge_uses_the_upstream_bearer() {
 
 #[tokio::test]
 async fn loopback_listener_rejects_untrusted_browser_origins() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let (ctx, token) = access_ctx(true, Duration::from_secs(120));
     let router = duthub_mcp::transport::http_router(
         RecordingState::new(ctx.lease.clone()),
@@ -1024,7 +1021,6 @@ async fn dut_bound_listener_http_scope_and_default_dut() {
     };
     use std::io::Write;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let token = duthub_core::agent_access::generate_token();
     let auth = AgentAccessRuntime::from_settings(AgentAccessSettings {
         enabled: true,
@@ -1151,7 +1147,6 @@ async fn skill_export_requires_a_read_grant_over_http() {
         StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
     };
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let denied_token = duthub_core::agent_access::generate_token();
     let allowed_token = duthub_core::agent_access::generate_token();
     let auth = AgentAccessRuntime::from_settings(AgentAccessSettings {

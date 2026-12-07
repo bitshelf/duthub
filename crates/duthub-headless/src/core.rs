@@ -539,8 +539,9 @@ impl DaemonCore {
             shut_down: AtomicBool::new(false),
         });
 
-        // Ensure every enabled DUT has a dedicated MCP listener and read-only
-        // Bearer credential before subsystems bind sockets or expose snapshots.
+        // Ensure every enabled DUT has a dedicated MCP listener and its
+        // daemon-owned Bearer credential before subsystems bind sockets or
+        // expose snapshots.
         core.ensure_dut_mcp_endpoints(&duts);
         let settings = core.config.settings();
 
@@ -1994,8 +1995,12 @@ impl DaemonCore {
         });
     }
 
-    /// Ensure every enabled DUT has a non-conflicting dedicated MCP listener and a
-    /// read-only Bearer credential (`DutAction::Read`). Returns `true` when settings changed.
+    /// Ensure every enabled DUT has a non-conflicting dedicated MCP listener and
+    /// a daemon-owned Bearer credential holding every action for that DUT
+    /// (`DutAction::DEDICATED_ENDPOINT_ACTIONS`). Credentials the daemon created
+    /// earlier are realigned to that grant, so an endpoint enabled under an
+    /// older policy follows the switch again; operator-authored credentials on
+    /// the same listener are left alone. Returns `true` when settings changed.
     pub fn ensure_dut_mcp_endpoints(&self, duts: &DutsFile) -> bool {
         let mut changed = false;
         let updated = self.config.update_settings_internal(|settings| {
@@ -2046,6 +2051,7 @@ impl DaemonCore {
                     id
                 };
 
+                let full_grant = DutGrant::dut_endpoint(&dut.id);
                 if let Some(cred) = settings
                     .agent_access
                     .agents
@@ -2056,17 +2062,29 @@ impl DaemonCore {
                         cred.token = generate_token();
                         mutated = true;
                     }
+                    // The switch is the only definition of this credential's
+                    // reach, so a daemon-owned credential drifts back to it.
+                    let aligned = cred.grants.len() == 1 && cred.grants[0] == full_grant;
+                    if cred
+                        .id
+                        .starts_with(DutAction::DUT_ENDPOINT_CREDENTIAL_PREFIX)
+                        && !aligned
+                    {
+                        cred.grants = vec![full_grant];
+                        mutated = true;
+                    }
                 } else {
                     settings.agent_access.agents.push(AgentCredential {
-                        id: format!("cred-dut-{}", uuid::Uuid::new_v4()),
+                        id: format!(
+                            "{}{}",
+                            DutAction::DUT_ENDPOINT_CREDENTIAL_PREFIX,
+                            uuid::Uuid::new_v4()
+                        ),
                         listener_id: Some(listener_id),
                         agent_name: format!("{} MCP", dut.name),
                         token: generate_token(),
                         enabled: true,
-                        grants: vec![DutGrant {
-                            dut_id: dut.id.clone(),
-                            actions: vec![DutAction::Read],
-                        }],
+                        grants: vec![full_grant],
                     });
                     mutated = true;
                 }
@@ -2375,12 +2393,10 @@ mod tests {
         core.shutdown();
     }
 
-    #[test]
-    fn upsert_dut_provisions_unique_mcp_listener_and_token() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let core = DaemonCore::start(test_options(tmp.path())).expect("start core");
-
-        let make_dut = |id: &str, name: &str, a2a_port: u16| DutConfig {
+    /// A serial-only DUT for endpoint provisioning tests. A nonzero `a2a_port`
+    /// reserves that port so MCP listener allocation has to skip it.
+    fn provisioning_dut(id: &str, name: &str, a2a_port: u16) -> DutConfig {
+        DutConfig {
             id: id.into(),
             name: name.into(),
             serial: SerialConfig {
@@ -2405,14 +2421,20 @@ mod tests {
             heartbeat: duthub_core::heartbeat::HeartbeatConfig::default(),
             openocd: OpenOcdConfig::default(),
             hid: HidConfig::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn upsert_dut_provisions_unique_mcp_listener_and_token() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let core = DaemonCore::start(test_options(tmp.path())).expect("start core");
 
         let rev = core.config().revisions().duts;
         // Reserve 8798 as an enabled A2A port so the DUT MCP listener skips both 8797 and 8798.
-        core.upsert_dut(make_dut("dut-1", "Board One", 8798), Some(rev))
+        core.upsert_dut(provisioning_dut("dut-1", "Board One", 8798), Some(rev))
             .expect("upsert dut-1");
         let rev2 = core.config().revisions().duts;
-        core.upsert_dut(make_dut("dut-2", "Board Two", 0), Some(rev2))
+        core.upsert_dut(provisioning_dut("dut-2", "Board Two", 0), Some(rev2))
             .expect("upsert dut-2");
 
         let settings = core.config().settings();
@@ -2441,7 +2463,87 @@ mod tests {
         assert!(c1.token.starts_with("dth-"));
         assert!(c2.token.starts_with("dth-"));
         assert_ne!(c1.token, c2.token);
-        assert_eq!(c1.grants[0].actions, vec![DutAction::Read]);
+        assert_eq!(c1.grants, vec![DutGrant::dut_endpoint("dut-1")]);
+        assert_eq!(c2.grants, vec![DutGrant::dut_endpoint("dut-2")]);
+        assert!(c1.grants[0].actions.contains(&DutAction::Reset));
+        assert!(c1.grants[0].actions.contains(&DutAction::SerialWrite));
+
+        core.shutdown();
+    }
+
+    /// A daemon-owned endpoint credential follows the switch back to the full
+    /// grant. A credential carrying another id on the same listener belongs to
+    /// the operator and keeps the grants it was given.
+    #[test]
+    fn dut_endpoint_credentials_realign_to_the_full_grant() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let core = DaemonCore::start(test_options(tmp.path())).expect("start core");
+        let rev = core.config().revisions().duts;
+        core.upsert_dut(provisioning_dut("dut-1", "Board One", 0), Some(rev))
+            .expect("upsert dut-1");
+        let rev2 = core.config().revisions().duts;
+        core.upsert_dut(provisioning_dut("dut-2", "Board Two", 0), Some(rev2))
+            .expect("upsert dut-2");
+
+        // Age both endpoint credentials to the read-only grant an older build
+        // wrote, and hand the second one an operator-chosen id.
+        core.config()
+            .update_settings_internal(|settings| {
+                for (dut_id, id) in [("dut-1", None), ("dut-2", Some("cred-custom"))] {
+                    let listener_id = settings
+                        .agent_access
+                        .listener_for_dut(dut_id)
+                        .expect("listener")
+                        .id
+                        .clone();
+                    let cred = settings
+                        .agent_access
+                        .agents
+                        .iter_mut()
+                        .find(|c| c.listener_id.as_deref() == Some(listener_id.as_str()))
+                        .expect("endpoint credential");
+                    cred.grants = vec![DutGrant {
+                        dut_id: dut_id.into(),
+                        actions: vec![DutAction::Read],
+                    }];
+                    if let Some(id) = id {
+                        cred.id = id.into();
+                    }
+                }
+                true
+            })
+            .expect("age endpoint credentials");
+
+        let duts = core.config().duts();
+        assert!(
+            core.ensure_dut_mcp_endpoints(&duts),
+            "the daemon-owned credential must be realigned"
+        );
+        let settings = core.config().settings();
+        for (dut_id, expected) in [
+            ("dut-1", DutGrant::dut_endpoint("dut-1")),
+            (
+                "dut-2",
+                DutGrant {
+                    dut_id: "dut-2".into(),
+                    actions: vec![DutAction::Read],
+                },
+            ),
+        ] {
+            let listener = settings
+                .agent_access
+                .listener_for_dut(dut_id)
+                .expect("listener");
+            let cred = settings
+                .agent_access
+                .credential_for_listener(&listener.id)
+                .expect("endpoint credential");
+            assert_eq!(cred.grants, vec![expected], "grants of {dut_id}");
+        }
+        assert!(
+            !core.ensure_dut_mcp_endpoints(&duts),
+            "an aligned endpoint leaves settings untouched"
+        );
 
         core.shutdown();
     }

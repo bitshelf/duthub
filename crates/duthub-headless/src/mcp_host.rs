@@ -607,9 +607,11 @@ impl McpState for RuntimeMcpState {
         let lines: Vec<LogLineDto> = envelopes
             .iter()
             .filter_map(|e| match &e.event {
-                duthub_core::UiEvent::SerialChunk { text, .. } => Some(LogLineDto {
+                duthub_core::UiEvent::SerialChunk { text, style } => Some(LogLineDto {
                     seq: e.seq,
                     text: text.clone(),
+                    is_tx: matches!(style, duthub_core::ChunkStyle::Good)
+                        && text.starts_with("[TX] "),
                 }),
                 _ => None,
             })
@@ -1471,7 +1473,12 @@ impl McpRuntimeHandles {
         loopback_only: &std::collections::BTreeSet<String>,
         lan_enabled: bool,
     ) {
+        // Dedicated endpoints hold a token with every action for their DUT, so
+        // they follow the global auth switch: while authentication is off
+        // nothing is desired here and every running endpoint is stopped.
+        let auth_enabled = access.is_some_and(|ctx| ctx.auth.settings().enabled);
         let desired: HashMap<_, _> = desired
+            .filter(|_| auth_enabled)
             .filter_map(|listener| {
                 Some((
                     listener.id.as_str(),
@@ -1501,12 +1508,15 @@ impl McpRuntimeHandles {
                 let _ = handle.shutdown_and_join_with_timeout(Duration::from_millis(500));
             }
         }
-        // Dedicated DUT listeners authenticate with their own read-only tokens
-        // and run regardless of the global auth switch. The access context is
-        // still required because it carries the lease/audit authority.
+        // The access context carries the lease/audit authority and the grants
+        // the token holds, so no dedicated endpoint can serve without it.
         let Some(access) = access else {
             return;
         };
+        if !auth_enabled {
+            tracing::info!("MCP authentication is disabled; dedicated DUT endpoints are stopped");
+            return;
+        }
         for (id, (dut, port, lan)) in desired {
             if self.dedicated.contains_key(id) {
                 continue;
@@ -1794,6 +1804,7 @@ pub fn spawn_mcp_runtime(
 #[cfg(test)]
 mod tests {
     use super::NotifyRateLimiter;
+    use duthub_core::AgentAccessRuntime;
 
     #[test]
     fn dedicated_endpoints_stop_and_resume_independently() {
@@ -1853,8 +1864,11 @@ mod tests {
         handles.shutdown();
     }
 
+    /// The auth switch is the master switch of the dedicated endpoints too:
+    /// a token there holds every action for its DUT, so an endpoint must stop
+    /// while authentication is off and come back once it is on again.
     #[test]
-    fn dedicated_endpoints_run_while_global_auth_is_off() {
+    fn dedicated_endpoints_stop_while_global_auth_is_off() {
         use duthub_core::agent_access::{AgentAccessSettings, AgentListener};
         use duthub_mcp::{auth_http::AccessContext, snapshot::SnapshotState, state::McpState};
         use std::net::TcpStream;
@@ -1864,28 +1878,61 @@ mod tests {
             dut_id: Some("dut-a".into()),
             port: 0,
         };
-        let access = Arc::new(AccessContext::new(
-            duthub_core::AgentAccessRuntime::from_settings(AgentAccessSettings {
-                enabled: false,
+        let settings = |enabled: bool| {
+            AgentAccessRuntime::from_settings(AgentAccessSettings {
+                enabled,
                 listeners: vec![listener.clone()],
                 ..Default::default()
-            }),
-            Arc::new(duthub_core::lease::ControlLeaseManager::new(None)),
-            duthub_core::audit::AuditSink::memory(),
-        ));
+            })
+        };
+        let lease = || Arc::new(duthub_core::lease::ControlLeaseManager::new(None));
+        let audit = || duthub_core::audit::AuditSink::memory();
+        let auth_off = Arc::new(AccessContext::new(settings(false), lease(), audit()));
+        let auth_on = Arc::new(AccessContext::new(settings(true), lease(), audit()));
         let state: Arc<dyn McpState> = Arc::new(SnapshotState::empty());
         let mut handles = super::McpRuntimeHandles::default();
         let loopback = std::collections::BTreeSet::from(["dut-a".to_owned()]);
+
         handles.sync_dedicated(
-            [listener].iter(),
+            [listener.clone()].iter(),
             &state,
             None,
-            Some(&access),
+            Some(&auth_off),
+            &loopback,
+            true,
+        );
+        assert!(
+            handles.dedicated.is_empty(),
+            "no dedicated endpoint may listen while authentication is off"
+        );
+
+        handles.sync_dedicated(
+            [listener.clone()].iter(),
+            &state,
+            None,
+            Some(&auth_on),
             &loopback,
             true,
         );
         let endpoint = handles.dedicated["dut-a"].1.endpoint;
-        drop(TcpStream::connect(endpoint).unwrap());
+        drop(TcpStream::connect(endpoint).expect("endpoint answers once auth is on"));
+
+        // Toggling authentication off live stops the running endpoint and
+        // frees its port.
+        handles.sync_dedicated(
+            [listener].iter(),
+            &state,
+            None,
+            Some(&auth_off),
+            &loopback,
+            true,
+        );
+        assert!(handles.dedicated.is_empty());
+        assert!(handles.dedicated_binds.is_empty());
+        assert!(
+            std::net::TcpListener::bind(endpoint).is_ok(),
+            "the endpoint must release its port when authentication goes off"
+        );
         handles.shutdown();
     }
 
