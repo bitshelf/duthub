@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Context, Div, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, Render, RenderImage, Stateful, StatefulInteractiveElement, Styled, StyledImage,
-    WeakEntity, Window, WindowControlArea, WindowKind, WindowOptions, div, img, open_window, px,
-    rgba, size,
+    ParentElement, Render, RenderImage, Rgba, Stateful, StatefulInteractiveElement, Styled,
+    StyledImage, WeakEntity, Window, WindowControlArea, WindowKind, WindowOptions, div, img,
+    open_window, px, size,
 };
 
 use crate::capture_ui::{MonitorAction, MonitorEvent, MonitorPlacement, next};
@@ -387,16 +387,22 @@ const CONTROL_BUTTON: f32 = 26.;
 const CONTROL_GAP: f32 = 2.;
 const CONTROL_COUNT: f32 = 4.;
 
-fn float_icon_button(id: &'static str, icon_name: &'static str, active: bool) -> Stateful<Div> {
-    let icon_color = if active {
-        rgba(0x56_CB_B9_FF)
-    } else {
-        rgba(0xFF_FF_FF_FF)
-    };
+fn float_icon_button(
+    id: &'static str,
+    icon_name: &'static str,
+    active: bool,
+    p: &Palette,
+) -> Stateful<Div> {
+    let icon_color = if active { p.accent } else { p.text };
     let active_bg = if active {
-        rgba(0x56_CB_B9_26)
+        p.accent_weak
     } else {
-        rgba(0x00_00_00_00)
+        Rgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        }
     };
     div()
         .id(id)
@@ -408,13 +414,20 @@ fn float_icon_button(id: &'static str, icon_name: &'static str, active: bool) ->
         .rounded(px(6.))
         .bg(active_bg)
         .cursor_pointer()
-        .hover(|style| style.bg(rgba(0xFF_FF_FF_2E)))
+        .hover(|style| style.bg(p.hover))
         .child(icon(icon_name).size(px(15.)).text_color(icon_color))
 }
 
 impl Render for FloatMonitor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.p;
+        let p = self
+            .workbench
+            .upgrade()
+            .map_or(self.p, |wb| wb.read(cx).palette());
+        let hud_bg = Rgba {
+            a: 0.88,
+            ..p.surface
+        };
         let fullscreen_icon = if window.is_fullscreen() {
             "shrink"
         } else {
@@ -435,19 +448,21 @@ impl Render for FloatMonitor {
             .gap(px(CONTROL_GAP))
             .p(px(CONTROL_PAD))
             .rounded(px(8.))
-            .bg(rgba(0x00_00_00_99))
+            .bg(hud_bg)
+            .border_1()
+            .border_color(p.border)
             .opacity(0.0)
             .group_hover("float-monitor", |style| style.opacity(1.0))
             .child(
-                float_icon_button("float-topmost", "pin", self.topmost)
+                float_icon_button("float-topmost", "pin", self.topmost, p)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_topmost(window, cx))),
             )
             .child(
-                float_icon_button("float-redock", "panel-right", false)
+                float_icon_button("float-redock", "panel-right", false, p)
                     .on_click(cx.listener(|this, _, window, cx| this.redock(window, cx))),
             )
             .child(
-                float_icon_button("float-fullscreen", fullscreen_icon, false).on_click(
+                float_icon_button("float-fullscreen", fullscreen_icon, false, p).on_click(
                     cx.listener(|_, _, window, cx| {
                         window.toggle_fullscreen();
                         cx.notify();
@@ -455,7 +470,7 @@ impl Render for FloatMonitor {
                 ),
             )
             .child(
-                float_icon_button("float-close", "x", false)
+                float_icon_button("float-close", "x", false, p)
                     .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
             );
 
@@ -496,7 +511,9 @@ impl Render for FloatMonitor {
                 .bottom(px(DRAG_EDGE))
                 .p(px(6.))
                 .rounded(px(4.))
-                .bg(rgba(0x00_00_00_CC))
+                .bg(hud_bg)
+                .border_1()
+                .border_color(p.border)
                 .text_size(px(11.))
                 .text_color(if notice.is_fatal() { p.red } else { p.warn })
                 .child(notice.text())

@@ -13,9 +13,9 @@ use crate::i18n;
 use crate::icons::icon;
 use crate::inputs::{In, MediaField};
 use crate::pages::{
-    render_agent_settings, render_flash_tools, render_relay_boards, render_serial_settings,
-    render_settings, render_tool_downloads, render_usb_debug, setting_row, settings_panel,
-    tool_install_controls,
+    render_agent_settings, render_flash_tools, render_mcp_settings, render_relay_boards,
+    render_serial_settings, render_settings, render_tool_downloads, render_usb_debug, setting_row,
+    settings_panel, tool_install_controls,
 };
 use crate::remote_ui::{AuthKindChoice, HostFormDraft, auth_badge, shell_badge};
 use crate::settings_search;
@@ -26,6 +26,7 @@ use crate::workbench::Workbench;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsPage {
     Agent,
+    Mcp,
     Flash,
     UsbDebug,
     Relay,
@@ -48,6 +49,7 @@ pub fn render_settings_overlay(
     let query = w.settings_search.trim().to_owned();
     let nav_items: &[(&'static str, SettingsPage)] = &[
         ("nav-agent", SettingsPage::Agent),
+        ("nav-mcp", SettingsPage::Mcp),
         ("nav-flash", SettingsPage::Flash),
         ("nav-usb", SettingsPage::UsbDebug),
         ("nav-relay", SettingsPage::Relay),
@@ -201,6 +203,7 @@ pub fn render_settings_overlay(
     let target_info = w.core.target();
     let content = match page {
         SettingsPage::Agent => render_agent_settings(w, p, window, cx).into_any_element(),
+        SettingsPage::Mcp => render_mcp_settings(w, p, window, cx).into_any_element(),
         SettingsPage::Flash => render_flash_tools(w, p, cx).into_any_element(),
         SettingsPage::UsbDebug => render_usb_debug(w, p, window, cx).into_any_element(),
         SettingsPage::Relay => render_relay_boards(w, p, window, cx).into_any_element(),
@@ -927,5 +930,99 @@ fn render_about_page(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Wo
                 .text_xs()
                 .text_color(p.text)
                 .child(details),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .child(i18n::label("aboutThirdPartyLicenses")),
+                )
+                .child(
+                    div()
+                        .id("about-licenses")
+                        .rounded(px(8.0))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.border)
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        // The complete notice texts stay embedded in the executable and expand on demand.
+                        .children(crate::licenses::BUNDLED_LICENSES.iter().enumerate().map(
+                            |(idx, entry)| {
+                                let expanded = w.settings_ui.expanded_license == Some(idx);
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .when(idx > 0, |d| d.border_t_1().border_color(p.line))
+                                    .child(
+                                        div()
+                                            .id(("about-license", idx))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .px(px(12.0))
+                                            .py(px(8.0))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(p.hover))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.settings_ui.toggle_license(idx);
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        icon(if expanded {
+                                                            "chevron-down"
+                                                        } else {
+                                                            "chevron-right"
+                                                        })
+                                                        .size(px(13.0))
+                                                        .text_color(p.muted),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.text)
+                                                            .child(entry.component),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .child(entry.license),
+                                            ),
+                                    )
+                                    .when(expanded, |d| {
+                                        d.child(
+                                            div()
+                                                .id(("about-license-text", idx))
+                                                .min_h(px(0.0))
+                                                .max_h(px(220.0))
+                                                .overflow_y_scroll()
+                                                .px(px(12.0))
+                                                .py(px(10.0))
+                                                .border_t_1()
+                                                .border_color(p.line)
+                                                .font_family(MONO_FONT)
+                                                .text_xs()
+                                                .text_color(p.muted)
+                                                .child(entry.text),
+                                        )
+                                    })
+                            },
+                        )),
+                ),
         )
 }

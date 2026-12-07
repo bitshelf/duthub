@@ -179,8 +179,8 @@ impl Workbench {
             focus,
             focus_pending: true,
             frames,
-            theme_mode: ThemeMode::Dark,
-            applied_theme_mode: None,
+            theme_mode: ThemeMode::default(),
+            applied_theme_mode: Some(ThemeMode::default()),
             lang: Lang::current(),
             settings: duthub_core::store::default_settings(),
             settings_revision: 0,
@@ -293,6 +293,11 @@ impl Workbench {
         if self.applied_theme_mode != Some(self.theme_mode) {
             theme::apply_brand(cx, self.theme_mode);
             self.applied_theme_mode = Some(self.theme_mode);
+            if self.float_window_live(cx)
+                && let Some(float) = self.frame_pump.float_handle()
+            {
+                let _ = float.update(cx, |_, cx| cx.notify());
+            }
         }
     }
 
@@ -330,8 +335,10 @@ impl Workbench {
         self.focus_pending = true;
         match page {
             SettingsPage::Agent => {
-                self.refresh_mcp();
                 self.refresh_agent();
+            }
+            SettingsPage::Mcp => {
+                self.refresh_mcp();
             }
             SettingsPage::UsbDebug | SettingsPage::ToolDownloads => {
                 self.refresh_usb_and_tools();
@@ -731,6 +738,7 @@ impl Workbench {
         }
         if need_config {
             self.refresh_config();
+            self.sync_brand_theme(cx);
             self.refresh_sessions_and_ports();
             self.refresh_mcp();
         } else if need_sessions {
@@ -756,7 +764,6 @@ impl Workbench {
         if need_tools && self.settings_overlay == Some(SettingsPage::ToolDownloads) {
             self.refresh_usb_and_tools();
         }
-        let _ = cx;
         changed
     }
 
@@ -2173,11 +2180,13 @@ impl Workbench {
         }
         self.menu_open = false;
         self.form.close_dropdown();
-        let p = self.palette();
         let state = cx.new(|cx| CommandState::new(window, cx));
         let focus = state.clone();
         let view = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, window, cx| {
+            let p = view
+                .upgrade()
+                .map_or_else(|| ThemeMode::default().palette(), |v| v.read(cx).palette());
             let query = state.read(cx).query(cx);
             let mut choices: Vec<(String, String, bool)> = view.upgrade().map_or_default(|view| {
                 let this = view.read(cx);
@@ -2251,7 +2260,7 @@ impl Workbench {
         window.open_dialog(cx, move |dialog, _window, cx| {
             let p = view
                 .upgrade()
-                .map_or_else(|| ThemeMode::Dark.palette(), |v| v.read(cx).palette());
+                .map_or_else(|| ThemeMode::default().palette(), |v| v.read(cx).palette());
             let view_confirm = view.clone();
             let delete_id = target_id.clone();
             let body = div()
@@ -2689,7 +2698,7 @@ impl Workbench {
             .pb(px(36.0))
             .px(px(24.0))
             .child(
-                img("brand/app-256.png")
+                img("images/app-icon.png")
                     .size(px(92.0))
                     .rounded(px(22.0))
                     .shadow_md(),
@@ -2849,12 +2858,7 @@ impl Workbench {
         }
     }
 
-    fn maybe_open_next_alert_dialog(
-        &mut self,
-        p: &'static Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn maybe_open_next_alert_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let minimized = self
             .tray
             .as_ref()
@@ -2876,7 +2880,7 @@ impl Workbench {
             return;
         };
         self.active_alert_dialog = Some((item.dut_id.clone(), item.source));
-        Self::open_alert_dialog(item, p, window, cx);
+        Self::open_alert_dialog(item, window, cx);
         if !self.settings.alerts.mute_taskbar_alerts
             && let Some(tray) = self.tray.as_ref()
         {
@@ -2884,15 +2888,11 @@ impl Workbench {
         }
     }
 
-    fn open_alert_dialog(
-        item: AlertItem,
-        p: &'static Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_alert_dialog(item: AlertItem, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.entity();
         window.open_dialog(cx, move |dialog, _window, cx| {
             let body = view.update(cx, |this, cx| {
+                let p = this.palette();
                 Self::render_alert_dialog_body(&item, this.lang, p, cx)
             });
             dialog
@@ -3488,7 +3488,7 @@ impl Render for Workbench {
 
         let p = self.palette();
         self.flush_notifications(window, cx);
-        self.maybe_open_next_alert_dialog(p, window, cx);
+        self.maybe_open_next_alert_dialog(window, cx);
         let creating = self.conn.open && self.conn.editing_new_connection;
         let scoped = self.conn.scoped_dut_id.is_some() || creating;
         let (conn_w, tools_w) = self.active_pane_widths(window.viewport_size().width);
