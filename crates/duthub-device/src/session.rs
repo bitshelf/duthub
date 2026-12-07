@@ -386,6 +386,7 @@ mod tests {
             cmd_tx.send(SessionCommand::Write {
                 text: text.to_string(),
                 lease: None,
+                annotate: false,
             })
         };
         // The new session starts with LF without setting a policy.

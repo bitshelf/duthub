@@ -3,10 +3,13 @@
 //! A single task owns the UART, reads from it, and handles queued commands.
 //! Feed received bytes directly into the terminal emulator.
 //!   The device controls echo, prompts, the cursor, and ANSI modes.
-//!   The UI renders terminal snapshots without synthesizing local TX output.
+//!   The UI renders terminal snapshots. A person's keystrokes rely on the
+//!   device echo; an Agent's write is recorded as a `[TX]` entry in the text
+//!   log and event stream without printing a duplicate `[TX]` row onto the VT
+//!   terminal grid.
 //! Write the UTF-8 representation of received bytes to the text log.
 //!   The event bus also publishes the received chunks for MCP serial reads.
-//!   Transmitted bytes go to the audit log alone.
+//!   An Agent's write is published as a `[TX]` chunk ahead of the device reply.
 //! Publish a disconnection event and then retry with exponential backoff.
 //!   Keep the terminal screen across reconnects.
 //! Changing baud closes the current handle and reopens it at the new speed.
@@ -23,13 +26,16 @@ use duthub_core::ipc::{
     SERIAL_OPEN_FAILED_REASON_PREFIX,
 };
 
-use crate::demo::{SessionCommand, SessionCtx, absorb_keystrokes};
+use crate::demo::{SessionCommand, SessionCtx, absorb_keystrokes, tx_bytes_display};
 use crate::session::{LineEnding, reconnect_backoff};
 use crate::term::{self, TermGrid};
 
 const READ_BUF: usize = 4096;
 /// Continuous output shares a frame, while the first echo after idle publishes immediately.
 const SNAPSHOT_TICK: Duration = Duration::from_millis(8);
+/// A key that keeps being sent, such as Ctrl+C during a boot countdown, is
+/// annotated on the screen this often instead of on every repeat.
+const KEY_NOTE_INTERVAL: Duration = Duration::from_secs(1);
 const RECONNECT_BASE: Duration = Duration::from_millis(300);
 const RECONNECT_MAX: Duration = Duration::from_secs(8);
 
@@ -41,6 +47,15 @@ fn connecting_notice(port: &str, baud: u32) -> String {
 /// Console-style notice printed when the port cannot be opened.
 fn connect_failed_notice(port: &str, err: &impl std::fmt::Display) -> String {
     format!("{SERIAL_CONNECT_FAILED_PREFIX}{port}: {err}")
+}
+
+/// Whether a key write must be annotated now: always the first time these
+/// bytes go out, then no more often than `KEY_NOTE_INTERVAL` while the same
+/// key keeps repeating. `last` is the previously annotated key and its time.
+fn due_key_note(last: Option<&(Vec<u8>, Instant)>, bytes: &[u8], now: Instant) -> bool {
+    last.is_none_or(|(seen, at)| {
+        seen.as_slice() != bytes || now.duration_since(*at) >= KEY_NOTE_INTERVAL
+    })
 }
 
 pub async fn run_real_session(
@@ -63,6 +78,8 @@ pub async fn run_real_session(
     let mut ending = LineEnding::default();
     let mut attempt: u32 = 0;
     let mut ever_opened = false;
+    // The bytes and time of the last key annotation, to space out repeats.
+    let mut last_key_note: Option<(Vec<u8>, Instant)> = None;
 
     'reconnect: loop {
         // Open the serial device. Print the attempt first so the terminal reads
@@ -155,13 +172,16 @@ pub async fn run_real_session(
                     }
                 }
             };
+            // Only an Agent's line is annotated: nobody typed it at the
+            // keyboard, while the heartbeat is duthub's own traffic.
+            let annotate = matches!(&cmd, SessionCommand::Write { annotate: true, .. });
             match cmd {
                 // A close command pulled during batching follows the ordinary shutdown path.
                 SessionCommand::Close => {
                     let _ = stream.shutdown().await;
                     return;
                 }
-                SessionCommand::Write { text, lease }
+                SessionCommand::Write { text, lease, .. }
                 | SessionCommand::WriteHeartbeatBatch { text, lease, .. } => {
                     let _io = ctx.begin_actor_io().await;
                     // Confirm the lease generation immediately before writing to the UART.
@@ -173,21 +193,32 @@ pub async fn run_real_session(
                     let payload = ending.apply(&text);
                     match stream.write_all(payload.as_bytes()).await {
                         Ok(()) => {
-                            // Store the transmitted bytes and the TX note in the audit logs.
-                            // Only the device produces terminal echo.
-                            ctx.log_tx(payload.as_bytes(), &text);
+                            if annotate {
+                                // Record the Agent's line in `.log` and the event stream
+                                // without printing a duplicate `[TX]` row onto the VT screen.
+                                let _ = ctx.publish_tx(payload.as_bytes(), &text);
+                            } else {
+                                // Store the transmitted bytes and the TX note in the audit logs.
+                                // Only the device produces terminal echo.
+                                ctx.log_tx(payload.as_bytes(), &text);
+                            }
                         }
                         Err(err) => {
                             ctx.emit_text(&format!("[serial] 写入失败: {err}"), ChunkStyle::Error);
                         }
                     }
                 }
-                SessionCommand::WriteBytes { bytes, lease } => {
+                SessionCommand::WriteBytes {
+                    bytes,
+                    lease,
+                    annotate,
+                } => {
                     // Batch consecutive input under one lease into a single write transaction.
                     // Each command already passed admission with the same lease context.
                     // Recheck that context once for the batch. Keep other leases and command types
                     // in the pending queue for ordered dispatch.
-                    let (batch, deferred) = absorb_keystrokes(&mut cmd_rx, bytes, lease.as_ref());
+                    let (batch, deferred) =
+                        absorb_keystrokes(&mut cmd_rx, bytes, lease.as_ref(), annotate);
                     if let Some(other) = deferred {
                         pending.push_back(other);
                     }
@@ -210,6 +241,15 @@ pub async fn run_real_session(
                             // Log original command boundaries even when the physical write is batched.
                             for piece in &batch {
                                 ctx.log_keystrokes(piece);
+                            }
+                            // Record Agent control keys in `.log` and the event stream
+                            // without injecting a duplicate `[TX]` row onto the VT screen.
+                            if annotate && !merged.is_empty() {
+                                let now = Instant::now();
+                                if due_key_note(last_key_note.as_ref(), &merged, now) {
+                                    let _ = ctx.publish_tx(&merged, &tx_bytes_display(&merged));
+                                    last_key_note = Some((merged.clone(), now));
+                                }
                             }
                         }
                         Err(err) => {
@@ -297,11 +337,44 @@ pub fn available_ports() -> duthub_core::DeviceResult<Vec<duthub_core::SerialPor
 
 #[cfg(test)]
 mod tests {
-    use super::{connect_failed_notice, connecting_notice};
+    use super::{
+        Duration, Instant, KEY_NOTE_INTERVAL, connect_failed_notice, connecting_notice,
+        due_key_note,
+    };
     use duthub_core::ipc::{
         SERIAL_CONNECT_FAILED_PREFIX, SERIAL_CONNECTED_NOTICE, SERIAL_CONNECTING_PREFIX,
         SERIAL_OPEN_FAILED_REASON_PREFIX,
     };
+
+    /// A key a repeat loop keeps sending is shown once per interval, while a
+    /// different key is shown at once.
+    #[test]
+    fn repeated_key_is_annotated_once_per_interval() {
+        let now = Instant::now();
+        assert!(
+            due_key_note(None, b"\x03", now),
+            "the first press is always shown"
+        );
+        let ctrl_c = (b"\x03".to_vec(), now);
+        assert!(!due_key_note(
+            Some(&ctrl_c),
+            b"\x03",
+            now + KEY_NOTE_INTERVAL.saturating_sub(Duration::from_millis(1))
+        ));
+        assert!(due_key_note(
+            Some(&ctrl_c),
+            b"\x03",
+            now + KEY_NOTE_INTERVAL
+        ));
+        assert!(
+            due_key_note(Some(&ctrl_c), b"s", now + Duration::from_millis(10)),
+            "another key is shown at once"
+        );
+        assert!(
+            due_key_note(Some(&(b"s".to_vec(), now)), b"s\x03", now),
+            "a longer key sequence is another key"
+        );
+    }
 
     #[test]
     fn console_notices_keep_the_documented_shape() {
