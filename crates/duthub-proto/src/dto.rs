@@ -43,6 +43,8 @@ pub struct HostRuntimeInfoDto {
     pub epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
 }
 
 /// Read-only daemon runtime status (`daemon.status`).
@@ -180,6 +182,29 @@ pub fn a2a_client_config(card_url: &str, token: &str) -> String {
     text
 }
 
+/// One buffered serial chunk/status line returned alongside a screen snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SerialChunkDto {
+    pub seq: u64,
+    pub text: String,
+    pub style: String,
+}
+
+/// Download/install status of one built-in tool reported by `tools.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolStatusDto {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub installed: bool,
+    pub installing: bool,
+    pub bytes_received: u64,
+    pub bytes_total: Option<u64>,
+    pub effective_path: Option<String>,
+}
+
 /// Stable client-config key for one DUT: `duthub-<slug>` where the slug is the
 /// stable id lowercased with non-alphanumerics folded to single dashes.
 #[must_use]
@@ -198,4 +223,128 @@ pub fn mcp_server_name(id: &str) -> String {
     } else {
         format!("duthub-{slug}")
     }
+}
+
+/// Factual OS containment report returned by `sandbox.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors duthub_sandbox::SandboxStatus capability flags verbatim"
+)]
+pub struct SandboxStatusDto {
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    pub supported: bool,
+    pub read_deny: bool,
+    pub enumerate_paths: bool,
+    pub host_loopback: bool,
+    pub capture_denials: bool,
+    pub ui_isolation: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// 30 fps MJPEG preview frame payload returned by `media.frame`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaFrameDto {
+    pub changed: bool,
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub jpeg_base64: String,
+}
+
+/// Status of one active capture stream (`media.status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaStreamStatusDto {
+    pub dut_id: String,
+    pub source: String,
+    pub url: String,
+    pub ready: bool,
+    pub ended: bool,
+    pub recording: bool,
+    pub status: String,
+}
+
+/// Capture video & audio devices discovered on the daemon host (`media.list_devices`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaDeviceChoicesDto {
+    pub video_choices: Vec<(String, String)>,
+    pub audio_devices: Vec<String>,
+    pub raw_output: String,
+}
+
+/// Video resolutions and framerates supported by a capture endpoint (`media.video_modes`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoModesDto {
+    pub sizes: Vec<(u32, u32)>,
+    pub rates: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_rate: Option<String>,
+}
+
+/// Unified ADB or HDC USB debug target (`usb.list_devices`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsbDeviceDto {
+    pub protocol: String,
+    pub serial: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// Subprocess execution summary returned by `flash.*` and `adb.*` commands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessResultDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub elapsed_ms: u64,
+}
+
+/// Heartbeat probe summary (`heartbeat.status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeartbeatStatusDto {
+    pub dut_id: String,
+    pub enabled: bool,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub consecutive_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_remaining_secs: Option<u64>,
+}
+
+/// Control lease status summary (`lease.status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaseStatusDto {
+    pub dut_id: String,
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
+    pub manual_control: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occupied_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_secs: Option<u64>,
+    pub generation: u64,
+    pub queue_len: usize,
 }

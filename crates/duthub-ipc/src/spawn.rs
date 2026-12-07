@@ -21,7 +21,22 @@ pub fn spawn_detached_daemon(
     workdir: Option<&Path>,
     idle_secs: u64,
 ) -> io::Result<u32> {
+    spawn_detached_daemon_with_config(daemon_exe, None, workdir, idle_secs)
+}
+
+/// Spawn `duthubd` detached, optionally overriding `--config-dir` (used by isolated
+/// self-tests and bridged non-default config roots).
+pub fn spawn_detached_daemon_with_config(
+    daemon_exe: &Path,
+    config_dir: Option<&Path>,
+    workdir: Option<&Path>,
+    idle_secs: u64,
+) -> io::Result<u32> {
     let mut cmd = Command::new(daemon_exe);
+    cmd.arg("--daemon");
+    if let Some(cfg) = config_dir {
+        cmd.arg("--config-dir").arg(cfg);
+    }
     if let Some(dir) = workdir {
         cmd.arg("--workdir").arg(dir);
     }
@@ -35,7 +50,8 @@ pub fn spawn_detached_daemon(
         use std::os::windows::process::CommandExt;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
     #[cfg(unix)]
     {
@@ -47,18 +63,24 @@ pub fn spawn_detached_daemon(
     Ok(child.id())
 }
 
-/// Locate the sibling `duthubd` executable next to the current binary.
+/// Locate the sibling `duthubd` executable next to the current binary, falling
+/// back to a unified `duthub` binary if present.
 #[must_use]
 pub fn sibling_daemon_executable() -> Option<PathBuf> {
     let current = std::env::current_exe().ok()?;
     let dir = current.parent()?;
-    let name = if cfg!(windows) {
-        "duthubd.exe"
+    let candidates: &[&str] = if cfg!(windows) {
+        &["duthubd.exe", "duthub.exe"]
     } else {
-        "duthubd"
+        &["duthubd", "duthub"]
     };
-    let candidate = dir.join(name);
-    candidate.is_file().then_some(candidate)
+    for name in candidates {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// Connect to an already-running local `duthubd` for `config_dir` without spawning one.
@@ -103,12 +125,15 @@ pub async fn ensure_local_daemon(
             format!("duthubd executable not found at {}", daemon_exe.display()),
         ));
     }
-    spawn_detached_daemon(daemon_exe, explicit_workdir, idle_secs).map_err(|err| {
-        IpcError::new(
-            ErrorCode::Io,
-            format!("failed to spawn {}: {err}", daemon_exe.display()),
-        )
-    })?;
+    let default_cfg = daemon_exe.parent().map(|p| p.join(".duthub"));
+    let cfg_override = (default_cfg.as_deref() != Some(config_dir)).then_some(config_dir);
+    spawn_detached_daemon_with_config(daemon_exe, cfg_override, explicit_workdir, idle_secs)
+        .map_err(|err| {
+            IpcError::new(
+                ErrorCode::Io,
+                format!("failed to spawn {}: {err}", daemon_exe.display()),
+            )
+        })?;
 
     let deadline = Instant::now() + timeout;
     loop {

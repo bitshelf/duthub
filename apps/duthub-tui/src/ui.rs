@@ -310,6 +310,7 @@ mod tests {
             version: "0.2.0".into(),
             epoch: 1,
             lan_ip: Some("192.168.1.105".into()),
+            workdir: None,
         };
         let mut state = TuiState::new("linaro@192.168.1.105");
         state.connection = ConnectionState::Live {

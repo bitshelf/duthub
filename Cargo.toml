@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "apps/desktop",
+    "apps/duthub",
     "apps/duthub-tui",
     "apps/duthubd",
     "crates/duthub-a2a",

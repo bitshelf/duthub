@@ -15,7 +15,9 @@ use duthub_core::ApprovalManager;
 use duthub_core::alerts::{
     AlertCenter, AlertCode, AlertLevel, AlertSource, AlertText, ReportRejection, now_ms,
 };
-use duthub_core::lease::{ControlLeaseManager, LeaseError, LeasePhase, WriteIdentity};
+use duthub_core::lease::{
+    ControlLeaseManager, LeaseAuthority as _, LeaseError, LeasePhase, WriteIdentity,
+};
 use duthub_core::media_op::MediaOpSubmitter;
 use duthub_core::model::DutsFile;
 use duthub_core::node::{DutNode, DutNodeSummary, NodeRecipe, RecipeStep, plan_recipe};
@@ -1265,8 +1267,21 @@ impl McpState for RuntimeMcpState {
         address: Option<u64>,
         value: Option<u32>,
         count: Option<u32>,
-        _writer: WriteIdentity,
+        writer: WriteIdentity,
     ) -> Result<OpenOcdResultDto, String> {
+        let lease = self.device.lease_manager();
+        let _agent_action = if op != "status" && !matches!(writer, WriteIdentity::Gui) {
+            Self::begin_agent_action(lease.as_ref())?
+        } else {
+            None
+        };
+        if op != "status"
+            && let Some(lease) = lease.as_ref()
+        {
+            lease
+                .admit_write(dut_id, &writer)
+                .map_err(|err| lease_err(&err))?;
+        }
         let duts = self.config.duts();
         let dut = duts
             .duts
@@ -1289,8 +1304,19 @@ impl McpState for RuntimeMcpState {
         dx: Option<i8>,
         dy: Option<i8>,
         buttons: Option<u8>,
-        _writer: WriteIdentity,
+        writer: WriteIdentity,
     ) -> Result<HidResultDto, String> {
+        let lease = self.device.lease_manager();
+        let _agent_action = if matches!(writer, WriteIdentity::Gui) {
+            None
+        } else {
+            Self::begin_agent_action(lease.as_ref())?
+        };
+        if let Some(lease) = lease.as_ref() {
+            lease
+                .admit_write(dut_id, &writer)
+                .map_err(|err| lease_err(&err))?;
+        }
         let duts = self.config.duts();
         let dut = duts
             .duts
@@ -1393,8 +1419,11 @@ impl UserNotifier for RuntimeMcpState {
 pub struct McpRuntimeHandles {
     snapshot_writer: Option<SnapshotWriter>,
     pub main: Option<ListenerHandle>,
+    main_bind: Option<(u16, bool)>,
     pub extras: Vec<ListenerHandle>,
+    extra_binds: Vec<(String, u16, bool)>,
     dedicated: HashMap<String, (String, ListenerHandle)>,
+    dedicated_binds: HashMap<String, (String, u16, bool)>,
     /// Capture binding or startup failures as port and reason pairs.
     /// The Agent access and connection management pages show active endpoints and
     /// why a configured port did not start.
@@ -1406,6 +1435,7 @@ impl std::fmt::Debug for McpRuntimeHandles {
         f.debug_struct("McpRuntimeHandles")
             .field("has_main", &self.main.is_some())
             .field("extras", &self.extras.len())
+            .field("dedicated", &self.dedicated.len())
             .field("failures", &self.failures)
             .finish_non_exhaustive()
     }
@@ -1421,12 +1451,15 @@ impl McpRuntimeHandles {
         if let Some(handle) = self.main.take() {
             let _ = handle.shutdown_and_join_with_timeout(timeout);
         }
+        self.main_bind = None;
         for (_, (_, handle)) in self.dedicated.drain() {
             let _ = handle.shutdown_and_join_with_timeout(timeout);
         }
+        self.dedicated_binds.clear();
         for handle in self.extras.drain(..) {
             let _ = handle.shutdown_and_join_with_timeout(timeout);
         }
+        self.extra_binds.clear();
     }
 
     pub fn sync_dedicated<'a>(
@@ -1435,7 +1468,8 @@ impl McpRuntimeHandles {
         state: &Arc<dyn McpState>,
         notifier: Option<&Arc<dyn UserNotifier>>,
         access: Option<&Arc<AccessContext>>,
-        lan: bool,
+        loopback_only: &std::collections::BTreeSet<String>,
+        lan_enabled: bool,
     ) {
         let desired: HashMap<_, _> = desired
             .filter_map(|listener| {
@@ -1444,18 +1478,25 @@ impl McpRuntimeHandles {
                     (listener.dut_id.as_deref()?, listener.port),
                 ))
             })
+            .map(|(id, (dut, port))| (id, (dut, port, lan_enabled && !loopback_only.contains(dut))))
             .collect();
         let stopped: Vec<_> = self
             .dedicated
             .keys()
             .filter(|id| {
-                desired
-                    .get(id.as_str())
-                    .is_none_or(|(dut, _)| self.dedicated[*id].0 != *dut)
+                desired.get(id.as_str()).is_none_or(|(dut, port, lan)| {
+                    let meta = self.dedicated_binds.get(id.as_str());
+                    let dut_changed = self.dedicated[*id].0 != *dut;
+                    let bind_changed = meta.is_some_and(|(_, old_port, old_lan)| {
+                        (*port != 0 && *old_port != *port) || *old_lan != *lan
+                    });
+                    dut_changed || bind_changed
+                })
             })
             .cloned()
             .collect();
         for id in stopped {
+            self.dedicated_binds.remove(&id);
             if let Some((_, handle)) = self.dedicated.remove(&id) {
                 let _ = handle.shutdown_and_join_with_timeout(Duration::from_millis(500));
             }
@@ -1466,19 +1507,20 @@ impl McpRuntimeHandles {
         let Some(access) = access else {
             return;
         };
-        let ip = if lan {
-            Ipv4Addr::UNSPECIFIED
-        } else {
-            Ipv4Addr::LOCALHOST
-        };
-        for (id, (dut, port)) in desired {
+        for (id, (dut, port, lan)) in desired {
             if self.dedicated.contains_key(id) {
                 continue;
             }
+            let ip = if lan {
+                Ipv4Addr::UNSPECIFIED
+            } else {
+                Ipv4Addr::LOCALHOST
+            };
             self.failures.retain(|(failed, _)| *failed != port);
             let result = std::net::TcpListener::bind((ip, port))
                 .map_err(|e| e.to_string())
                 .and_then(|listener| {
+                    let bound_port = listener.local_addr().map_or(port, |a| a.port());
                     duthub_mcp::transport::spawn_http_listener_on(
                         listener,
                         state.clone(),
@@ -1487,15 +1529,158 @@ impl McpRuntimeHandles {
                         Some(Arc::from(dut)),
                         notifier.cloned(),
                     )
+                    .map(|handle| (bound_port, handle))
                 });
             match result {
-                Ok(handle) => {
+                Ok((bound_port, handle)) => {
                     self.dedicated
                         .insert(id.to_owned(), (dut.to_owned(), handle));
+                    self.dedicated_binds
+                        .insert(id.to_owned(), (dut.to_owned(), bound_port, lan));
                 }
                 Err(error) => self.failures.push((port, error)),
             }
         }
+    }
+
+    /// Reconcile the main, extra, and per-DUT dedicated MCP HTTP listeners live
+    /// when settings (`enabled`, `lanAccess`, `httpPort`, `listeners`) change.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The daemon passes listener state and per-DUT bind policy together"
+    )]
+    pub fn reconcile(
+        &mut self,
+        state: &Arc<dyn McpState>,
+        notifier: Option<&Arc<dyn UserNotifier>>,
+        access: Option<&Arc<AccessContext>>,
+        port: u16,
+        lan_requested: bool,
+        listeners: &[duthub_core::agent_access::AgentListener],
+        loopback_only_duts: &std::collections::BTreeSet<String>,
+    ) {
+        let auth_enabled = access.is_some_and(|ctx| ctx.auth.settings().enabled);
+        let lan_access = lan_requested && auth_enabled;
+        if lan_requested && !auth_enabled {
+            tracing::warn!("MCP LAN access requested while auth is disabled; binding 127.0.0.1");
+        }
+        let bind_ip = if lan_access {
+            Ipv4Addr::UNSPECIFIED
+        } else {
+            Ipv4Addr::LOCALHOST
+        };
+        let timeout = Duration::from_millis(500);
+
+        // 1. Reconcile main listener.
+        let main_matches = self.main.is_some() && self.main_bind == Some((port, lan_access));
+        if !main_matches {
+            if let Some(old_port) = self.main_bind.map(|(p, _)| p) {
+                self.failures.retain(|(p, _)| *p != old_port);
+            }
+            if let Some(handle) = self.main.take() {
+                let _ = handle.shutdown_and_join_with_timeout(timeout);
+            }
+            self.main_bind = None;
+            self.failures.retain(|(p, _)| *p != port);
+            let bind_addr = SocketAddr::from((bind_ip, port));
+            match std::net::TcpListener::bind(bind_addr) {
+                Ok(listener) => {
+                    let bound_port = listener.local_addr().map_or(port, |a| a.port());
+                    match duthub_mcp::transport::spawn_http_listener_on(
+                        listener,
+                        state.clone(),
+                        access.cloned(),
+                        None,
+                        None,
+                        notifier.cloned(),
+                    ) {
+                        Ok(handle) => {
+                            self.main = Some(handle);
+                            self.main_bind = Some((bound_port, lan_access));
+                        }
+                        Err(error) => {
+                            self.failures
+                                .push((port, format!("failed to start HTTP listener: {error}")));
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.failures
+                        .push((port, format!("failed to bind {bind_addr}: {error}")));
+                }
+            }
+        }
+
+        // 2. Reconcile non-DUT extra listeners.
+        let desired_extras: Vec<(String, u16, bool)> = listeners
+            .iter()
+            .filter(|l| l.dut_id.is_none())
+            .map(|l| (l.id.clone(), l.port, lan_access))
+            .collect();
+        if self.extra_binds != desired_extras {
+            for (_, p, _) in self.extra_binds.drain(..) {
+                self.failures.retain(|(failed, _)| *failed != p);
+            }
+            for handle in self.extras.drain(..) {
+                let _ = handle.shutdown_and_join_with_timeout(timeout);
+            }
+            for l in listeners.iter().filter(|l| l.dut_id.is_none()) {
+                self.failures.retain(|(p, _)| *p != l.port);
+                let bind_addr = SocketAddr::from((bind_ip, l.port));
+                match std::net::TcpListener::bind(bind_addr) {
+                    Ok(listener) => {
+                        let bound_port = listener.local_addr().map_or(l.port, |a| a.port());
+                        match duthub_mcp::transport::spawn_http_listener_on(
+                            listener,
+                            state.clone(),
+                            access.cloned(),
+                            Some(Arc::from(l.id.as_str())),
+                            None,
+                            notifier.cloned(),
+                        ) {
+                            Ok(handle) => {
+                                self.extras.push(handle);
+                                self.extra_binds
+                                    .push((l.id.clone(), bound_port, lan_access));
+                            }
+                            Err(error) => {
+                                self.failures.push((
+                                    l.port,
+                                    format!("failed to start HTTP listener: {error}"),
+                                ));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.failures
+                            .push((l.port, format!("failed to bind {bind_addr}: {error}")));
+                    }
+                }
+            }
+        }
+
+        // 3. Reconcile per-DUT dedicated listeners. DUT endpoints follow the
+        // LAN master switch and only bind loopback when their own switch (or
+        // the master switch) disables it.
+        self.sync_dedicated(
+            listeners.iter().filter(|l| l.dut_id.is_some()),
+            state,
+            notifier,
+            access,
+            loopback_only_duts,
+            lan_requested,
+        );
+    }
+
+    /// Return whether a configured listener (`id` or `port`) is actively bound.
+    #[must_use]
+    pub fn listener_running(&self, id: &str, dut_id: Option<&str>) -> bool {
+        if dut_id.is_some() {
+            return self.dedicated.contains_key(id);
+        }
+        self.extra_binds
+            .iter()
+            .any(|(extra_id, _, _)| extra_id == id)
     }
 
     /// Return a port's startup failure for display, if present.
@@ -1563,14 +1748,6 @@ fn snapshot_content_digest(snapshot: &duthub_mcp::snapshot::StateSnapshot) -> St
     duthub_core::util::sha256_hex(&bytes)
 }
 
-enum EndpointIdentity {
-    Main,
-    Extra {
-        listener_id: Arc<str>,
-        dut_id: Option<Arc<str>>,
-    },
-}
-
 /// Start the HTTP listeners and the background snapshot writer.
 /// `lan_requested` binds to all interfaces, which includes loopback.
 /// If authentication is disabled, a LAN request falls back to loopback.
@@ -1582,83 +1759,28 @@ enum EndpointIdentity {
 )]
 pub fn spawn_mcp_runtime(
     state: &Arc<dyn duthub_mcp::state::McpState>,
-    notifier: Option<Arc<dyn duthub_mcp::notify::UserNotifier>>,
+    notifier: Option<&Arc<dyn duthub_mcp::notify::UserNotifier>>,
     access: Option<&Arc<duthub_mcp::auth_http::AccessContext>>,
     port: u16,
     lan_requested: bool,
-    listeners: Vec<duthub_core::agent_access::AgentListener>,
+    listeners: &[duthub_core::agent_access::AgentListener],
+    loopback_only_duts: &std::collections::BTreeSet<String>,
     snapshot: Arc<Mutex<duthub_mcp::snapshot::StateSnapshot>>,
     data_dir: &std::path::Path,
     main_bound_endpoint: &OnceLock<SocketAddr>,
 ) -> McpRuntimeHandles {
-    let auth_enabled = access.is_some_and(|ctx| ctx.auth.settings().enabled);
-    let lan_access = lan_requested && auth_enabled;
-    if lan_requested && !auth_enabled {
-        eprintln!("[mcp] LAN access requires authentication. Binding to 127.0.0.1");
-    }
-    let bind_ip = if lan_access {
-        Ipv4Addr::UNSPECIFIED
-    } else {
-        Ipv4Addr::LOCALHOST
-    };
-    let notifiers = std::iter::repeat_n(notifier, listeners.len() + 1);
-    let endpoints = std::iter::once((port, EndpointIdentity::Main)).chain(
-        listeners.into_iter().map(|listener| {
-            (
-                listener.port,
-                EndpointIdentity::Extra {
-                    listener_id: Arc::from(listener.id),
-                    dut_id: listener.dut_id.map(Arc::from),
-                },
-            )
-        }),
-    );
     let mut handles = McpRuntimeHandles::default();
-    for ((port, identity), notifier) in endpoints.zip(notifiers) {
-        let (listener_id, listener_dut) = match identity {
-            EndpointIdentity::Main => (None, None),
-            EndpointIdentity::Extra {
-                listener_id,
-                dut_id,
-            } => (Some(listener_id), dut_id),
-        };
-        let is_main = listener_id.is_none();
-        let bind_addr = SocketAddr::from((bind_ip, port));
-        let listener = match std::net::TcpListener::bind(bind_addr) {
-            Ok(listener) => listener,
-            Err(error) => {
-                tracing::warn!(%bind_addr, %error, "failed to bind MCP HTTP listener");
-                handles
-                    .failures
-                    .push((port, format!("failed to bind {bind_addr}: {error}")));
-                continue;
-            }
-        };
-        if is_main && let Ok(addr) = listener.local_addr() {
-            let _ = main_bound_endpoint.set(duthub_mcp::transport::advertised_endpoint(addr));
-        }
-        match duthub_mcp::transport::spawn_http_listener_on(
-            listener,
-            state.clone(),
-            access.cloned(),
-            listener_id,
-            listener_dut,
-            notifier,
-        ) {
-            Ok(handle) => {
-                if is_main {
-                    handles.main = Some(handle);
-                } else {
-                    handles.extras.push(handle);
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%bind_addr, %error, "failed to start MCP HTTP listener");
-                handles
-                    .failures
-                    .push((port, format!("failed to start HTTP listener: {error}")));
-            }
-        }
+    handles.reconcile(
+        state,
+        notifier,
+        access,
+        port,
+        lan_requested,
+        listeners,
+        loopback_only_duts,
+    );
+    if let Some(handle) = handles.main.as_ref() {
+        let _ = main_bound_endpoint.set(handle.endpoint);
     }
 
     let path = data_dir.join("runtime").join("mcp-state.json");
@@ -1694,15 +1816,38 @@ mod tests {
             dut_id: Some(id.into()),
             port: 0,
         });
-        handles.sync_dedicated(listeners.iter(), &state, None, Some(&access), false);
+        let loopback: std::collections::BTreeSet<String> =
+            ["a", "b"].into_iter().map(str::to_owned).collect();
+        handles.sync_dedicated(
+            listeners.iter(),
+            &state,
+            None,
+            Some(&access),
+            &loopback,
+            false,
+        );
         let a = handles.dedicated["a"].1.endpoint;
         let b = handles.dedicated["b"].1.endpoint;
         listeners[0].port = a.port();
         drop(TcpStream::connect(a).unwrap());
-        handles.sync_dedicated(listeners[1..].iter(), &state, None, Some(&access), false);
+        handles.sync_dedicated(
+            listeners[1..].iter(),
+            &state,
+            None,
+            Some(&access),
+            &loopback,
+            false,
+        );
         assert!(std::net::TcpListener::bind(a).is_ok());
         drop(TcpStream::connect(b).unwrap());
-        handles.sync_dedicated(listeners.iter(), &state, None, Some(&access), false);
+        handles.sync_dedicated(
+            listeners.iter(),
+            &state,
+            None,
+            Some(&access),
+            &loopback,
+            false,
+        );
         drop(TcpStream::connect(a).unwrap());
         assert_eq!(handles.dedicated["b"].1.endpoint, b);
         handles.shutdown();
@@ -1730,9 +1875,74 @@ mod tests {
         ));
         let state: Arc<dyn McpState> = Arc::new(SnapshotState::empty());
         let mut handles = super::McpRuntimeHandles::default();
-        handles.sync_dedicated([listener].iter(), &state, None, Some(&access), false);
+        let loopback = std::collections::BTreeSet::from(["dut-a".to_owned()]);
+        handles.sync_dedicated(
+            [listener].iter(),
+            &state,
+            None,
+            Some(&access),
+            &loopback,
+            true,
+        );
         let endpoint = handles.dedicated["dut-a"].1.endpoint;
         drop(TcpStream::connect(endpoint).unwrap());
+        handles.shutdown();
+    }
+
+    #[test]
+    fn dedicated_endpoints_bind_per_dut_lan_mode() {
+        use duthub_core::agent_access::{AgentAccessSettings, AgentListener};
+        use duthub_mcp::{auth_http::AccessContext, snapshot::SnapshotState, state::McpState};
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::Arc;
+        let access = Arc::new(AccessContext::new(
+            duthub_core::AgentAccessRuntime::from_settings(AgentAccessSettings {
+                enabled: true,
+                ..Default::default()
+            }),
+            Arc::new(duthub_core::lease::ControlLeaseManager::new(None)),
+            duthub_core::audit::AuditSink::memory(),
+        ));
+        let state: Arc<dyn McpState> = Arc::new(SnapshotState::empty());
+        let mut handles = super::McpRuntimeHandles::default();
+        let listeners = ["lan", "local"].map(|id| AgentListener {
+            id: id.into(),
+            dut_id: Some(id.into()),
+            port: 0,
+        });
+        let loopback = std::collections::BTreeSet::from(["local".to_owned()]);
+        handles.sync_dedicated(
+            listeners.iter(),
+            &state,
+            None,
+            Some(&access),
+            &loopback,
+            true,
+        );
+        assert!(handles.dedicated_binds["lan"].2);
+        assert!(!handles.dedicated_binds["local"].2);
+        assert_eq!(
+            handles.dedicated["local"].1.endpoint.ip(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        if let Some(ip) = crate::detect_lan_ipv4() {
+            assert_eq!(handles.dedicated["lan"].1.endpoint.ip(), ip);
+        }
+
+        // Master switch off forces loopback even without a per-DUT opt-in.
+        handles.sync_dedicated(
+            listeners.iter(),
+            &state,
+            None,
+            Some(&access),
+            &std::collections::BTreeSet::new(),
+            false,
+        );
+        assert!(!handles.dedicated_binds["lan"].2);
+        assert_eq!(
+            handles.dedicated["lan"].1.endpoint.ip(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
         handles.shutdown();
     }
 
