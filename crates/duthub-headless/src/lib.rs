@@ -7,19 +7,21 @@
 #![forbid(unsafe_code)]
 
 pub mod a2a_host;
+pub mod boot_learning;
 pub mod cleanup;
 pub mod config;
 pub mod core;
 pub mod hold_lease;
 pub mod mcp_host;
+pub mod ops;
 pub mod probe_host;
 
 pub use config::{ConfigError, ConfigKind, ConfigRevisions, ConfigSnapshot, ConfigStore};
 pub use core::{
     DAEMON_EVENT_CAPACITY, DaemonCore, DaemonError, DaemonEvent, DaemonOptions, DaemonStatus,
-    SCHEDULER_INTERVAL, TakeoverDirError,
+    SCHEDULER_INTERVAL, TakeoverDirError, ToolStatusSnapshot, TranscriptEventEntry,
 };
-pub use duthub_device::SessionKind;
+pub use duthub_device::{LineEnding, SerialLogOptions, SessionKind};
 pub use duthub_mcp::state::McpState;
 pub use hold_lease::{HoldError, HoldLeaseManager};
 pub use probe_host::ProbeHost;

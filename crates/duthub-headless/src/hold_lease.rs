@@ -190,3 +190,89 @@ impl HoldLeaseManager {
         lock_unpoisoned(&self.active).len()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use async_trait::async_trait;
+    use duthub_core::ApprovalManager;
+    use duthub_core::backend::{ControlBackend, ControlTarget};
+    use duthub_core::error::{DeviceError, DeviceResult};
+
+    struct FailingBackend;
+
+    #[async_trait]
+    impl ControlBackend for FailingBackend {
+        async fn power(&self, _target: &ControlTarget, _on: bool) -> DeviceResult<()> {
+            Err(DeviceError::NotFound)
+        }
+
+        async fn reset(&self, _target: &ControlTarget) -> DeviceResult<()> {
+            Err(DeviceError::NotFound)
+        }
+
+        async fn power_key(&self, _target: &ControlTarget, _long_press: bool) -> DeviceResult<()> {
+            Err(DeviceError::NotFound)
+        }
+    }
+
+    fn dut_with_reset_channel() -> DutConfig {
+        serde_json::from_value(serde_json::json!({
+            "id": "dut-a",
+            "name": "Board",
+            "serial": {"host": "local", "port": "COM8"},
+            "relay": {
+                "mode": "usb_serial",
+                "host": "local",
+                "node": "COM25",
+                "driver": "CH340",
+                "channels": {"reset": 1}
+            }
+        }))
+        .expect("DUT config")
+    }
+
+    #[test]
+    fn failed_hold_reports_a_control_failure_alert() {
+        let backend: Arc<dyn ControlBackend> = Arc::new(FailingBackend);
+        let control = Arc::new(ControlService::new(
+            Some(backend),
+            Arc::new(ApprovalManager::new()),
+        ));
+        let alerts = Arc::new(Mutex::new(AlertCenter::default()));
+        let (events_tx, mut events) = broadcast::channel(16);
+        let holds = HoldLeaseManager::new(control, Some((alerts.clone(), events_tx)));
+
+        holds
+            .start_hold(1, dut_with_reset_channel(), 1)
+            .expect("worker starts before the first ON attempt");
+
+        // The worker reports the failure as soon as the backend rejects ON;
+        // it does not wait for the client to release the hold. The alert is
+        // pushed to subscribers, not only queued for the next reconnect.
+        let event = events
+            .blocking_recv()
+            .expect("a failed hold must be pushed to thin clients");
+        let DaemonEvent::Alert { item: pushed } = event else {
+            panic!("expected an alert event, got {event:?}");
+        };
+        assert_eq!(pushed.source, AlertSource::Control);
+        assert!(matches!(
+            &pushed.text,
+            AlertText::Templated {
+                code: AlertCode::ControlFailed,
+                args
+            } if args.contains(&("dut".to_owned(), "Board".to_owned()))
+        ));
+        assert!(
+            lock_unpoisoned(&alerts)
+                .pending_items()
+                .iter()
+                .any(|pending| pending.id == pushed.id),
+            "the pushed alert must also wait in the pending list"
+        );
+
+        assert!(holds.stop_hold(1).is_err(), "the worker error is returned");
+    }
+}

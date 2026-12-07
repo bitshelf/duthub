@@ -13,30 +13,35 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use duthub_agent::host::{HostEvents, HostManager, SessionStatus, SessionView};
+use duthub_agent::host::{BindingSource, HostEvents, HostManager, SessionStatus, SessionView};
 use duthub_control::Ch340RelayDriver;
-use duthub_core::agent_access::AgentAccessRuntime;
+use duthub_core::agent_access::{
+    AgentAccessRuntime, AgentCredential, AgentListener, DutAction, DutGrant, generate_token,
+};
+use duthub_core::agent_config::AgentDefinition;
 use duthub_core::alerts::{
     AlertCenter, AlertCode, AlertItem, AlertLevel, AlertSource, AlertText, ReportRejection,
 };
 use duthub_core::audit::AuditSink;
 use duthub_core::dut_artifacts::OrphanedDir;
 use duthub_core::dut_quota::DutQuota;
-use duthub_core::ipc::EventEnvelope;
+use duthub_core::ipc::{
+    ChunkStyle, EventEnvelope, GarbleLevel, SERIAL_CONNECTED_NOTICE, ScreenSnapshot, UiEvent,
+};
 use duthub_core::keys::SecretStore;
-use duthub_core::lease::ControlLeaseManager;
+use duthub_core::lease::{ControlLeaseManager, WriteIdentity};
 use duthub_core::model::{AlertSettings, DutConfig, DutsFile, RelayConfig, SettingsFile};
 use duthub_core::node::{DutNode, DutNodeSummary, NodeRecipe, RecipeStep, ResourceConflict};
 use duthub_core::util::{lock_unpoisoned, unix_ms, write_unpoisoned};
 use duthub_core::{ApprovalManager, ControlBackend};
-use duthub_device::DeviceService;
 use duthub_device::control::{ControlRelayProbe, ControlService};
 use duthub_device::heartbeat::HeartbeatService;
 use duthub_device::relay_watch::{RelayBoardState, RelayWatchService, board_probe_channels};
 use duthub_device::usb_shell::UsbShellSession;
+use duthub_device::{DeviceService, SerialLogOptions};
 use duthub_hid::{HidBackend, MockHidBackend};
 use duthub_mcp::auth_http::AccessContext;
-use duthub_mcp::snapshot::{SnapshotDut, StateSnapshot};
+use duthub_mcp::snapshot::{SnapshotDut, SnapshotLine, StateSnapshot};
 use duthub_mcp::state::{McpState, RelayBrief, RelayChannelsBrief, SerialBindInfo};
 use duthub_media::{
     DeviceWatchEvent, DeviceWatchService, MediaManager, RealDeviceProbe, Source as MediaSource,
@@ -108,6 +113,15 @@ pub enum DaemonError {
     Io(String),
 }
 
+/// One transcript item emitted inside [`DaemonEvent::AgentTranscript`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptEventEntry {
+    pub kind: String,
+    pub text: String,
+    pub at_unix_ms: u64,
+}
+
 /// Failure of [`DaemonCore::takeover_dut_directory`].
 #[derive(Debug, Error)]
 pub enum TakeoverDirError {
@@ -122,8 +136,13 @@ pub enum TakeoverDirError {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum DaemonEvent {
-    /// Serial or USB-shell event envelope from `DeviceService`.
+    /// Serial event envelope from `DeviceService`.
     Serial { envelope: EventEnvelope },
+    /// Live USB debug PTY terminal screen update.
+    UsbShellScreen {
+        dut_id: String,
+        screen: ScreenSnapshot,
+    },
     /// Configuration file changed on the daemon.
     ConfigChanged {
         config_kind: ConfigKind,
@@ -133,11 +152,16 @@ pub enum DaemonEvent {
     Alert { item: AlertItem },
     /// Pending alerts dropped or suppressed for a `(dut_id, source)`.
     AlertResolved { dut_id: String, source: AlertSource },
-    /// Agent session state or transcript updated.
+    /// Agent session state updated.
     Agent {
         dut_id: String,
         status: String,
         detail: String,
+    },
+    /// Agent session transcript updated.
+    AgentTranscript {
+        dut_id: String,
+        entries: Vec<TranscriptEventEntry>,
     },
     /// Tool download/install completion event.
     ToolProgress {
@@ -145,8 +169,28 @@ pub enum DaemonEvent {
         ok: bool,
         message: String,
     },
+    /// Live byte progress update for an in-flight tool download.
+    ToolDownloadBytes {
+        tool_id: String,
+        bytes_received: u64,
+        bytes_total: Option<u64>,
+    },
     /// Daemon is entering graceful shutdown.
     DaemonStopping,
+}
+
+/// Snapshot of one built-in downloadable tool's installation state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolStatusSnapshot {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub installed: bool,
+    pub installing: bool,
+    pub bytes_received: u64,
+    pub bytes_total: Option<u64>,
+    pub effective_path: Option<String>,
 }
 
 /// Read-only status summary returned by `daemon.status`.
@@ -198,6 +242,7 @@ pub struct DaemonCore {
     runtime: Option<tokio::runtime::Runtime>,
     handle: tokio::runtime::Handle,
     epoch: u64,
+    artifact_root: PathBuf,
     config: Arc<ConfigStore>,
     secrets: Arc<dyn SecretStore>,
     audit: Arc<AuditSink>,
@@ -207,9 +252,9 @@ pub struct DaemonCore {
     control: Arc<ControlService>,
     approval: Arc<ApprovalManager>,
     heartbeat: Arc<HeartbeatService>,
+    relay_probe: Arc<ControlRelayProbe>,
     relay_watch: Arc<RelayWatchService>,
     device_watch: Arc<DeviceWatchService>,
-    relay_probe: Arc<ControlRelayProbe>,
     alerts: Arc<Mutex<AlertCenter>>,
     snapshot: Arc<Mutex<StateSnapshot>>,
     tools_config: Arc<Mutex<RuntimeToolsConfig>>,
@@ -221,10 +266,13 @@ pub struct DaemonCore {
     mcp_state: Arc<RuntimeMcpState>,
     mcp_handles: Mutex<McpRuntimeHandles>,
     mcp_main_endpoint: OnceLock<SocketAddr>,
+    protocol_servers_started: AtomicBool,
     a2a: Mutex<Option<A2aRuntime>>,
     agents: Arc<Mutex<HostManager>>,
+    last_transcript_lens: Mutex<HashMap<String, usize>>,
     usb_shells: Arc<Mutex<HashMap<String, UsbShellSession>>>,
     tools: Arc<Mutex<ToolInstallCenter>>,
+    last_tool_bytes: Mutex<HashMap<String, (u64, Option<u64>)>>,
     events_tx: broadcast::Sender<DaemonEvent>,
     scheduler_stop: Arc<AtomicBool>,
     scheduler_ticks: Arc<AtomicU64>,
@@ -287,7 +335,12 @@ impl DaemonCore {
 
         // Retry any pending DUT/agent cleanup items recorded before a previous exit.
         let _ = crate::cleanup::retry_pending_cleanup(&options.work_dir, options.secrets.as_ref());
+        // Sweep orphaned `.tooldown-*` staging directories left behind by interrupted downloads.
+        let _ = duthub_tooldown::install_center::sweep_staging_leftovers(
+            &options.config_dir.join("tools"),
+        );
 
+        let artifact_root = options.artifact_root.clone();
         let config = Arc::new(ConfigStore::load(
             options.config_dir,
             options.work_dir.clone(),
@@ -437,10 +490,12 @@ impl DaemonCore {
         let relay_watch = Arc::new(RelayWatchService::new(relay_probe.clone()));
         let device_watch = Arc::new(DeviceWatchService::new(Arc::new(RealDeviceProbe)));
 
+        let protocol_servers_enabled = options.start_protocol_servers;
         let core = Arc::new(Self {
             runtime,
             handle,
             epoch,
+            artifact_root,
             config,
             secrets: options.secrets,
             audit,
@@ -450,9 +505,9 @@ impl DaemonCore {
             control,
             approval,
             heartbeat,
+            relay_probe,
             relay_watch,
             device_watch,
-            relay_probe,
             alerts,
             snapshot,
             tools_config,
@@ -464,10 +519,13 @@ impl DaemonCore {
             mcp_state,
             mcp_handles: Mutex::new(McpRuntimeHandles::default()),
             mcp_main_endpoint: OnceLock::new(),
+            protocol_servers_started: AtomicBool::new(false),
             a2a: Mutex::new(None),
             agents,
+            last_transcript_lens: Mutex::new(HashMap::new()),
             usb_shells: Arc::new(Mutex::new(HashMap::new())),
             tools: Arc::new(Mutex::new(ToolInstallCenter::new())),
+            last_tool_bytes: Mutex::new(HashMap::new()),
             events_tx,
             scheduler_stop: Arc::new(AtomicBool::new(false)),
             scheduler_ticks: Arc::new(AtomicU64::new(0)),
@@ -477,29 +535,42 @@ impl DaemonCore {
             shut_down: AtomicBool::new(false),
         });
 
+        // Ensure every enabled DUT has a dedicated MCP listener and read-only
+        // Bearer credential before subsystems bind sockets or expose snapshots.
+        core.ensure_dut_mcp_endpoints(&duts);
+        let settings = core.config.settings();
+
         // Apply initial config to every subsystem.
         core.apply_duts_side_effects(&duts);
         core.apply_settings_side_effects(&settings);
         core.refresh_mcp_snapshot();
 
-        if options.start_protocol_servers {
+        if protocol_servers_enabled {
             let state_dyn: Arc<dyn McpState> = core.mcp_state.clone();
+            let notifier: Arc<dyn duthub_mcp::notify::UserNotifier> = core.mcp_state.clone();
             let handles = spawn_mcp_runtime(
                 &state_dyn,
-                Some(core.mcp_state.clone()),
+                Some(&notifier),
                 Some(&core.access),
                 settings.agent_access.http_port,
                 settings.agent_access.lan_access,
-                settings.agent_access.listeners.clone(),
+                &settings.agent_access.listeners,
+                &duts.mcp_loopback_only_duts,
                 core.snapshot.clone(),
                 core.config.work_dir(),
                 &core.mcp_main_endpoint,
             );
             *lock_unpoisoned(&core.mcp_handles) = handles;
 
-            let a2a_rt =
-                A2aRuntime::start_with_handle(&duts, &settings, core.mcp_state.clone(), handle_ref);
+            let a2a_rt = A2aRuntime::start_with_handle(
+                &duts,
+                &settings,
+                core.mcp_state.clone(),
+                core.secrets.clone(),
+                handle_ref,
+            );
             *lock_unpoisoned(&core.a2a) = Some(a2a_rt);
+            core.protocol_servers_started.store(true, Ordering::Release);
         }
 
         core.spawn_device_event_pump();
@@ -525,6 +596,11 @@ impl DaemonCore {
     #[must_use]
     pub fn config(&self) -> &Arc<ConfigStore> {
         &self.config
+    }
+
+    #[must_use]
+    pub fn artifact_root(&self) -> &Path {
+        &self.artifact_root
     }
 
     #[must_use]
@@ -612,6 +688,21 @@ impl DaemonCore {
         &self.access
     }
 
+    #[must_use]
+    pub fn mcp_handles(&self) -> &Mutex<McpRuntimeHandles> {
+        &self.mcp_handles
+    }
+
+    /// Query the live A2A listener status for `dut_id`.
+    #[must_use]
+    pub fn a2a_status(&self, dut_id: &str) -> duthub_a2a::listener::A2aStatus {
+        lock_unpoisoned(&self.a2a)
+            .as_ref()
+            .map_or(duthub_a2a::listener::A2aStatus::Disabled, |rt| {
+                rt.status(dut_id)
+            })
+    }
+
     /// Subscribe to the unified daemon event stream.
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<DaemonEvent> {
@@ -675,6 +766,7 @@ impl DaemonCore {
     }
 
     /// Commit `duts.json`, run the side-effect chain, and broadcast `ConfigChanged`.
+    /// Commit the full `DutsFile` and emit `ConfigChanged` + side effects.
     pub fn commit_duts(
         &self,
         duts: DutsFile,
@@ -683,6 +775,7 @@ impl DaemonCore {
         let (revisions, conflicts) = self.config.commit_duts(duts, base_revision)?;
         let saved = self.config.duts();
         self.apply_duts_side_effects(&saved);
+        self.ensure_dut_mcp_endpoints(&saved);
         self.refresh_mcp_snapshot();
         let _ = self.events_tx.send(DaemonEvent::ConfigChanged {
             config_kind: ConfigKind::Duts,
@@ -700,6 +793,7 @@ impl DaemonCore {
         let (revisions, conflicts) = self.config.upsert_dut(dut, base_revision)?;
         let duts = self.config.duts();
         self.apply_duts_side_effects(&duts);
+        self.ensure_dut_mcp_endpoints(&duts);
         self.refresh_mcp_snapshot();
         let _ = self.events_tx.send(DaemonEvent::ConfigChanged {
             config_kind: ConfigKind::Duts,
@@ -708,18 +802,134 @@ impl DaemonCore {
         Ok((revisions, conflicts))
     }
 
-    /// Remove a single DUT record and stop its runtime actors.
+    /// Remove a single DUT record and run full ordered cleanup:
+    /// strip MCP -> persist removal -> stop & join -> delete A2A token -> delete agent dir.
     pub fn remove_dut(
         &self,
         dut_id: &str,
         base_revision: Option<u64>,
     ) -> Result<ConfigRevisions, ConfigError> {
-        let revisions = self.config.remove_dut(dut_id, base_revision)?;
-        let _ = lock_unpoisoned(&self.agents).stop_and_join(dut_id, Duration::from_secs(3));
-        let _ = self.device.close_session(dut_id);
-        if let Some(a2a) = lock_unpoisoned(&self.a2a).as_ref() {
-            a2a.stop_dut(dut_id);
+        struct DaemonCleanupOps<'a> {
+            core: &'a DaemonCore,
+            base_revision: Option<u64>,
+            persist_result: Option<Result<ConfigRevisions, ConfigError>>,
         }
+
+        impl crate::cleanup::DutCleanupOps for DaemonCleanupOps<'_> {
+            fn strip_mcp(&mut self, dut_id: &str) -> bool {
+                let Some(listener) = self
+                    .core
+                    .config
+                    .settings()
+                    .agent_access
+                    .listener_for_dut(dut_id)
+                    .cloned()
+                else {
+                    return true;
+                };
+                let mut removed_creds = Vec::new();
+                let updated = self.core.config.update_settings_internal(|settings| {
+                    removed_creds = settings
+                        .agent_access
+                        .agents
+                        .iter()
+                        .filter(|c| c.listener_id.as_deref() == Some(listener.id.as_str()))
+                        .map(|c| c.id.clone())
+                        .collect();
+                    settings
+                        .agent_access
+                        .agents
+                        .retain(|c| c.listener_id.as_deref() != Some(listener.id.as_str()));
+                    settings
+                        .agent_access
+                        .listeners
+                        .retain(|l| l.id != listener.id);
+                    true
+                });
+                if updated.is_err() {
+                    return false;
+                }
+                for cred_id in &removed_creds {
+                    let _ = duthub_core::keys::delete_mcp_token_with(
+                        self.core.secrets.as_ref(),
+                        cred_id,
+                    );
+                    self.core.leases.revoke_credential(cred_id);
+                }
+                let saved = self.core.config.settings();
+                self.core.apply_settings_side_effects(&saved);
+                true
+            }
+
+            fn persist_removal(&mut self, dut_id: &str) -> Result<(), String> {
+                let res = self.core.config.remove_dut(dut_id, self.base_revision);
+                let out = res.as_ref().map(|_| ()).map_err(ToString::to_string);
+                self.persist_result = Some(res);
+                if out.is_ok() {
+                    let _ = self.core.config.remove_dut_binding(dut_id);
+                }
+                out
+            }
+
+            fn stop_and_join(&mut self, dut_id: &str) {
+                let _ = lock_unpoisoned(&self.core.agents)
+                    .stop_and_join(dut_id, Duration::from_secs(3));
+                let _ = self.core.device.close_session(dut_id);
+                if let Some(mut shell) = lock_unpoisoned(&self.core.usb_shells).remove(dut_id) {
+                    shell.close();
+                }
+                if let Some(a2a) = lock_unpoisoned(&self.core.a2a).as_ref() {
+                    a2a.stop_dut_sync(dut_id);
+                }
+                self.core.probes.reconcile_duts(&self.core.config.duts());
+            }
+
+            fn delete_a2a_token(&mut self, dut_id: &str) -> Result<(), String> {
+                duthub_core::keys::delete_secret_with(
+                    self.core.secrets.as_ref(),
+                    "a2a",
+                    dut_id,
+                    "a2a",
+                )
+                .map_err(|err| err.to_string())
+            }
+
+            fn delete_agent_dir(&mut self, dut_id: &str) -> Result<(), String> {
+                crate::cleanup::delete_agent_dir_idempotent(self.core.config.work_dir(), dut_id)
+            }
+
+            fn record_pending_cleanup(
+                &mut self,
+                dut_id: &str,
+                step: crate::cleanup::CleanupStep,
+                reason: &str,
+            ) {
+                let _ = crate::cleanup::append_pending_cleanup(
+                    self.core.config.work_dir(),
+                    dut_id,
+                    step,
+                    reason,
+                );
+            }
+        }
+
+        let mut ops = DaemonCleanupOps {
+            core: self,
+            base_revision,
+            persist_result: None,
+        };
+        let cleanup_res = crate::cleanup::run_remove_dut(&mut ops, dut_id);
+        let revisions = match (cleanup_res, ops.persist_result) {
+            (Ok(outcome), Some(Ok(revisions))) => {
+                if !outcome.warnings.is_empty() {
+                    tracing::warn!(dut_id = %dut_id, warnings = ?outcome.warnings, "DUT removal completed with pending cleanup warnings");
+                }
+                revisions
+            }
+            (_, Some(Err(err))) => return Err(err),
+            (Err(err), _) => return Err(ConfigError::Io(err)),
+            (Ok(_), None) => return Err(ConfigError::Io("DUT removal did not persist".into())),
+        };
         let duts = self.config.duts();
         self.apply_duts_side_effects(&duts);
         self.refresh_mcp_snapshot();
@@ -747,16 +957,188 @@ impl DaemonCore {
         Ok(revisions)
     }
 
-    /// Start an Agent session on `dut_id` using the daemon's current settings and secret store.
+    /// Probe native OS sandbox capabilities (`mxc-sdk` on Windows, `bwrap` on Linux).
+    #[must_use]
+    pub fn sandbox_status(&self) -> duthub_sandbox::SandboxStatus {
+        duthub_sandbox::status()
+    }
+
+    /// Start an Agent session on `dut_id` using the bound Agent entry from
+    /// `agents.json` / `agent-bindings.json` and the daemon's current settings/secrets.
     pub fn start_agent_session(&self, dut_id: &str) -> Result<Option<Arc<SessionView>>, String> {
         let settings = self.config.settings();
-        let binding = duthub_agent::host::model_env::resolve_binding_with_store(
-            &settings,
-            self.secrets.as_ref(),
-        )?;
+        let agents = self.config.agents();
+        let bindings = self.config.bindings();
+        let bound_id = bindings.agent_id_for(dut_id);
+        let agent = agents
+            .agent(&bound_id)
+            .cloned()
+            .or_else(|| agents.goose().cloned())
+            .unwrap_or_else(AgentDefinition::goose);
+        let resolved_binding = if agent.is_goose() {
+            Some(duthub_agent::host::model_env::resolve_binding_with_store(
+                &settings,
+                self.secrets.as_ref(),
+            )?)
+        } else {
+            None
+        };
+        let source = match resolved_binding.as_ref() {
+            Some(binding) => BindingSource::Resolved(binding.clone()),
+            None => BindingSource::None,
+        };
         let mut mgr = lock_unpoisoned(&self.agents);
-        mgr.start(dut_id, binding).map_err(|err| err.to_string())?;
+        mgr.start_entry(dut_id, source, agent)
+            .map_err(|err| err.to_string())?;
         Ok(mgr.view(dut_id))
+    }
+
+    /// Capture a boot reference log on `dut_id`, save it under `<artifact_root>/<dut>/references/`,
+    /// and persist `dut.serial.reference_log`.
+    pub fn start_boot_learning(
+        &self,
+        dut_id: &str,
+        min_similarity: Option<u8>,
+    ) -> Result<(String, f64), String> {
+        let duts = self.config.duts();
+        let dut = duts
+            .duts
+            .iter()
+            .find(|d| d.id == dut_id)
+            .cloned()
+            .ok_or_else(|| format!("DUT not found: {dut_id}"))?;
+        let similarity = min_similarity
+            .or(dut.serial.reference_similarity)
+            .unwrap_or(duthub_core::model::DEFAULT_BOOT_SIMILARITY);
+        if !(1..=100).contains(&similarity) {
+            return Err(format!("boot similarity {similarity} must be in 1..=100"));
+        }
+        let (reference, score) =
+            duthub_device::boot_reference::learn(&self.device, &self.control, dut_id, similarity)
+                .map_err(|err| err.clone())?;
+        let saved_path =
+            crate::boot_learning::save(&self.artifact_root, dut_id, &dut.name, &reference)
+                .map_err(|err| err.to_string())?;
+        self.device
+            .apply_boot_reference(dut_id, &saved_path)
+            .map_err(|err| err.to_string())?;
+        let rel_path = crate::boot_learning::reference_path_text(&self.artifact_root, &saved_path);
+        let revisions = self
+            .config
+            .update_duts_internal(|file| {
+                crate::boot_learning::record_learned_reference(file, dut_id, &rel_path)
+            })
+            .map_err(|err| err.to_string())?;
+        let _ = self.events_tx.send(DaemonEvent::ConfigChanged {
+            config_kind: ConfigKind::Duts,
+            revisions,
+        });
+        Ok((rel_path, score))
+    }
+
+    /// Open (or reuse) a USB debug shell PTY (`adb shell` / `hdc shell`) for `dut_id`.
+    pub fn open_usb_shell(&self, dut_id: &str, rows: u16, cols: u16) -> Result<(), String> {
+        {
+            let shells = lock_unpoisoned(&self.usb_shells);
+            if let Some(existing) = shells.get(dut_id)
+                && !existing.is_stopped()
+            {
+                return Ok(());
+            }
+        }
+        let duts = self.config.duts();
+        let dut = duts
+            .duts
+            .iter()
+            .find(|d| d.id == dut_id)
+            .ok_or_else(|| format!("DUT not found: {dut_id}"))?;
+        let (tool_id, args) = duthub_device::usb_shell::shell_command_args(&dut.adb)
+            .ok_or_else(|| "DUT has no enabled ADB/HDC binding".to_owned())?;
+        let settings = self.config.settings();
+        let configured = if tool_id == "hdc" {
+            &settings.tools.hdc_executable
+        } else {
+            &settings.tools.adb_executable
+        };
+        let tools_root = self.config.config_dir().join("tools");
+        let program =
+            duthub_tooldown::resolve::effective_spec_in(configured, &tool_id, &tools_root);
+        let session =
+            UsbShellSession::spawn(&program, &args, rows, cols).map_err(|err| err.to_string())?;
+        let mut shells = lock_unpoisoned(&self.usb_shells);
+        if let Some(mut old) = shells.insert(dut_id.to_owned(), session) {
+            old.close();
+        }
+        Ok(())
+    }
+
+    /// Close the USB debug shell PTY for `dut_id`.
+    pub fn close_usb_shell(&self, dut_id: &str) -> bool {
+        if let Some(mut shell) = lock_unpoisoned(&self.usb_shells).remove(dut_id) {
+            shell.close();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Forward raw terminal bytes to a DUT's USB debug shell PTY, enforcing lease admission.
+    pub fn write_usb_shell(&self, dut_id: &str, bytes: Vec<u8>) -> Result<(), String> {
+        self.leases
+            .admit_queued_write(dut_id, &WriteIdentity::gui())
+            .map_err(|err| err.message())?;
+        let shells = lock_unpoisoned(&self.usb_shells);
+        let shell = shells
+            .get(dut_id)
+            .ok_or_else(|| format!("USB shell is not open for '{dut_id}'"))?;
+        shell.write(bytes).map_err(|err| err.to_string())
+    }
+
+    /// Resize a DUT's USB debug shell PTY grid.
+    pub fn resize_usb_shell(&self, dut_id: &str, rows: u16, cols: u16) -> Result<(), String> {
+        let mut shells = lock_unpoisoned(&self.usb_shells);
+        let shell = shells
+            .get_mut(dut_id)
+            .ok_or_else(|| format!("USB shell is not open for '{dut_id}'"))?;
+        shell.resize(rows, cols).map_err(|err| err.to_string())
+    }
+
+    /// Return the latest non-destructive USB debug shell screen snapshot for `dut_id`.
+    #[must_use]
+    pub fn screen_usb_shell(&self, dut_id: &str) -> Option<(ScreenSnapshot, bool)> {
+        let shells = lock_unpoisoned(&self.usb_shells);
+        shells
+            .get(dut_id)
+            .and_then(|shell| shell.current_screen().map(|s| (s, shell.is_stopped())))
+    }
+
+    /// Update global alert suppression for `source` and persist it in `settings.json`.
+    pub fn suppress_alert_source(
+        &self,
+        source: AlertSource,
+        suppressed: bool,
+    ) -> Result<ConfigRevisions, ConfigError> {
+        let revisions = self.config.update_settings_internal(|settings| {
+            let key = source.key().to_owned();
+            if suppressed {
+                if !settings.alerts.suppressed_sources.contains(&key) {
+                    settings.alerts.suppressed_sources.push(key);
+                    return true;
+                }
+                false
+            } else {
+                let before = settings.alerts.suppressed_sources.len();
+                settings.alerts.suppressed_sources.retain(|k| k != &key);
+                settings.alerts.suppressed_sources.len() != before
+            }
+        })?;
+        let saved = self.config.settings();
+        self.apply_settings_side_effects(&saved);
+        let _ = self.events_tx.send(DaemonEvent::ConfigChanged {
+            config_kind: ConfigKind::Settings,
+            revisions,
+        });
+        Ok(revisions)
     }
 
     fn count_active_agents(&self) -> usize {
@@ -784,6 +1166,93 @@ impl DaemonCore {
         agents_active || media_recording || holds_active || tools_installing
     }
 
+    /// List built-in downloadable tools and their current install / progress state.
+    #[must_use]
+    pub fn list_tool_statuses(&self) -> Vec<ToolStatusSnapshot> {
+        let tools_root = self.config.config_dir().join("tools");
+        let center = lock_unpoisoned(&self.tools);
+        let progress = center.progress_snapshot();
+        duthub_tooldown::builtin_specs()
+            .iter()
+            .map(|spec| {
+                let installed = duthub_tooldown::is_installed(&tools_root, spec);
+                let installing = center.active(spec.id).is_some();
+                let prog = progress.get(spec.id).copied();
+                let effective_path = duthub_tooldown::installed_executable(&tools_root, spec)
+                    .map(|p| p.display().to_string());
+                let tool_dir = duthub_tooldown::installed_tool_dir(&tools_root, spec);
+                let manifest = duthub_tooldown::read_manifest(&tool_dir).ok().flatten();
+                let version = manifest.map_or_else(
+                    || "builtin".to_owned(),
+                    |m| {
+                        if m.installed_at.is_empty() {
+                            "installed".to_owned()
+                        } else {
+                            m.installed_at
+                        }
+                    },
+                );
+                ToolStatusSnapshot {
+                    id: spec.id.to_owned(),
+                    name: spec.id.to_ascii_uppercase(),
+                    version,
+                    installed,
+                    installing,
+                    bytes_received: prog.map_or(0, |p| p.bytes),
+                    bytes_total: prog.and_then(|p| p.total),
+                    effective_path,
+                }
+            })
+            .collect()
+    }
+
+    /// Start downloading/installing one built-in tool into `<config>/.duthub/tools`.
+    pub fn start_tool_install(&self, tool_id: &str, force: bool) -> Result<(), String> {
+        let Some(spec) = duthub_tooldown::spec_by_id(tool_id) else {
+            return Err(format!("unknown tool id '{tool_id}'"));
+        };
+        let settings = self.config.settings();
+        let proxy = match settings.tools.download.proxy.mode {
+            duthub_core::model::DownloadProxyMode::Off => duthub_tooldown::ProxyConfig::Off,
+            duthub_core::model::DownloadProxyMode::Env => duthub_tooldown::ProxyConfig::Env,
+            duthub_core::model::DownloadProxyMode::Custom => {
+                let url = settings.tools.download.proxy.url.trim().to_owned();
+                if let Err(problem) =
+                    duthub_tooldown::install_center::validate_custom_proxy_url(&url)
+                {
+                    return Err(problem.reason());
+                }
+                duthub_tooldown::ProxyConfig::Custom(url)
+            }
+        };
+        let download_url = settings
+            .tools
+            .download
+            .urls
+            .get(tool_id)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .unwrap_or(spec.url)
+            .to_owned();
+        let tools_root = self.config.config_dir().join("tools");
+        let purpose = if force {
+            duthub_tooldown::install_center::ToolPurpose::Update
+        } else {
+            duthub_tooldown::install_center::ToolPurpose::Download
+        };
+        let mut center = lock_unpoisoned(&self.tools);
+        center
+            .start(spec, download_url, tools_root, proxy, purpose)
+            .map_err(|_| format!("tool '{tool_id}' is already installing"))
+    }
+
+    /// Cancel an active tool download/install if running.
+    #[must_use]
+    pub fn cancel_tool_install(&self, tool_id: &str) -> bool {
+        lock_unpoisoned(&self.tools).cancel_active(tool_id)
+    }
+
     /// Snapshot status summary for `daemon.status`.
     #[must_use]
     pub fn status(&self) -> DaemonStatus {
@@ -804,9 +1273,19 @@ impl DaemonCore {
     }
 
     /// Apply all side effects triggered when `settings.json` changes.
-    fn apply_settings_side_effects(&self, settings: &SettingsFile) {
+    pub(crate) fn apply_settings_side_effects(&self, settings: &SettingsFile) {
         *write_unpoisoned(&self.locale) =
             duthub_mcp::i18n::McpLocale::from_setting(&settings.appearance.language);
+        self.device.configure_scrollback(
+            settings
+                .serial
+                .scrollback_rows
+                .and_then(|rows| usize::try_from(rows).ok()),
+        );
+        {
+            let mut alerts = lock_unpoisoned(&self.alerts);
+            alerts.set_suppressed_sources(&settings.alerts.suppressed_sources);
+        }
         {
             let mut tools = lock_unpoisoned(&self.tools_config);
             tools.flash_tools.clone_from(&settings.flash_tools);
@@ -816,6 +1295,23 @@ impl DaemonCore {
         }
         lock_unpoisoned(&self.media).update_settings(settings.tools.capture.clone());
         self.access.auth.update(settings.agent_access.clone());
+        self.leases.set_auth_enabled(settings.agent_access.enabled);
+        self.leases.set_ttl(Duration::from_secs(u64::from(
+            settings.agent_access.lease_ttl_secs.max(1),
+        )));
+        if self.protocol_servers_started.load(Ordering::Acquire) {
+            let state_dyn: Arc<dyn McpState> = self.mcp_state.clone();
+            let notifier: Arc<dyn duthub_mcp::notify::UserNotifier> = self.mcp_state.clone();
+            lock_unpoisoned(&self.mcp_handles).reconcile(
+                &state_dyn,
+                Some(&notifier),
+                Some(&self.access),
+                settings.agent_access.http_port,
+                settings.agent_access.lan_access,
+                &settings.agent_access.listeners,
+                &self.config.duts().mcp_loopback_only_duts,
+            );
+        }
         self.sync_device_watch_targets(&self.config.duts(), settings);
     }
 
@@ -826,17 +1322,53 @@ impl DaemonCore {
             resolved.relay = duts.resolve_relay(&dut.relay);
             self.control.register_dut(resolved);
             self.heartbeat.register(&dut.id, dut.heartbeat.clone());
+
+            let garble_enabled = duts.garbled_by_dut.get(&dut.id).is_some_and(|g| g.enabled)
+                && duts.alerts_by_dut.get(&dut.id).is_none_or(|a| a.enabled);
+            self.device
+                .set_garbled_detection_for(&dut.id, garble_enabled);
+
+            let reference = dut
+                .serial
+                .split_logs
+                .then(|| crate::boot_learning::boot_reference_path(&self.artifact_root, dut))
+                .flatten();
+            let log_opts = SerialLogOptions {
+                split: dut.serial.split_logs,
+                reference: reference.as_deref(),
+            };
+            if let Err(error) = self.device.configure_serial_log(&dut.id, log_opts) {
+                tracing::warn!(dut_id = %dut.id, %error, "failed to update serial log mode");
+            }
         }
         self.sync_alert_settings(duts);
-        self.relay_watch.sync_boards(&duts.relay_boards);
-        lock_unpoisoned(&self.media).reconcile_bindings(&duts.duts);
-        self.probes.reconcile_duts(duts);
         self.mcp_state.reconcile_dut_dir_alerts(duts);
         // The monitor reads one bound channel per board; an empty map turns
         // every probe into `Unsupported` (legacy `sync_relay_watch` behavior).
         self.relay_probe
             .set_channels(&board_probe_channels(&duts.relay_boards, &duts.duts));
+        self.relay_watch.sync_boards(&duts.relay_boards);
+        lock_unpoisoned(&self.media).reconcile_bindings(&duts.duts);
+        self.probes.reconcile_duts(duts);
         let settings = self.config.settings();
+        if self.protocol_servers_started.load(Ordering::Acquire) {
+            if let Some(a2a) = lock_unpoisoned(&self.a2a).as_ref() {
+                a2a.reconcile_duts(duts, self.mcp_state.clone());
+            }
+            // Rebind per-DUT listeners so a saved MCP "loopback only" switch
+            // takes effect without restarting the daemon.
+            let state_dyn: Arc<dyn McpState> = self.mcp_state.clone();
+            let notifier: Arc<dyn duthub_mcp::notify::UserNotifier> = self.mcp_state.clone();
+            lock_unpoisoned(&self.mcp_handles).reconcile(
+                &state_dyn,
+                Some(&notifier),
+                Some(&self.access),
+                settings.agent_access.http_port,
+                settings.agent_access.lan_access,
+                &settings.agent_access.listeners,
+                &duts.mcp_loopback_only_duts,
+            );
+        }
         self.sync_device_watch_targets(duts, &settings);
     }
 
@@ -848,16 +1380,14 @@ impl DaemonCore {
         let mut media_targets = Vec::new();
         let mut usb_targets = Vec::new();
         for dut in &duts.duts {
-            for (source, label, input) in [
-                (MediaSource::Hdmi, "HDMI", &dut.media.hdmi),
-                (MediaSource::Camera, "Camera", &dut.media.camera),
-            ] {
+            for source in MediaSource::sources(&dut.media) {
+                let input = source.input(&dut.media);
                 if input.has_video() {
                     media_targets.push(WatchedMedia {
                         dut_id: dut.id.clone(),
                         dut_name: dut.name.clone(),
                         source,
-                        source_label: label.to_owned(),
+                        source_label: source.named_label(&dut.media).to_owned(),
                         video: input.video.clone(),
                     });
                 }
@@ -887,13 +1417,41 @@ impl DaemonCore {
     /// Refresh the shared MCP snapshot from live `ConfigStore` + `DeviceService`.
     pub fn refresh_mcp_snapshot(&self) {
         let duts = self.config.duts();
+        let media_bindings: Vec<String> = duts
+            .duts
+            .iter()
+            .filter(|dut| {
+                MediaSource::sources(&dut.media).any(|source| source.input(&dut.media).has_video())
+            })
+            .map(|dut| dut.id.clone())
+            .collect();
         let mut snap_duts = Vec::with_capacity(duts.duts.len());
         for dut in &duts.duts {
             let source = self
                 .device
                 .session_source(&dut.id)
                 .map_or_else(|| "idle".to_owned(), str::to_owned);
+            let session = format!("sess-{}", dut.id);
+            let lines: Vec<SnapshotLine> = self
+                .device
+                .read_log_tail(&session, 150)
+                .into_iter()
+                .filter_map(|e| match e.event {
+                    duthub_core::ipc::UiEvent::SerialChunk { text, .. } => {
+                        Some(SnapshotLine { seq: e.seq, text })
+                    }
+                    _ => None,
+                })
+                .collect();
             let resolved_relay = duts.resolve_relay(&dut.relay);
+            let board_name = match &dut.relay {
+                RelayConfig::UsbBoard { board_id, .. } => duts
+                    .relay_boards
+                    .iter()
+                    .find(|b| b.id == *board_id)
+                    .map(|b| b.name.clone()),
+                _ => None,
+            };
             let relay_brief = match &resolved_relay {
                 RelayConfig::Disabled => None,
                 RelayConfig::UsbSerial {
@@ -916,7 +1474,7 @@ impl DaemonCore {
                             RelayConfig::UsbBoard { board_id, .. } => Some(board_id.clone()),
                             _ => None,
                         },
-                        board_name: None,
+                        board_name,
                         node: Some(node.clone()),
                         driver: Some(driver.clone()),
                         power_outlet: None,
@@ -937,7 +1495,7 @@ impl DaemonCore {
                 RelayConfig::UsbBoard { board_id, .. } => Some(RelayBrief {
                     mode: "usb_board".into(),
                     board_id: Some(board_id.clone()),
-                    board_name: None,
+                    board_name,
                     node: None,
                     driver: None,
                     power_outlet: None,
@@ -955,30 +1513,45 @@ impl DaemonCore {
                     baud: dut.serial.baud,
                     format: dut.serial.format.clone(),
                 },
-                adb_serial: (!dut.adb.serial.trim().is_empty()).then(|| dut.adb.serial.clone()),
+                adb_serial: (dut.adb.tool != "hdc" && !dut.adb.serial.trim().is_empty())
+                    .then(|| dut.adb.serial.clone()),
                 relay: relay_brief,
                 mcp_label: None,
-                lines: Vec::new(),
+                lines,
             });
         }
         let mut guard = lock_unpoisoned(&self.snapshot);
         guard.version = 1;
         guard.ts_unix_ms = unix_ms();
         guard.duts = snap_duts;
-        guard.artifact_root = Some(self.config.work_dir().to_path_buf());
+        guard.media_bindings = media_bindings;
+        guard.artifact_root = self.mcp_state.dut_artifact_root();
     }
 
     fn spawn_device_event_pump(self: &Arc<Self>) {
         let mut rx = self.device.subscribe();
+        let weak = Arc::downgrade(self);
         let tx = self.events_tx.clone();
         let stop = self.scheduler_stop.clone();
         let task = self.handle.spawn(async move {
+            let mut prev_garble: HashMap<String, GarbleLevel> = HashMap::new();
+            let mut crash_tails: HashMap<String, String> = HashMap::new();
             loop {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
                 match rx.recv().await {
                     Ok(envelope) => {
+                        if let Some(core) = weak.upgrade()
+                            && let Some(dut_id) = envelope.dut_id.as_deref()
+                        {
+                            core.inspect_device_event(
+                                dut_id,
+                                &envelope.event,
+                                &mut prev_garble,
+                                &mut crash_tails,
+                            );
+                        }
                         let _ = tx.send(DaemonEvent::Serial { envelope });
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -987,6 +1560,79 @@ impl DaemonCore {
             }
         });
         *lock_unpoisoned(&self.device_bus_task) = Some(task);
+    }
+
+    fn inspect_device_event(
+        &self,
+        dut_id: &str,
+        event: &UiEvent,
+        prev_garble: &mut HashMap<String, GarbleLevel>,
+        crash_tails: &mut HashMap<String, String>,
+    ) {
+        let dut_name = || {
+            self.config
+                .duts()
+                .duts
+                .into_iter()
+                .find(|d| d.id == dut_id)
+                .map_or_else(|| dut_id.to_owned(), |d| d.name)
+        };
+        match event {
+            UiEvent::SerialScreen { screen } => {
+                let prev = prev_garble
+                    .insert(dut_id.to_owned(), screen.garbled.level)
+                    .unwrap_or(GarbleLevel::Clean);
+                if prev != GarbleLevel::Garbled && screen.garbled.level == GarbleLevel::Garbled {
+                    let pct = format!("{:.1}%", f64::from(screen.garbled.control_permille) / 10.0);
+                    let text = AlertText::templated(
+                        AlertCode::SerialGarbled,
+                        vec![("dut".into(), dut_name()), ("percent".into(), pct)],
+                    );
+                    self.push_alert(
+                        dut_id,
+                        AlertSource::SerialGarbled,
+                        AlertLevel::Warning,
+                        text,
+                    );
+                } else if prev == GarbleLevel::Garbled && screen.garbled.level == GarbleLevel::Clean
+                {
+                    self.resolve_alert(dut_id, AlertSource::SerialGarbled);
+                }
+            }
+            UiEvent::SerialChunk { text, style } => {
+                let is_device = self.device.session_source(dut_id) == Some("device");
+                if is_device && *style == ChunkStyle::Normal {
+                    let tail = crash_tails.entry(dut_id.to_owned()).or_default();
+                    tail.push_str(text);
+                    if let Some(end) = tail.rfind('\n') {
+                        let remainder = tail.split_off(end + 1);
+                        if let Some(line) = serial_crash_evidence(tail) {
+                            let label = dut_name();
+                            self.push_alert(
+                                dut_id,
+                                AlertSource::Agent,
+                                AlertLevel::Error,
+                                AlertText::raw(
+                                    format!("Serial crash detected: {label}"),
+                                    line.to_owned(),
+                                ),
+                            );
+                        }
+                        *tail = remainder;
+                    }
+                    if tail.len() > 8192 {
+                        tail.clear();
+                    }
+                }
+                if is_device && *style == ChunkStyle::Dim && is_serial_connected_notice(text) {
+                    self.resolve_alert(dut_id, AlertSource::Serial);
+                }
+            }
+            UiEvent::SerialDisconnected { .. } => {
+                crash_tails.remove(dut_id);
+            }
+            _ => {}
+        }
     }
 
     fn spawn_scheduler(self: &Arc<Self>) {
@@ -1054,8 +1700,58 @@ impl DaemonCore {
             );
         }
 
-        // 3. Agent host tick.
-        let _ = lock_unpoisoned(&self.agents).tick();
+        // 3. Agent host tick & transcript deltas.
+        {
+            let mut mgr = lock_unpoisoned(&self.agents);
+            let _ = mgr.tick();
+            let mut prev_lens = lock_unpoisoned(&self.last_transcript_lens);
+            for dut in &duts.duts {
+                if let Some(view) = mgr.view(&dut.id) {
+                    let snapshot = view.transcript_snapshot();
+                    let len = snapshot.len();
+                    let changed = prev_lens.get(&dut.id).copied() != Some(len);
+                    if changed && len > 0 {
+                        prev_lens.insert(dut.id.clone(), len);
+                        let entries = snapshot
+                            .into_iter()
+                            .map(|e| TranscriptEventEntry {
+                                kind: format!("{:?}", e.kind).to_ascii_lowercase(),
+                                text: e.text,
+                                at_unix_ms: e.at_unix_ms,
+                            })
+                            .collect();
+                        let _ = self.events_tx.send(DaemonEvent::AgentTranscript {
+                            dut_id: dut.id.clone(),
+                            entries,
+                        });
+                    }
+                } else {
+                    prev_lens.remove(&dut.id);
+                }
+            }
+        }
+
+        // 3b. USB shell screen deltas.
+        {
+            let mut shells = lock_unpoisoned(&self.usb_shells);
+            let mut exited = Vec::new();
+            for (dut_id, shell) in shells.iter() {
+                if let Some(screen) = shell.take_screen() {
+                    let _ = self.events_tx.send(DaemonEvent::UsbShellScreen {
+                        dut_id: dut_id.clone(),
+                        screen,
+                    });
+                }
+                if shell.is_stopped() {
+                    exited.push(dut_id.clone());
+                }
+            }
+            for dut_id in exited {
+                if let Some(mut shell) = shells.remove(&dut_id) {
+                    shell.close();
+                }
+            }
+        }
 
         // 4. Relay watch events.
         for event in self.relay_watch.drain_events() {
@@ -1126,18 +1822,35 @@ impl DaemonCore {
             }
         }
 
-        // 6. Tool install completions.
-        for finished in lock_unpoisoned(&self.tools).drain() {
-            let InstallFinished { tool, outcome, .. } = finished;
-            let (ok, message) = match outcome {
-                Ok(done) => (true, format!("installed: {done:?}")),
-                Err(err) => (false, format!("{err:?}")),
-            };
-            let _ = self.events_tx.send(DaemonEvent::ToolProgress {
-                tool_id: tool.to_owned(),
-                ok,
-                message,
-            });
+        // 6. Tool install completions & in-flight byte deltas.
+        {
+            let mut center = lock_unpoisoned(&self.tools);
+            let progress = center.progress_snapshot();
+            let mut prev = lock_unpoisoned(&self.last_tool_bytes);
+            for (tool, prog) in &progress {
+                let current = (prog.bytes, prog.total);
+                if prev.get(*tool).copied() != Some(current) {
+                    prev.insert((*tool).to_owned(), current);
+                    let _ = self.events_tx.send(DaemonEvent::ToolDownloadBytes {
+                        tool_id: (*tool).to_owned(),
+                        bytes_received: prog.bytes,
+                        bytes_total: prog.total,
+                    });
+                }
+            }
+            for finished in center.drain() {
+                let InstallFinished { tool, outcome, .. } = finished;
+                prev.remove(tool);
+                let (ok, message) = match outcome {
+                    Ok(done) => (true, format!("installed: {done:?}")),
+                    Err(err) => (false, format!("{err:?}")),
+                };
+                let _ = self.events_tx.send(DaemonEvent::ToolProgress {
+                    tool_id: tool.to_owned(),
+                    ok,
+                    message,
+                });
+            }
         }
 
         // 7. Throttled MCP snapshot refresh (250 ms).
@@ -1173,14 +1886,8 @@ impl DaemonCore {
             .find(|dut| dut.id == dut_id)
             .ok_or_else(|| TakeoverDirError::DutNotFound(dut_id.to_owned()))?;
         let live: Vec<&str> = duts.duts.iter().map(|dut| dut.id.as_str()).collect();
-        let Some(root) = self.mcp_state.dut_artifact_root() else {
-            return Err(TakeoverDirError::Directory(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "artifact root is unavailable",
-            )));
-        };
         let taken = duthub_core::dut_artifacts::take_over_orphaned_dir(
-            &root,
+            &self.artifact_root,
             &dut.id,
             &dut.name,
             &live,
@@ -1267,6 +1974,213 @@ impl DaemonCore {
     pub fn config_dir(&self) -> &Path {
         self.config.config_dir()
     }
+
+    pub(crate) fn emit_config_changed(&self, config_kind: ConfigKind, revisions: ConfigRevisions) {
+        let _ = self.events_tx.send(DaemonEvent::ConfigChanged {
+            config_kind,
+            revisions,
+        });
+    }
+
+    /// Ensure every enabled DUT has a non-conflicting dedicated MCP listener and a
+    /// read-only Bearer credential (`DutAction::Read`). Returns `true` when settings changed.
+    pub fn ensure_dut_mcp_endpoints(&self, duts: &DutsFile) -> bool {
+        let mut changed = false;
+        let updated = self.config.update_settings_internal(|settings| {
+            let mut mutated = false;
+            for dut in &duts.duts {
+                if duts.disabled_mcp_duts.contains(&dut.id) {
+                    continue;
+                }
+                // Dedicated endpoints follow the LAN master switch; the
+                // per-DUT switch can narrow them further to loopback.
+                let lan_active = settings.agent_access.lan_access
+                    && !duts.mcp_loopback_only_duts.contains(&dut.id);
+                let listener_id = if let Some(existing) =
+                    settings.agent_access.listener_for_dut(&dut.id)
+                {
+                    let id = existing.id.clone();
+                    if existing.port == 0 {
+                        if let Some(port) =
+                            allocate_mcp_port_from(settings, duts, 8797, Some(&id), lan_active)
+                        {
+                            if let Some(target) = settings
+                                .agent_access
+                                .listeners
+                                .iter_mut()
+                                .find(|listener| listener.id == id)
+                            {
+                                target.port = port;
+                                mutated = true;
+                            }
+                        } else {
+                            tracing::warn!(dut_id = %dut.id, "no available MCP port");
+                        }
+                    }
+                    id
+                } else {
+                    let Some(port) = allocate_mcp_port_from(settings, duts, 8797, None, lan_active)
+                    else {
+                        tracing::warn!(dut_id = %dut.id, "no available MCP port");
+                        break;
+                    };
+                    let id = format!("listener-dut-{}", uuid::Uuid::new_v4());
+                    settings.agent_access.listeners.push(AgentListener {
+                        id: id.clone(),
+                        port,
+                        dut_id: Some(dut.id.clone()),
+                    });
+                    mutated = true;
+                    id
+                };
+
+                if let Some(cred) = settings
+                    .agent_access
+                    .agents
+                    .iter_mut()
+                    .find(|c| c.listener_id.as_deref() == Some(listener_id.as_str()))
+                {
+                    if cred.token.trim().is_empty() {
+                        cred.token = generate_token();
+                        mutated = true;
+                    }
+                } else {
+                    settings.agent_access.agents.push(AgentCredential {
+                        id: format!("cred-dut-{}", uuid::Uuid::new_v4()),
+                        listener_id: Some(listener_id),
+                        agent_name: format!("{} MCP", dut.name),
+                        token: generate_token(),
+                        enabled: true,
+                        grants: vec![DutGrant {
+                            dut_id: dut.id.clone(),
+                            actions: vec![DutAction::Read],
+                        }],
+                    });
+                    mutated = true;
+                }
+            }
+            changed = mutated;
+            mutated
+        });
+        match updated {
+            Ok(revisions) if changed => {
+                let saved = self.config.settings();
+                self.apply_settings_side_effects(&saved);
+                self.emit_config_changed(ConfigKind::Settings, revisions);
+                true
+            }
+            Ok(_) => false,
+            Err(error) => {
+                tracing::warn!(%error, "failed to provision per-DUT MCP endpoints");
+                false
+            }
+        }
+    }
+
+    /// Underlying A2A runtime handle so async callers can drop mutex guards before awaiting.
+    #[must_use]
+    pub fn a2a_inner(&self) -> Option<Arc<duthub_a2a::listener::A2aRuntime>> {
+        lock_unpoisoned(&self.a2a)
+            .as_ref()
+            .map(A2aRuntime::inner_arc)
+    }
+}
+
+fn mcp_port_configured(
+    settings: &SettingsFile,
+    duts: &DutsFile,
+    port: u16,
+    ignore_listener: Option<&str>,
+) -> bool {
+    if settings.agent_access.http_port == port {
+        return true;
+    }
+    if settings
+        .agent_access
+        .listeners
+        .iter()
+        .any(|listener| listener.port == port && Some(listener.id.as_str()) != ignore_listener)
+    {
+        return true;
+    }
+    duts.duts
+        .iter()
+        .any(|dut| dut.a2a.enabled && dut.a2a.port == port)
+}
+
+fn mcp_port_is_free(port: u16, lan_active: bool) -> bool {
+    let ip = if lan_active {
+        std::net::Ipv4Addr::UNSPECIFIED
+    } else {
+        std::net::Ipv4Addr::LOCALHOST
+    };
+    std::net::TcpListener::bind((ip, port)).is_ok()
+}
+
+fn allocate_mcp_port_from(
+    settings: &SettingsFile,
+    duts: &DutsFile,
+    start: u16,
+    ignore_listener: Option<&str>,
+    lan_active: bool,
+) -> Option<u16> {
+    (start..=u16::MAX).find(|&port| {
+        port != 0
+            && !mcp_port_configured(settings, duts, port, ignore_listener)
+            && mcp_port_is_free(port, lan_active)
+    })
+}
+
+/// Resolve a symbolic relay role (`power`, `reset`, `recovery`, `maskrom`, `power_key`)
+/// or numeric channel string (`1`..`8`) against a DUT's resolved relay config.
+#[must_use]
+pub fn resolve_relay_channel(
+    dut: &DutConfig,
+    duts: &DutsFile,
+    role_or_channel: &str,
+) -> Option<u8> {
+    let trimmed = role_or_channel.trim();
+    if let Ok(ch) = trimmed.parse::<u8>()
+        && ch > 0
+    {
+        return Some(ch);
+    }
+    let resolved = duts.resolve_relay(&dut.relay);
+    let RelayConfig::UsbSerial { channels, .. } = resolved else {
+        return None;
+    };
+    match trimmed.to_ascii_lowercase().as_str() {
+        "power" => channels.power,
+        "reset" => channels.reset,
+        "recovery" | "loader" => channels.recovery,
+        "maskrom" => channels.maskrom,
+        "power_key" | "powerkey" | "power-key" => channels.power_key,
+        _ => None,
+    }
+}
+
+fn is_serial_connected_notice(text: &str) -> bool {
+    text.trim() == SERIAL_CONNECTED_NOTICE
+}
+
+fn serial_crash_evidence(log: &str) -> Option<&str> {
+    log.lines().rev().map(str::trim).find(|line| {
+        let message = line
+            .strip_prefix('[')
+            .and_then(|timestamp| timestamp.split_once(']'))
+            .filter(|(timestamp, _)| timestamp.trim().parse::<f64>().is_ok())
+            .map_or(*line, |(_, message)| message.trim_start());
+        [
+            "Kernel panic - not syncing:",
+            "Oops:",
+            "Internal error: Oops:",
+            "BUG: unable to handle kernel",
+            "watchdog: BUG: soft lockup",
+            "watchdog: BUG: hard LOCKUP",
+        ]
+        .iter()
+        .any(|signature| message.starts_with(signature))
+    })
 }
 
 /// Push an alert the shared center accepted to every connected thin client. An
@@ -1447,5 +2361,188 @@ mod tests {
         assert_eq!(hid_res.reports_sent, 36);
 
         core.shutdown();
+    }
+
+    #[test]
+    fn upsert_dut_provisions_unique_mcp_listener_and_token() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let core = DaemonCore::start(test_options(tmp.path())).expect("start core");
+
+        let make_dut = |id: &str, name: &str, a2a_port: u16| DutConfig {
+            id: id.into(),
+            name: name.into(),
+            serial: SerialConfig {
+                host: "local".into(),
+                port: "COM9".into(),
+                baud: 115_200,
+                format: "8N1".into(),
+                reference_log: None,
+                reference_similarity: None,
+                split_logs: false,
+            },
+            adb: AdbConfig::default(),
+            relay: RelayConfig::Disabled,
+            mcp: McpConfig::StreamableHttp { url: String::new() },
+            a2a: DutA2aConfig {
+                enabled: a2a_port != 0,
+                port: a2a_port,
+                ..DutA2aConfig::default()
+            },
+            flash: FlashConfig::default(),
+            media: DutMediaConfig::default(),
+            heartbeat: duthub_core::heartbeat::HeartbeatConfig::default(),
+            openocd: OpenOcdConfig::default(),
+            hid: HidConfig::default(),
+        };
+
+        let rev = core.config().revisions().duts;
+        // Reserve 8798 as an enabled A2A port so the DUT MCP listener skips both 8797 and 8798.
+        core.upsert_dut(make_dut("dut-1", "Board One", 8798), Some(rev))
+            .expect("upsert dut-1");
+        let rev2 = core.config().revisions().duts;
+        core.upsert_dut(make_dut("dut-2", "Board Two", 0), Some(rev2))
+            .expect("upsert dut-2");
+
+        let settings = core.config().settings();
+        let l1 = settings
+            .agent_access
+            .listener_for_dut("dut-1")
+            .expect("listener 1");
+        let l2 = settings
+            .agent_access
+            .listener_for_dut("dut-2")
+            .expect("listener 2");
+        assert!(l1.port >= 8797);
+        assert_ne!(l1.port, settings.agent_access.http_port);
+        assert_ne!(l1.port, 8798);
+        assert!(l2.port >= 8797);
+        assert_ne!(l2.port, l1.port);
+
+        let c1 = settings
+            .agent_access
+            .credential_for_listener(&l1.id)
+            .expect("cred 1");
+        let c2 = settings
+            .agent_access
+            .credential_for_listener(&l2.id)
+            .expect("cred 2");
+        assert!(c1.token.starts_with("dth-"));
+        assert!(c2.token.starts_with("dth-"));
+        assert_ne!(c1.token, c2.token);
+        assert_eq!(c1.grants[0].actions, vec![DutAction::Read]);
+
+        core.shutdown();
+    }
+
+    /// The settings-page board test must reach the backend with the channel a
+    /// DUT bound and with the port currently shown in the editor, instead of
+    /// constructing an empty probe and reporting `unsupported`.
+    #[test]
+    fn explicit_relay_probe_uses_the_bound_channel_and_draft_node() {
+        struct Recorder {
+            calls: std::sync::Mutex<Vec<(String, u8)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ControlBackend for Recorder {
+            async fn power(
+                &self,
+                _target: &duthub_core::backend::ControlTarget,
+                _on: bool,
+            ) -> duthub_core::error::DeviceResult<()> {
+                Err(duthub_core::error::DeviceError::Unsupported)
+            }
+
+            async fn reset(
+                &self,
+                _target: &duthub_core::backend::ControlTarget,
+            ) -> duthub_core::error::DeviceResult<()> {
+                Err(duthub_core::error::DeviceError::Unsupported)
+            }
+
+            async fn power_key(
+                &self,
+                _target: &duthub_core::backend::ControlTarget,
+                _long_press: bool,
+            ) -> duthub_core::error::DeviceResult<()> {
+                Err(duthub_core::error::DeviceError::Unsupported)
+            }
+
+            async fn probe_channel(
+                &self,
+                address: &str,
+                channel: u8,
+            ) -> duthub_core::error::DeviceResult<Option<bool>> {
+                self.calls
+                    .lock()
+                    .expect("probe calls")
+                    .push((address.to_owned(), channel));
+                Ok(Some(true))
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config_dir = tmp.path().join(".duthub");
+        std::fs::create_dir_all(&config_dir).expect("config dir");
+        std::fs::write(
+            config_dir.join("duts.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "version": 1,
+                "relayBoards": [{
+                    "id": "b1",
+                    "name": "Relay",
+                    "host": "local",
+                    "node": "COM25",
+                    "driver": "CH340",
+                    "channelCount": 4
+                }],
+                "duts": [{
+                    "id": "dut-a",
+                    "name": "Board A",
+                    "serial": {"host": "local", "port": "COM8"},
+                    "relay": {
+                        "mode": "usb_board",
+                        "boardId": "b1",
+                        "channels": {"reset": 3}
+                    }
+                }]
+            }))
+            .expect("duts json"),
+        )
+        .expect("write duts");
+
+        let recorder = Arc::new(Recorder {
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut options = test_options(tmp.path());
+        options.control_backend = Some(recorder.clone() as Arc<dyn ControlBackend>);
+        let core = DaemonCore::start(options).expect("start core");
+
+        let outcome = core.relay_probe_board(Some("b1"), None);
+        assert_eq!(outcome.state, "online", "{}", outcome.detail);
+        assert!(outcome.detail.contains("channel 3"), "{}", outcome.detail);
+
+        // The editor may pass an unsaved port draft; the test must use it.
+        let outcome = core.relay_probe_board(Some("b1"), Some("COM99"));
+        assert_eq!(outcome.state, "online", "{}", outcome.detail);
+
+        assert_eq!(
+            recorder.calls.lock().expect("probe calls").as_slice(),
+            &[("COM25".to_owned(), 3), ("COM99".to_owned(), 3)]
+        );
+        core.shutdown();
+    }
+
+    #[test]
+    fn serial_connected_notice_is_recognized() {
+        assert!(is_serial_connected_notice(SERIAL_CONNECTED_NOTICE));
+        assert!(is_serial_connected_notice("  Connected.  "));
+        assert!(!is_serial_connected_notice(
+            "Connecting to COM8 @ 115200..."
+        ));
+        assert!(!is_serial_connected_notice(
+            "Could not connect to COM8: Access is denied"
+        ));
+        assert!(!is_serial_connected_notice(""));
     }
 }

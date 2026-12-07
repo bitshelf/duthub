@@ -13,11 +13,11 @@ name = "duthub_desktop"
 path = "src/lib.rs"
 
 [[bin]]
-name = "duthub"
+name = "duthub-client"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["no-console"]
 no-console = []
 
 [dependencies]

@@ -199,7 +199,16 @@ async fn connect_or_autostart(
 }
 
 /// Helper used by `--status` and `--stop` CLI commands to query a running daemon.
-pub async fn ping_daemon(config_dir: &Path) -> Result<(duthub_ipc::DaemonRecord, u64), String> {
+pub async fn ping_daemon(
+    config_dir: &Path,
+) -> Result<
+    (
+        duthub_ipc::DaemonRecord,
+        u64,
+        Option<duthub_proto::dto::HostRuntimeInfoDto>,
+    ),
+    String,
+> {
     let record = read_daemon_record(config_dir)?
         .ok_or_else(|| "daemon.json not found (duthubd is not running)".to_owned())?;
     let stream = connect_local(&record.endpoint)
@@ -221,7 +230,7 @@ pub async fn ping_daemon(config_dir: &Path) -> Result<(duthub_ipc::DaemonRecord,
         .await
         .map_err(|err| err.to_string())?
     {
-        Some(ServerFrame::Hello { epoch, .. }) => Ok((record, epoch)),
+        Some(ServerFrame::Hello { epoch, host, .. }) => Ok((record, epoch, host)),
         other => Err(format!("unexpected hello response: {other:?}")),
     }
 }

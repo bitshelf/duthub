@@ -106,6 +106,7 @@ fn all_library_crates_and_apps_forbid_unsafe_code() {
     for rel in [
         "apps/desktop/src/lib.rs",
         "apps/desktop/src/main.rs",
+        "apps/duthub/src/main.rs",
         "apps/duthub-tui/src/main.rs",
         "apps/duthubd/src/lib.rs",
         "apps/duthubd/src/main.rs",

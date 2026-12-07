@@ -18,8 +18,8 @@ use thiserror::Error;
 /// Current NDJSON wire protocol version negotiated during `hello`.
 pub const IPC_PROTO_VERSION: u32 = 1;
 
-/// Maximum serialized UTF-8 byte length of a single NDJSON frame (1 MiB).
-pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// Maximum serialized UTF-8 byte length of a single NDJSON frame (8 MiB).
+pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 /// Stable English wire error codes returned in [`IpcError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -130,12 +130,28 @@ pub enum Method {
     SessionWrite,
     #[serde(rename = "session.resize")]
     SessionResize,
+    #[serde(rename = "session.set_baud")]
+    SessionSetBaud,
+    #[serde(rename = "session.set_ending")]
+    SessionSetEnding,
+    #[serde(rename = "session.reconnect")]
+    SessionReconnect,
+    #[serde(rename = "session.reset")]
+    SessionReset,
+    #[serde(rename = "session.history")]
+    SessionHistory,
     #[serde(rename = "session.screen")]
     SessionScreen,
     #[serde(rename = "session.log_read")]
     SessionLogRead,
     #[serde(rename = "ports.list")]
     PortsList,
+    #[serde(rename = "heartbeat.status")]
+    HeartbeatStatus,
+    #[serde(rename = "heartbeat.probe")]
+    HeartbeatProbe,
+    #[serde(rename = "boot.learn_start")]
+    BootLearnStart,
 
     // Configuration (single-writer with base_revision)
     #[serde(rename = "config.get")]
@@ -154,6 +170,10 @@ pub enum Method {
     ConfigSaveAgents,
     #[serde(rename = "config.save_bindings")]
     ConfigSaveBindings,
+    #[serde(rename = "config.export")]
+    ConfigExport,
+    #[serde(rename = "config.import")]
+    ConfigImport,
 
     // Hardware control & relay hold-to-test
     #[serde(rename = "control.power")]
@@ -172,10 +192,22 @@ pub enum Method {
     RelayStatus,
     #[serde(rename = "relay.test")]
     RelayTest,
+    #[serde(rename = "relay.probe_board")]
+    RelayProbeBoard,
     #[serde(rename = "relay.hold_start")]
     RelayHoldStart,
     #[serde(rename = "relay.hold_stop")]
     RelayHoldStop,
+
+    // Flash tools
+    #[serde(rename = "flash.test_preset")]
+    FlashTestPreset,
+    #[serde(rename = "flash.list")]
+    FlashList,
+    #[serde(rename = "flash.update")]
+    FlashUpdate,
+    #[serde(rename = "flash.reboot")]
+    FlashReboot,
 
     // DutNode, OpenOCD, HID
     #[serde(rename = "node.describe")]
@@ -187,35 +219,111 @@ pub enum Method {
     #[serde(rename = "hid.exec")]
     HidExec,
 
-    // Agent host
+    // Agent host, Sandbox & LLM Providers
+    #[serde(rename = "sandbox.status")]
+    SandboxStatus,
     #[serde(rename = "agent.session_list")]
     AgentSessionList,
     #[serde(rename = "agent.session_start")]
     AgentSessionStart,
     #[serde(rename = "agent.session_stop")]
     AgentSessionStop,
+    #[serde(rename = "agent.cancel")]
+    AgentCancel,
     #[serde(rename = "agent.prompt")]
     AgentPrompt,
     #[serde(rename = "agent.transcript")]
     AgentTranscript,
+    #[serde(rename = "agent.probe")]
+    AgentProbe,
+    #[serde(rename = "agent.env_set")]
+    AgentEnvSet,
+    #[serde(rename = "agent.env_delete")]
+    AgentEnvDelete,
+    #[serde(rename = "provider.test")]
+    ProviderTest,
+    #[serde(rename = "provider.key_set")]
+    ProviderKeySet,
+    #[serde(rename = "provider.key_delete")]
+    ProviderKeyDelete,
 
     // MCP & A2A
     #[serde(rename = "mcp.status")]
     McpStatus,
     #[serde(rename = "mcp.export_config")]
     McpExportConfig,
+    #[serde(rename = "mcp.export_skill")]
+    McpExportSkill,
+    #[serde(rename = "mcp.credential_upsert")]
+    McpCredentialUpsert,
+    #[serde(rename = "mcp.credential_rotate")]
+    McpCredentialRotate,
+    #[serde(rename = "mcp.credential_delete")]
+    McpCredentialDelete,
     #[serde(rename = "a2a.status")]
     A2aStatus,
+    #[serde(rename = "a2a.get_token")]
+    A2aGetToken,
+    #[serde(rename = "a2a.rotate_token")]
+    A2aRotateToken,
+    #[serde(rename = "a2a.export_config")]
+    A2aExportConfig,
 
-    // Leases, Media, ADB, Tools, Alerts
+    // Leases, Media, USB/ADB/HDC, Tools, Alerts
+    #[serde(rename = "lease.status")]
+    LeaseStatus,
+    #[serde(rename = "lease.set_manual_control")]
+    LeaseSetManualControl,
+    #[serde(rename = "lease.force_takeover")]
+    LeaseForceTakeover,
     #[serde(rename = "lease.release_gui")]
     LeaseReleaseGui,
     #[serde(rename = "lease.resolve_inspection")]
     LeaseResolveInspection,
     #[serde(rename = "media.urls")]
     MediaUrls,
+    #[serde(rename = "media.list_devices")]
+    MediaListDevices,
+    #[serde(rename = "media.video_modes")]
+    MediaVideoModes,
+    #[serde(rename = "media.start")]
+    MediaStart,
+    #[serde(rename = "media.stop")]
+    MediaStop,
+    #[serde(rename = "media.status")]
+    MediaStatus,
+    #[serde(rename = "media.frame")]
+    MediaFrame,
+    #[serde(rename = "media.screenshot")]
+    MediaScreenshot,
+    #[serde(rename = "media.record_start")]
+    MediaRecordStart,
+    #[serde(rename = "media.record_stop")]
+    MediaRecordStop,
+    #[serde(rename = "media.preview_external")]
+    MediaPreviewExternal,
     #[serde(rename = "adb.list_devices")]
     AdbListDevices,
+    #[serde(rename = "adb.screencap")]
+    AdbScreencap,
+    #[serde(rename = "usb.list_devices")]
+    UsbListDevices,
+    #[serde(rename = "usb_shell.open")]
+    UsbShellOpen,
+    #[serde(rename = "usb_shell.close")]
+    UsbShellClose,
+    #[serde(rename = "usb_shell.write")]
+    UsbShellWrite,
+    #[serde(rename = "usb_shell.resize")]
+    UsbShellResize,
+    #[serde(rename = "usb_shell.screen")]
+    UsbShellScreen,
+    #[serde(rename = "tools.status")]
+    ToolsStatus,
+    #[serde(rename = "tools.install")]
+    ToolsInstall,
+    #[serde(rename = "tools.cancel")]
+    ToolsCancel,
     #[serde(rename = "alert.pending")]
     AlertPending,
     #[serde(rename = "alert.ack")]
@@ -330,6 +438,19 @@ pub enum ServerEvent {
         tool_id: String,
         ok: bool,
         message: String,
+    },
+    ToolDownloadBytes {
+        tool_id: String,
+        bytes_received: u64,
+        bytes_total: Option<u64>,
+    },
+    UsbShellScreen {
+        dut_id: String,
+        screen: duthub_core::ipc::ScreenSnapshot,
+    },
+    AgentTranscript {
+        dut_id: String,
+        entries: Vec<dto::TranscriptEntryDto>,
     },
     Lagged {
         count: u64,

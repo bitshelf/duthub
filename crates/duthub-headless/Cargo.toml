@@ -14,6 +14,7 @@ default = []
 real-hardware = ["duthub-device/real-hardware", "duthub-control/real-hardware"]
 
 [dependencies]
+base64.workspace = true
 duthub-a2a = { path = "../duthub-a2a" }
 duthub-adb = { path = "../duthub-adb" }
 duthub-agent = { path = "../duthub-agent" }
@@ -35,4 +36,5 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile.workspace = true
