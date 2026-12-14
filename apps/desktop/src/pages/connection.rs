@@ -6,7 +6,8 @@
 
 use duthub_core::HeartbeatConfig;
 use duthub_core::model::{
-    CaptureDevice, CaptureInput, DutA2aConfig, DutConfig, McpConfig, RelayConfig, SerialConfig,
+    CaptureDevice, CaptureInput, DEFAULT_AUX_CAPTURE_DESC, DEFAULT_CAMERA_CAPTURE_DESC,
+    DEFAULT_HDMI_CAPTURE_DESC, DutA2aConfig, DutConfig, McpConfig, RelayConfig, SerialConfig,
 };
 use duthub_proto::dto::{VideoModesDto, mcp_client_config, mcp_client_url, mcp_server_name};
 use gpui_kit::component::Disableable;
@@ -22,8 +23,8 @@ use crate::components::{BtnVariant, btn, copy_text, field, icon_btn, subtle, tog
 use crate::i18n;
 use crate::icons::icon;
 use crate::inputs::{
-    Dd, FormBinding, In, MediaField, MediaSourceKey, combobox, multiline_field, select_field,
-    text_field,
+    Dd, FormBinding, In, MediaField, MediaSourceKey, RelayField, combobox, multiline_field,
+    select_field, text_field,
 };
 use crate::theme::{MONO_FONT, Palette};
 use crate::workbench::Workbench;
@@ -141,6 +142,7 @@ impl Workbench {
                 })
             }
             In::Media(field) => dut.map_or_default(|d| media_field_value(field, d)),
+            In::Relay(field) => dut.map_or_default(|d| relay_field_value(field, d)),
             _ => self.form.drafts.get(&id).cloned().unwrap_or_default(),
         }
     }
@@ -247,6 +249,13 @@ impl Workbench {
                             self.apply_best_media_mode(src, &trimmed, true);
                         }
                     }
+                }
+            }
+            In::Relay(field) => {
+                if let Some(d) = self.selected_dut_mut()
+                    && relay_field_set(field, d, value)
+                {
+                    self.conn.dirty = true;
                 }
             }
             _ => {
@@ -420,7 +429,7 @@ impl Workbench {
     )]
     pub(crate) fn conn_select_field(
         &mut self,
-        key: &'static str,
+        key: impl Into<SharedString>,
         value: String,
         options: Vec<(String, usize)>,
         selected: Option<usize>,
@@ -457,7 +466,7 @@ impl Workbench {
         connect_after_save: bool,
         cx: &mut Context<Self>,
     ) {
-        self.release_active_hold();
+        self.release_all_holds();
         self.switcher.close();
         self.settings_overlay = None;
         self.clear_settings_search();
@@ -500,7 +509,7 @@ impl Workbench {
     }
 
     pub(crate) fn select_connection(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.release_active_hold();
+        self.release_all_holds();
         if let Some(dut) = self.duts.get(index).cloned() {
             self.selected_dut_id = Some(dut.id.clone());
             self.conn.editing_dut = Some(dut.clone());
@@ -836,7 +845,7 @@ pub fn render_connection(
             .child(serial_panel(w, p, window, cx))
             .child(mcp_panel(w, p, window, cx))
             .child(adb_panel(w, p, window, cx))
-            .child(relay_panel(w, p, cx))
+            .child(relay_panel(w, p, window, cx))
             .child(flash_panel(w, p, cx))
             .when(!creating, |form| {
                 form.child(connection_agent_panel(w, p, cx))
@@ -2075,6 +2084,28 @@ pub fn render_capture_bindings(
                                             MediaSourceKey::Device(i) => {
                                                 if i < d.media.devices.len() {
                                                     d.media.devices.remove(i);
+                                                    this.form.reset_fields_where(|f| {
+                                                        matches!(
+                                                            f,
+                                                            In::Media(
+                                                                MediaField::Name(
+                                                                    MediaSourceKey::Device(_)
+                                                                ) | MediaField::Description(
+                                                                    MediaSourceKey::Device(_)
+                                                                ) | MediaField::Video(
+                                                                    MediaSourceKey::Device(_)
+                                                                ) | MediaField::Audio(
+                                                                    MediaSourceKey::Device(_)
+                                                                ) | MediaField::Size(
+                                                                    MediaSourceKey::Device(_)
+                                                                ) | MediaField::Rate(
+                                                                    MediaSourceKey::Device(_)
+                                                                ) | MediaField::Port(
+                                                                    MediaSourceKey::Device(_)
+                                                                )
+                                                            )
+                                                        )
+                                                    });
                                                 }
                                             }
                                         }
@@ -2087,7 +2118,42 @@ pub fn render_capture_bindings(
             );
 
         if !collapsed {
+            let desc_placeholder = match src {
+                MediaSourceKey::Hdmi => DEFAULT_HDMI_CAPTURE_DESC,
+                MediaSourceKey::Camera => DEFAULT_CAMERA_CAPTURE_DESC,
+                MediaSourceKey::Device(_) => DEFAULT_AUX_CAPTURE_DESC,
+            };
+            if matches!(src, MediaSourceKey::Device(_)) {
+                card = card.child(field(
+                    i18n::label("name"),
+                    w.conn_text_field(
+                        In::Media(MediaField::Name(src)),
+                        &input.name,
+                        i18n::label("captureDeviceNamePlaceholder"),
+                        false,
+                        p,
+                        window,
+                        cx,
+                    ),
+                    None,
+                    p,
+                ));
+            }
             card = card
+                .child(field(
+                    i18n::label("captureDeviceDescLabel"),
+                    w.conn_text_field(
+                        In::Media(MediaField::Description(src)),
+                        &input.description,
+                        desc_placeholder,
+                        false,
+                        p,
+                        window,
+                        cx,
+                    ),
+                    None,
+                    p,
+                ))
                 .child(field(
                     "Video",
                     w.conn_combobox(
@@ -2399,6 +2465,7 @@ fn actions_row(
 const fn media_source_of(field: MediaField) -> MediaSourceKey {
     match field {
         MediaField::Name(s)
+        | MediaField::Description(s)
         | MediaField::Video(s)
         | MediaField::Audio(s)
         | MediaField::Size(s)
@@ -2420,6 +2487,7 @@ fn media_field_value(field: MediaField, dut: &DutConfig) -> String {
     let input = media_input(dut, media_source_of(field));
     match field {
         MediaField::Name(_) => input.name,
+        MediaField::Description(_) => input.description,
         MediaField::Video(_) => input.video,
         MediaField::Audio(_) => input.audio,
         MediaField::Size(_) => input.video_size,
@@ -2467,6 +2535,7 @@ fn media_field_set(field: MediaField, dut: &mut DutConfig, value: String) -> boo
     };
     match field {
         MediaField::Name(_) => target.name = value,
+        MediaField::Description(_) => target.description = value,
         MediaField::Video(_) => target.video = value,
         MediaField::Audio(_) => target.audio = value,
         MediaField::Size(_) => target.video_size = value,
@@ -2474,4 +2543,53 @@ fn media_field_set(field: MediaField, dut: &mut DutConfig, value: String) -> boo
         _ => return false,
     }
     true
+}
+
+fn relay_field_value(field: RelayField, dut: &DutConfig) -> String {
+    let RelayConfig::UsbBoard { channels, .. } = &dut.relay else {
+        return String::new();
+    };
+    match field {
+        RelayField::BuiltinDesc(role) => {
+            channels.descriptions.get(role).cloned().unwrap_or_default()
+        }
+        RelayField::CustomName(idx) => channels
+            .custom_keys
+            .get(idx)
+            .map_or_default(|k| k.name.clone()),
+        RelayField::CustomDesc(idx) => channels
+            .custom_keys
+            .get(idx)
+            .map_or_default(|k| k.description.clone()),
+    }
+}
+
+fn relay_field_set(field: RelayField, dut: &mut DutConfig, value: String) -> bool {
+    let RelayConfig::UsbBoard { channels, .. } = &mut dut.relay else {
+        return false;
+    };
+    match field {
+        RelayField::BuiltinDesc(role) => {
+            if value.trim().is_empty() {
+                channels.descriptions.remove(role);
+            } else {
+                channels.descriptions.insert(role.to_owned(), value);
+            }
+            true
+        }
+        RelayField::CustomName(idx) => {
+            let Some(key) = channels.custom_keys.get_mut(idx) else {
+                return false;
+            };
+            key.name = value;
+            true
+        }
+        RelayField::CustomDesc(idx) => {
+            let Some(key) = channels.custom_keys.get_mut(idx) else {
+                return false;
+            };
+            key.description = value;
+            true
+        }
+    }
 }

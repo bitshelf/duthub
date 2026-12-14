@@ -5,7 +5,8 @@ use duthub_remote::ConnectionState;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window, div,
+    px,
 };
 
 use crate::components::{BtnVariant, btn, field, subtle};
@@ -70,6 +71,7 @@ pub fn render_settings_overlay(
             sidebar_items = sidebar_items.child(
                 div()
                     .id(id)
+                    .test_support()
                     .w_full()
                     .px(px(10.0))
                     .py(px(8.0))
@@ -106,6 +108,7 @@ pub fn render_settings_overlay(
         let count = results.len().to_string();
         let mut results_list = div()
             .id("settings-search-results")
+            .test_support()
             .flex()
             .flex_col()
             .gap(px(2.0))
@@ -130,6 +133,7 @@ pub fn render_settings_overlay(
             results_list = results_list.child(
                 div()
                     .id(SharedString::from(format!("settings-search-hit-{index}")))
+                    .test_support()
                     .w_full()
                     .px(px(10.0))
                     .py(px(6.0))
@@ -217,6 +221,7 @@ pub fn render_settings_overlay(
 
     div()
         .id("settings-overlay-root")
+        .test_support()
         .absolute()
         .inset_0()
         .bg(p.backdrop)
@@ -302,6 +307,7 @@ pub fn render_settings_overlay(
                                 .child(
                                     div()
                                         .id("btn-close-settings")
+                                        .test_support()
                                         .w(px(30.0))
                                         .h(px(30.0))
                                         .rounded(px(7.0))
@@ -509,6 +515,7 @@ fn render_remote_hosts_page(
             .child(
                 div()
                     .id("remote-row-local")
+                    .test_support()
                     .flex_1()
                     .flex()
                     .flex_col()
@@ -594,6 +601,7 @@ fn render_remote_hosts_page(
                 .child(
                     div()
                         .id(SharedString::from(format!("remote-row-{}", entry.id)))
+                        .test_support()
                         .flex_1()
                         .flex()
                         .items_center()

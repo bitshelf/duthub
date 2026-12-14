@@ -751,7 +751,7 @@ impl Workbench {
             self.status_toast = Some(format!("Cancel failed: {err}"));
         } else {
             self.settings_ui.tool_progress.remove(tool_id);
-            self.refresh_usb_and_tools();
+            self.refresh_tools_status();
         }
     }
 
@@ -833,7 +833,8 @@ impl Workbench {
         self.persist_settings(next);
         self.form.drafts.remove(&In::AdbExe);
         self.form.drafts.remove(&In::HdcExe);
-        self.refresh_usb_and_tools();
+        self.refresh_tools_status();
+        self.request_adb_refresh();
         self.status_toast = Some(i18n::label("debugToolsSaved").to_owned());
     }
 

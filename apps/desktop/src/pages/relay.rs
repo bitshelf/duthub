@@ -1,18 +1,18 @@
 //! Control device (relay board) management and per-DUT relay channel bindings + Hold-to-Test.
 
-use duthub_core::model::{RelayBoard, RelayChannels, RelayConfig, RelayDriverKind};
+use duthub_core::model::{CustomRelayKey, RelayBoard, RelayChannels, RelayConfig, RelayDriverKind};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{Disableable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    Context, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use crate::components::{BtnVariant, btn, chip, icon_btn, subtle, toggle};
+use crate::components::{BtnVariant, btn, icon_btn, subtle, toggle};
 use crate::i18n;
-use crate::inputs::In;
+use crate::inputs::{In, RelayField};
 use crate::theme::Palette;
 use crate::workbench::Workbench;
 
@@ -488,9 +488,19 @@ pub fn render_relay_boards(
         .child(detail)
 }
 
-/// Panel #4 in Connection Management: Control Device / Relay board selector + 4 channel pickers +
-/// per-channel Hold-to-Test with mandatory release on mouse-up, mouse-leave, blur, and close.
-pub fn relay_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Workbench>) -> Div {
+/// Panel #4 in Connection Management: Control Device / Relay board selector +
+/// 4 built-in rows (power, reset, powerKey, download) + custom relay keys +
+/// per-row description & concurrent toggle test switches.
+#[expect(
+    clippy::too_many_lines,
+    reason = "renders relay board selector, 4 built-in channels with descriptions/test switches, and dynamic custom relay keys"
+)]
+pub fn relay_panel(
+    w: &mut Workbench,
+    p: &'static Palette,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> Div {
     let Some(dut) = w.selected_dut_view().cloned() else {
         return div();
     };
@@ -503,28 +513,62 @@ pub fn relay_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Work
         .collect();
     let initial_board = boards.first().map(|b| b.id.clone());
     let enabled = !matches!(dut.relay, RelayConfig::Disabled);
+    let can_add_custom = matches!(dut.relay, RelayConfig::UsbBoard { .. });
     let header = ConnectionPanel::new("relay", "bolt", i18n::label("relay")).control(
-        toggle("dut-relay-toggle", enabled, p)
-            .disabled(!enabled && initial_board.is_none())
-            .on_click(cx.listener(move |this, checked, _, cx| {
-                let relay = if *checked {
-                    let Some(board_id) = initial_board.clone() else {
-                        return;
-                    };
-                    RelayConfig::UsbBoard {
-                        board_id,
-                        channels: RelayChannels::default(),
-                    }
-                } else {
-                    this.release_active_hold();
-                    RelayConfig::Disabled
-                };
-                if let Some(d) = this.selected_dut_mut() {
-                    d.relay = relay;
-                    this.conn.dirty = true;
-                }
-                cx.notify();
-            })),
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .when(can_add_custom, |row| {
+                row.child(
+                    btn(
+                        "add-relay-key",
+                        i18n::label("addRelayKey"),
+                        BtnVariant::Tiny,
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(d) = this.selected_dut_mut()
+                            && let RelayConfig::UsbBoard { channels, .. } = &mut d.relay
+                        {
+                            let next_idx = channels.custom_keys.len() + 1;
+                            let raw_uuid = uuid::Uuid::new_v4().simple().to_string();
+                            let short = &raw_uuid[..8.min(raw_uuid.len())];
+                            channels.custom_keys.push(CustomRelayKey {
+                                id: format!("key-{short}"),
+                                name: format!("Key {next_idx}"),
+                                description: String::new(),
+                                channel: None,
+                            });
+                            this.conn.dirty = true;
+                        }
+                        cx.notify();
+                    })),
+                )
+            })
+            .child(
+                toggle("dut-relay-toggle", enabled, p)
+                    .disabled(!enabled && initial_board.is_none())
+                    .on_click(cx.listener(move |this, checked, _, cx| {
+                        let relay = if *checked {
+                            let Some(board_id) = initial_board.clone() else {
+                                return;
+                            };
+                            RelayConfig::UsbBoard {
+                                board_id,
+                                channels: RelayChannels::default(),
+                            }
+                        } else {
+                            this.release_all_holds();
+                            RelayConfig::Disabled
+                        };
+                        if let Some(d) = this.selected_dut_mut() {
+                            d.relay = relay;
+                            this.conn.dirty = true;
+                        }
+                        cx.notify();
+                    })),
+            ),
     );
     if !enabled {
         return header.render(w, None, p, cx);
@@ -562,7 +606,7 @@ pub fn relay_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Work
         options,
         selected_option,
         std::sync::Arc::new(move |this, idx, _, cx| {
-            this.release_active_hold();
+            this.release_all_holds();
             if idx == 0 {
                 if let Some(d) = this.selected_dut_mut() {
                     d.relay = RelayConfig::Disabled;
@@ -603,29 +647,43 @@ pub fn relay_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Work
             return header.render(w, Some(body), p, cx);
         };
 
+        let ch_options: Vec<(String, usize)> = (1..=usize::from(available_channels))
+            .map(|c| (format!("CH {c}"), c))
+            .collect();
+
         let rows = [
-            ("relay-power", i18n::label("powerSupply"), channels.power),
-            ("relay-reset", i18n::label("reset"), channels.reset),
+            (
+                "relay-power",
+                "power",
+                i18n::label("powerSupply"),
+                channels.power,
+            ),
+            ("relay-reset", "reset", i18n::label("reset"), channels.reset),
             (
                 "relay-power-key",
+                "powerKey",
                 i18n::label("powerKey"),
                 channels.power_key,
             ),
-            ("relay-maskrom", "Maskrom", channels.maskrom),
+            (
+                "relay-download",
+                "download",
+                i18n::label("download"),
+                channels.download,
+            ),
         ];
 
-        for (key, label, channel) in rows {
-            let ch_options: Vec<(String, usize)> = (1..=usize::from(available_channels))
-                .map(|c| (format!("CH {c}"), c))
-                .collect();
+        for (key, role_key, label, channel) in rows {
             let current =
                 channel.map_or_else(|| i18n::label("unbound").to_owned(), |c| format!("CH {c}"));
+            let target_dut = dut.id.clone();
             let ch_select = w.conn_select_field(
                 key,
                 current,
-                ch_options,
+                ch_options.clone(),
                 channel.map(usize::from),
                 std::sync::Arc::new(move |this, val, _, cx| {
+                    this.stop_hold_channel(&target_dut, key);
                     set_relay_channel(this, key, u8::try_from(val).ok());
                     cx.notify();
                 }),
@@ -633,13 +691,11 @@ pub fn relay_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Work
                 cx,
             );
 
-            let mut row = div()
+            let target_dut = dut.id.clone();
+            let mut top = div()
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .py(px(5.))
-                .border_t_1()
-                .border_color(p.line)
                 .child(
                     div().w(px(104.)).flex_none().child(
                         Checkbox::new(format!("{key}-enabled"))
@@ -649,7 +705,7 @@ pub fn relay_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Work
                                 if *checked {
                                     this.form.open_dd = Some(key.into());
                                 } else {
-                                    this.release_active_hold();
+                                    this.stop_hold_channel(&target_dut, key);
                                     set_relay_channel(this, key, None);
                                     this.form.open_dd = None;
                                 }
@@ -669,50 +725,197 @@ pub fn relay_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Work
                 .filter(|c| *c > 0 && *c <= available_channels)
                 .filter(|_| !w.conn.editing_new_connection)
             {
-                let target_dut = dut.id.clone();
-                let held = w
-                    .conn
-                    .holding_relay_binding
-                    .as_ref()
-                    .is_some_and(|(d, b)| d == &dut.id && *b == key);
-                let ready = w.holding_relay.is_none();
-                let hold_chip = chip(format!("{key}-hold"), i18n::label("relayHold"), p)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .h(px(32.))
-                    .min_w(px(88.))
-                    .flex_none()
-                    .when(held, |el| el.bg(p.accent_weak).text_color(p.accent))
-                    .when(ready, |el| {
-                        el.cursor_pointer().on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.start_hold_channel(&target_dut, key, ch);
-                                cx.notify();
-                            }),
-                        )
-                    })
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.release_active_hold();
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_up_out(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.release_active_hold();
-                            cx.notify();
-                        }),
-                    );
-                row = row.child(hold_chip);
+                let held = w.is_relay_binding_held(&dut.id, key);
+                top = top.child(render_relay_test_toggle(
+                    format!("{key}-test-toggle"),
+                    held,
+                    dut.id.clone(),
+                    key.to_owned(),
+                    ch,
+                    p,
+                    cx,
+                ));
+            }
+
+            let mut row = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .py(px(5.))
+                .border_t_1()
+                .border_color(p.line)
+                .child(top);
+            if channel.is_some() {
+                let desc_val = channels
+                    .descriptions
+                    .get(role_key)
+                    .cloned()
+                    .unwrap_or_default();
+                let desc_input = w.conn_text_field(
+                    In::Relay(RelayField::BuiltinDesc(role_key)),
+                    &desc_val,
+                    RelayChannels::default_description(role_key),
+                    false,
+                    p,
+                    window,
+                    cx,
+                );
+                row = row.child(desc_input);
             }
             body = body.child(row);
         }
+
+        for (idx, custom) in channels.custom_keys.iter().enumerate() {
+            let binding_key = format!("custom:{}", custom.id);
+            let dd_key = format!("relay-custom-{idx}");
+            let current = custom
+                .channel
+                .map_or_else(|| i18n::label("unbound").to_owned(), |c| format!("CH {c}"));
+            let target_dut_select = dut.id.clone();
+            let hold_key_select = binding_key.clone();
+            let ch_select = w.conn_select_field(
+                dd_key,
+                current,
+                ch_options.clone(),
+                custom.channel.map(usize::from),
+                std::sync::Arc::new(move |this, val, _, cx| {
+                    this.stop_hold_channel(&target_dut_select, &hold_key_select);
+                    if let Some(d) = this.selected_dut_mut()
+                        && let RelayConfig::UsbBoard { channels, .. } = &mut d.relay
+                        && let Some(slot) = channels.custom_keys.get_mut(idx)
+                    {
+                        slot.channel = u8::try_from(val).ok();
+                        this.conn.dirty = true;
+                    }
+                    cx.notify();
+                }),
+                p,
+                cx,
+            );
+            let name_input = w.conn_text_field(
+                In::Relay(RelayField::CustomName(idx)),
+                &custom.name,
+                i18n::label("relayKeyNamePlaceholder"),
+                false,
+                p,
+                window,
+                cx,
+            );
+            let desc_input = w.conn_text_field(
+                In::Relay(RelayField::CustomDesc(idx)),
+                &custom.description,
+                i18n::label("relayKeyDescPlaceholder"),
+                false,
+                p,
+                window,
+                cx,
+            );
+
+            let mut top = div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(div().w(px(104.)).flex_none().child(name_input))
+                .child(
+                    div()
+                        .w(px(120.))
+                        .flex_shrink_1()
+                        .min_w(px(76.))
+                        .child(ch_select),
+                );
+
+            if let Some(ch) = custom
+                .channel
+                .filter(|c| *c > 0 && *c <= available_channels)
+                .filter(|_| !w.conn.editing_new_connection)
+            {
+                let held = w.is_relay_binding_held(&dut.id, &binding_key);
+                top = top.child(render_relay_test_toggle(
+                    format!("relay-custom-{idx}-test-toggle"),
+                    held,
+                    dut.id.clone(),
+                    binding_key.clone(),
+                    ch,
+                    p,
+                    cx,
+                ));
+            } else {
+                top = top.child(div().ml_auto());
+            }
+
+            let target_dut_del = dut.id.clone();
+            let hold_key_del = binding_key;
+            top = top.child(
+                icon_btn(format!("relay-custom-del-{idx}"), "trash", p)
+                    .tooltip(i18n::label("removeRelayKey"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.stop_hold_channel(&target_dut_del, &hold_key_del);
+                        if let Some(d) = this.selected_dut_mut()
+                            && let RelayConfig::UsbBoard { channels, .. } = &mut d.relay
+                            && idx < channels.custom_keys.len()
+                        {
+                            channels.custom_keys.remove(idx);
+                            this.form.reset_fields_where(|f| {
+                                matches!(
+                                    f,
+                                    In::Relay(
+                                        RelayField::CustomName(_) | RelayField::CustomDesc(_)
+                                    )
+                                )
+                            });
+                            this.conn.dirty = true;
+                        }
+                        cx.notify();
+                    })),
+            );
+
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .py(px(5.))
+                    .border_t_1()
+                    .border_color(p.line)
+                    .child(top)
+                    .child(desc_input),
+            );
+        }
     }
     header.render(w, Some(body), p, cx)
+}
+
+fn render_relay_test_toggle(
+    toggle_id: String,
+    held: bool,
+    target_dut: String,
+    binding_key: String,
+    channel: u8,
+    p: &'static Palette,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    div()
+        .ml_auto()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .flex_none()
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(if held { p.accent } else { p.muted })
+                .child(i18n::label("relayHold")),
+        )
+        .child(toggle(toggle_id, held, p).on_click(cx.listener(
+            move |this, checked: &bool, _, cx| {
+                if *checked {
+                    this.start_hold_channel(&target_dut, &binding_key, channel);
+                } else {
+                    this.stop_hold_channel(&target_dut, &binding_key);
+                }
+                cx.notify();
+            },
+        )))
 }
 
 fn set_relay_channel(w: &mut Workbench, key: &str, channel: Option<u8>) {
@@ -723,7 +926,7 @@ fn set_relay_channel(w: &mut Workbench, key: &str, channel: Option<u8>) {
             "relay-power" => &mut channels.power,
             "relay-reset" => &mut channels.reset,
             "relay-power-key" => &mut channels.power_key,
-            "relay-maskrom" => &mut channels.maskrom,
+            "relay-download" => &mut channels.download,
             _ => return,
         };
         *slot = channel;

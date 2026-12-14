@@ -49,8 +49,8 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy workspace (all targets)
         run: cargo clippy --workspace --all-targets --config .cargo/ci-config.toml -- -D warnings
-      - name: Test headless, daemon, and TUI crates
-        run: cargo test --workspace --exclude duthub-desktop --exclude duthub --config .cargo/ci-config.toml
+      - name: Test workspace including desktop GPUI tests
+        run: cargo test --workspace --exclude duthub --config .cargo/ci-config.toml
 
   linux-aarch64-musl:
     runs-on: ubuntu-latest

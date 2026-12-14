@@ -128,8 +128,8 @@ pub fn chip(id: impl Into<SharedString>, label: &str, p: &Palette) -> Stateful<D
 
 /// Controlled switch helper.
 #[must_use]
-pub fn toggle(id: &'static str, on: bool, p: &Palette) -> Switch {
-    Switch::new(id)
+pub fn toggle(id: impl Into<SharedString>, on: bool, p: &Palette) -> Switch {
+    Switch::new(id.into())
         .checked(on)
         .color(gpui_kit::Hsla::from(p.accent))
 }

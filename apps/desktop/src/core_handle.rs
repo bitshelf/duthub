@@ -4,6 +4,7 @@
 //! results from a previous daemon target are cleanly discarded by the UI.
 
 use std::fmt;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,8 +19,8 @@ use duthub_core::model::{DutConfig, DutsFile, SettingsFile};
 use duthub_core::node::DutNodeSummary;
 use duthub_core::util::lock_unpoisoned;
 use duthub_ipc::{
-    DEFAULT_SPAWN_TIMEOUT, IpcClient, connect_local, ensure_local_daemon, read_daemon_record,
-    sibling_daemon_executable,
+    DEFAULT_SPAWN_TIMEOUT, IpcClient, connect_local, ensure_local_daemon_with_parent,
+    read_daemon_record, remove_daemon_record, sibling_daemon_executable,
 };
 use duthub_proto::dto::{
     AgentSessionSummaryDto, DaemonStatusDto, ExportedClientConfigDto, HeartbeatStatusDto,
@@ -111,9 +112,31 @@ pub struct SessionScreenPayload {
     pub recent_chunks: Vec<SerialChunkDto>,
 }
 
+/// Tokio runtime wrapper that bounds shutdown on drop so an unresponsive
+/// blocking task cannot stall desktop teardown indefinitely.
+struct BoundedRuntime(Option<Runtime>);
+
+impl Deref for BoundedRuntime {
+    type Target = Runtime;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_ref()
+            .expect("CoreHandle runtime stays alive until Drop")
+    }
+}
+
+impl Drop for BoundedRuntime {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_timeout(Duration::from_secs(1));
+        }
+    }
+}
+
 /// Thread-safe handle owned by the desktop UI for talking to `duthubd`.
 pub struct CoreHandle {
-    runtime: Arc<Runtime>,
+    runtime: BoundedRuntime,
     transport: Mutex<Option<Arc<ClientTransport>>>,
     target: Mutex<TargetIdentity>,
     connection_state: Mutex<ConnectionState>,
@@ -123,6 +146,7 @@ pub struct CoreHandle {
     event_watcher: Mutex<Option<JoinHandle<()>>>,
     serial_writer: Mutex<Option<SerialWriteTx>>,
     serial_writer_task: Mutex<Option<JoinHandle<()>>>,
+    local_daemon_pid: Mutex<Option<u32>>,
     local_config_dir: PathBuf,
     local_workdir: PathBuf,
     explicit_workdir: Option<PathBuf>,
@@ -157,14 +181,14 @@ impl CoreHandle {
         explicit_workdir: Option<PathBuf>,
         embedded_daemon: bool,
     ) -> Result<Arc<Self>> {
-        let runtime = Arc::new(
+        let runtime = BoundedRuntime(Some(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .thread_name("duthub-desktop-ipc")
                 .enable_all()
                 .build()
                 .context("build desktop IPC tokio runtime")?,
-        );
+        ));
         Ok(Arc::new(Self {
             runtime,
             transport: Mutex::new(None),
@@ -176,6 +200,7 @@ impl CoreHandle {
             event_watcher: Mutex::new(None),
             serial_writer: Mutex::new(None),
             serial_writer_task: Mutex::new(None),
+            local_daemon_pid: Mutex::new(None),
             local_config_dir,
             local_workdir,
             explicit_workdir,
@@ -316,16 +341,22 @@ impl CoreHandle {
         };
         let client = self
             .runtime
-            .block_on(ensure_local_daemon(
+            .block_on(ensure_local_daemon_with_parent(
                 &self.local_config_dir,
                 &daemon_exe,
                 self.explicit_workdir.as_deref(),
                 0,
+                Some(std::process::id()),
                 &self.client_name,
                 locale,
                 DEFAULT_SPAWN_TIMEOUT,
             ))
             .context("connect to local duthubd")?;
+        let daemon_pid = read_daemon_record(&self.local_config_dir)
+            .ok()
+            .flatten()
+            .map(|r| r.pid);
+        *lock_unpoisoned(&self.local_daemon_pid) = daemon_pid;
         let handshake = client.handshake().clone();
         self.epoch.fetch_add(1, Ordering::AcqRel);
         *lock_unpoisoned(&self.target) = TargetIdentity::local();
@@ -428,12 +459,12 @@ impl CoreHandle {
     /// dedicated runtime. Unlike [`Self::call_with_timeout`], this never blocks
     /// the calling thread; a target switch drops the old transport, so a late
     /// request cannot land on the replacement daemon.
-    fn spawn_transport_call(
+    fn spawn_transport_call_value(
         &self,
         method: Method,
         params: Value,
         timeout: Duration,
-    ) -> Result<tokio::task::JoinHandle<Result<()>>> {
+    ) -> Result<tokio::task::JoinHandle<Result<Value>>> {
         let transport = lock_unpoisoned(&self.transport)
             .clone()
             .context("not connected to duthubd")?;
@@ -442,8 +473,42 @@ impl CoreHandle {
             tokio::time::timeout(timeout, transport.client().call(method, params))
                 .await
                 .map_err(|_| anyhow::anyhow!("RPC {method_name} timed out after {timeout:?}"))?
-                .map_err(|err| anyhow::anyhow!("{err}"))?;
+                .map_err(|err| anyhow::anyhow!("{err}"))
+        }))
+    }
+
+    fn spawn_transport_call(
+        &self,
+        method: Method,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<tokio::task::JoinHandle<Result<()>>> {
+        let task = self.spawn_transport_call_value(method, params, timeout)?;
+        Ok(self.runtime.spawn(async move {
+            task.await
+                .map_err(|err| anyhow::anyhow!("RPC task failed: {err}"))??;
             Ok(())
+        }))
+    }
+
+    fn spawn_media_string_field(
+        &self,
+        method: Method,
+        dut_id: &str,
+        source: Option<&str>,
+        field: &'static str,
+        timeout: Duration,
+    ) -> Result<tokio::task::JoinHandle<Result<String>>> {
+        let task = self.spawn_transport_call_value(
+            method,
+            json!({ "dutId": dut_id, "source": source }),
+            timeout,
+        )?;
+        Ok(self.runtime.spawn(async move {
+            let val = task
+                .await
+                .map_err(|err| anyhow::anyhow!("RPC task failed: {err}"))??;
+            Ok(val[field].as_str().unwrap_or_default().to_owned())
         }))
     }
 
@@ -472,6 +537,82 @@ impl CoreHandle {
             Method::MediaStop,
             json!({ "dutId": dut_id, "source": source, "force": force }),
             Duration::from_secs(10),
+        )
+    }
+
+    /// Query active daemon capture stream statuses without blocking the caller.
+    pub fn spawn_media_status(
+        &self,
+    ) -> Result<tokio::task::JoinHandle<Result<Vec<MediaStreamStatusDto>>>> {
+        let task = self.spawn_transport_call_value(
+            Method::MediaStatus,
+            json!({}),
+            Duration::from_secs(10),
+        )?;
+        Ok(self.runtime.spawn(async move {
+            let val = task
+                .await
+                .map_err(|err| anyhow::anyhow!("RPC task failed: {err}"))??;
+            serde_json::from_value(val["streams"].clone())
+                .context("parse MediaStreamStatusDto list")
+        }))
+    }
+
+    /// Capture one PNG screenshot without blocking the calling thread.
+    pub fn spawn_media_screenshot(
+        &self,
+        dut_id: &str,
+        source: Option<&str>,
+    ) -> Result<tokio::task::JoinHandle<Result<String>>> {
+        self.spawn_media_string_field(
+            Method::MediaScreenshot,
+            dut_id,
+            source,
+            "path",
+            Duration::from_secs(30),
+        )
+    }
+
+    /// Start manual recording without blocking the calling thread.
+    pub fn spawn_media_record_start(
+        &self,
+        dut_id: &str,
+        source: Option<&str>,
+    ) -> Result<tokio::task::JoinHandle<Result<String>>> {
+        self.spawn_media_string_field(
+            Method::MediaRecordStart,
+            dut_id,
+            source,
+            "path",
+            Duration::from_secs(30),
+        )
+    }
+
+    /// Stop manual recording without blocking the calling thread.
+    pub fn spawn_media_record_stop(
+        &self,
+        dut_id: &str,
+        source: Option<&str>,
+    ) -> Result<tokio::task::JoinHandle<Result<()>>> {
+        self.spawn_transport_call(
+            Method::MediaRecordStop,
+            json!({ "dutId": dut_id, "source": source }),
+            Duration::from_secs(10),
+        )
+    }
+
+    /// Launch external `ffplay` preview without blocking the calling thread.
+    pub fn spawn_media_preview_external(
+        &self,
+        dut_id: &str,
+        source: Option<&str>,
+    ) -> Result<tokio::task::JoinHandle<Result<String>>> {
+        self.spawn_media_string_field(
+            Method::MediaPreviewExternal,
+            dut_id,
+            source,
+            "url",
+            Duration::from_secs(30),
         )
     }
 
@@ -656,7 +797,7 @@ impl CoreHandle {
         Ok((screen, seq))
     }
 
-    /// Run a named `DutNode` recipe (`reboot`, `enter_maskrom`, `enter_loader`, `flash_boot`).
+    /// Run a named `DutNode` recipe (`reboot`, `reboot_into_download`).
     pub fn node_run_recipe(&self, dut_id: &str, recipe: &str) -> Result<Value> {
         self.call(
             Method::NodeRunRecipe,
@@ -668,24 +809,6 @@ impl CoreHandle {
     pub fn node_describe(&self, dut_id: &str) -> Result<DutNodeSummary> {
         let val = self.call(Method::NodeDescribe, json!({ "dutId": dut_id }))?;
         serde_json::from_value(val).context("parse DutNodeSummary")
-    }
-
-    /// Start a hold-to-test relay channel (auto-released on disconnect/blur).
-    pub fn relay_hold_start(&self, dut_id: &str, role: &str) -> Result<()> {
-        self.call(
-            Method::RelayHoldStart,
-            json!({ "dutId": dut_id, "role": role }),
-        )?;
-        Ok(())
-    }
-
-    /// Stop a hold-to-test relay channel.
-    pub fn relay_hold_stop(&self, dut_id: &str, role: &str) -> Result<()> {
-        self.call(
-            Method::RelayHoldStop,
-            json!({ "dutId": dut_id, "role": role }),
-        )?;
-        Ok(())
     }
 
     /// Query MCP HTTP listener status and advertised LAN host on the target daemon.
@@ -701,6 +824,18 @@ impl CoreHandle {
             None => json!({}),
         };
         let val = self.call(Method::McpExportConfig, params)?;
+        serde_json::from_value(val).context("parse ExportedClientConfigDto")
+    }
+
+    /// Export `.mcp.json` and plaintext Bearer token for a specific global MCP credential.
+    pub fn mcp_export_config_for_credential(
+        &self,
+        credential_id: &str,
+    ) -> Result<ExportedClientConfigDto> {
+        let val = self.call(
+            Method::McpExportConfig,
+            json!({ "credentialId": credential_id }),
+        )?;
         serde_json::from_value(val).context("parse ExportedClientConfigDto")
     }
 
@@ -957,18 +1092,9 @@ impl CoreHandle {
         Ok(())
     }
 
-    pub fn control_enter_maskrom(&self, dut_id: &str, hold_ms: u64) -> Result<()> {
+    pub fn control_enter_download(&self, dut_id: &str, hold_ms: u64) -> Result<()> {
         self.call_with_timeout(
-            Method::ControlEnterMaskrom,
-            json!({ "dutId": dut_id, "holdMs": hold_ms }),
-            Duration::from_secs(30),
-        )?;
-        Ok(())
-    }
-
-    pub fn control_enter_loader(&self, dut_id: &str, hold_ms: u64) -> Result<()> {
-        self.call_with_timeout(
-            Method::ControlEnterLoader,
+            Method::ControlEnterDownload,
             json!({ "dutId": dut_id, "holdMs": hold_ms }),
             Duration::from_secs(30),
         )?;
@@ -1004,11 +1130,16 @@ impl CoreHandle {
         Ok(())
     }
 
-    pub fn relay_hold_start_board(&self, board_id: &str, channel: u8) -> Result<()> {
+    pub fn relay_hold_stop_channel(&self, dut_id: &str, channel: u8) -> Result<()> {
         self.call(
-            Method::RelayHoldStart,
-            json!({ "boardId": board_id, "channel": channel }),
+            Method::RelayHoldStop,
+            json!({ "dutId": dut_id, "channel": channel }),
         )?;
+        Ok(())
+    }
+
+    pub fn relay_hold_stop_all(&self) -> Result<()> {
+        self.call(Method::RelayHoldStop, json!({}))?;
         Ok(())
     }
 
@@ -1420,11 +1551,19 @@ impl CoreHandle {
     }
 
     /// Gracefully shut down the local companion `duthubd` process (idempotent),
-    /// waiting up to 3 seconds for `duthubd` to close serial ports, relays,
-    /// MCP/A2A listeners, and Agent subprocesses before returning.
+    /// waiting up to 6 seconds for `duthubd` to close serial ports, relays,
+    /// MCP/A2A listeners, and Agent subprocesses before forcefully terminating a
+    /// hung local daemon PID.
     ///
     /// Never shuts down a remote SSH-connected `duthubd` server.
     pub fn shutdown_local_daemon(&self) {
+        let record_pid = read_daemon_record(&self.local_config_dir)
+            .ok()
+            .flatten()
+            .map(|r| r.pid);
+        let cached_pid = *lock_unpoisoned(&self.local_daemon_pid);
+        let target_pid = record_pid.or(cached_pid);
+
         let is_remote = lock_unpoisoned(&self.target).is_remote;
         if is_remote {
             // Drop the remote SSH transport cleanly without shutting down the remote host.
@@ -1432,58 +1571,105 @@ impl CoreHandle {
         } else {
             let transport = self.take_transport();
             if let Some(t) = transport {
-                self.runtime.block_on(async move {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        t.client().call(Method::DaemonShutdown, json!({})),
+                let sent_ok = self.runtime.block_on(async move {
+                    matches!(
+                        tokio::time::timeout(
+                            Duration::from_secs(2),
+                            t.client().call(Method::DaemonShutdown, json!({})),
+                        )
+                        .await,
+                        Ok(Ok(_))
                     )
-                    .await;
                 });
-                self.wait_for_local_daemon_exit();
-                return;
+                if sent_ok {
+                    self.wait_for_local_daemon_exit(target_pid);
+                    *lock_unpoisoned(&self.local_daemon_pid) = None;
+                    return;
+                }
             }
         }
 
-        // Fallback: if we switched away to a remote host or already dropped the local
-        // transport, stop any running local companion daemon tied to `local_config_dir`.
-        let Ok(Some(record)) = read_daemon_record(&self.local_config_dir) else {
-            return;
-        };
-        let client_name = self.client_name.clone();
-        self.runtime.block_on(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                if let Ok(stream) = connect_local(&record.endpoint).await
-                    && let Ok(client) =
-                        IpcClient::connect_stream(stream, &client_name, &record.token, "en-US")
-                            .await
-                {
-                    let _ = client.call(Method::DaemonShutdown, json!({})).await;
-                }
-            })
-            .await;
-        });
-        self.wait_for_local_daemon_exit();
+        // Fallback: if we switched away to a remote host, already dropped the local
+        // transport, or the cached transport failed, stop any running local
+        // companion daemon tied to `local_config_dir`.
+        if let Ok(Some(record)) = read_daemon_record(&self.local_config_dir) {
+            let client_name = self.client_name.clone();
+            self.runtime.block_on(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    if let Ok(stream) = connect_local(&record.endpoint).await
+                        && let Ok(client) =
+                            IpcClient::connect_stream(stream, &client_name, &record.token, "en-US")
+                                .await
+                    {
+                        let _ = client.call(Method::DaemonShutdown, json!({})).await;
+                    }
+                })
+                .await;
+            });
+            self.wait_for_local_daemon_exit(target_pid.or(Some(record.pid)));
+        } else {
+            self.wait_for_local_daemon_exit(target_pid);
+        }
+        *lock_unpoisoned(&self.local_daemon_pid) = None;
     }
 
-    fn wait_for_local_daemon_exit(&self) {
-        let config_dir = self.local_config_dir.clone();
-        self.runtime.block_on(async move {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            loop {
-                match read_daemon_record(&config_dir) {
+    fn wait_for_local_daemon_exit(&self, target_pid: Option<u32>) {
+        wait_or_terminate_daemon_pid(
+            &self.runtime,
+            &self.local_config_dir,
+            target_pid,
+            Duration::from_secs(6),
+        );
+    }
+}
+
+fn wait_or_terminate_daemon_pid(
+    runtime: &Runtime,
+    config_dir: &Path,
+    target_pid: Option<u32>,
+    graceful_timeout: Duration,
+) {
+    let config_dir_buf = config_dir.to_path_buf();
+    runtime.block_on(async move {
+        let deadline = tokio::time::Instant::now() + graceful_timeout;
+        loop {
+            if let Some(pid) = target_pid {
+                if !duthub_platform::process::is_alive(pid) {
+                    break;
+                }
+            } else {
+                match read_daemon_record(&config_dir_buf) {
                     Ok(None) | Err(_) => break,
                     Ok(Some(record)) => {
-                        if connect_local(&record.endpoint).await.is_err() {
+                        if !duthub_platform::process::is_alive(record.pid) {
                             break;
                         }
                     }
                 }
-                if tokio::time::Instant::now() >= deadline {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(30)).await;
             }
-        });
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    });
+
+    if let Some(pid) = target_pid
+        && duthub_platform::process::is_alive(pid)
+    {
+        tracing::warn!(
+            pid,
+            timeout_ms = graceful_timeout.as_millis(),
+            "local duthubd did not exit within graceful timeout; forcing termination"
+        );
+        if let Err(err) = duthub_platform::process::terminate(pid) {
+            tracing::warn!(pid, %err, "failed to terminate hung local duthubd");
+        }
+        if let Ok(Some(record)) = read_daemon_record(config_dir)
+            && record.pid == pid
+        {
+            remove_daemon_record(config_dir);
+        }
     }
 }
 
@@ -1518,8 +1704,76 @@ fn coalesce_pending_writes(
 
 #[cfg(test)]
 mod tests {
-    use super::coalesce_pending_writes;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    use duthub_ipc::{DaemonRecord, read_daemon_record, write_daemon_record};
+
+    use super::{coalesce_pending_writes, wait_or_terminate_daemon_pid};
     use tokio::sync::mpsc;
+
+    fn spawn_unresponsive_child() -> std::process::Child {
+        if cfg!(windows) {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                Command::new("cmd")
+                    .args(["/C", "more"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .expect("spawn dummy child on windows")
+            }
+            #[cfg(not(windows))]
+            unreachable!()
+        } else {
+            Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn dummy child on unix")
+        }
+    }
+
+    #[test]
+    fn terminates_unresponsive_daemon_and_cleans_matching_record() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config_dir = tmp.path().join(".duthub");
+        std::fs::create_dir_all(&config_dir).expect("mkdir config_dir");
+        let mut child = spawn_unresponsive_child();
+        let pid = child.id();
+
+        let record = DaemonRecord {
+            pid,
+            epoch: 1,
+            proto: 1,
+            endpoint: "unused".to_owned(),
+            token: "unused".to_owned(),
+            version: "0.2.0".to_owned(),
+        };
+        write_daemon_record(&config_dir, &record).expect("write daemon.json");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("build runtime");
+        wait_or_terminate_daemon_pid(&runtime, &config_dir, Some(pid), Duration::from_millis(120));
+
+        let _ = child.wait();
+        assert!(
+            !duthub_platform::process::is_alive(pid),
+            "unresponsive daemon pid must be terminated after graceful deadline"
+        );
+        assert_eq!(
+            read_daemon_record(&config_dir).expect("read daemon.json"),
+            None,
+            "stale daemon.json for terminated pid must be removed"
+        );
+    }
 
     #[test]
     fn coalesces_same_dut_chunks_while_preserving_cross_dut_fifo() {
