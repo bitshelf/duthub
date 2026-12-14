@@ -11,7 +11,8 @@ use duthub_ipc::{IpcClient, connect_local, read_daemon_record, spawn_detached_da
 use duthub_proto::Method;
 
 fn spawn_dummy_parent() -> std::process::Child {
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         Command::new("cmd")
@@ -22,7 +23,9 @@ fn spawn_dummy_parent() -> std::process::Child {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .expect("spawn dummy parent on windows")
-    } else {
+    }
+    #[cfg(not(windows))]
+    {
         Command::new("cat")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

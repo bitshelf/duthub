@@ -21,7 +21,7 @@ jobs:
 
   codspeed:
     runs-on: ubuntu-latest
-    if: ${{ secrets.CODSPEED_TOKEN != '' }}
+    if: ${{ vars.CODSPEED_ENABLED == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # nightly-2026-11-26

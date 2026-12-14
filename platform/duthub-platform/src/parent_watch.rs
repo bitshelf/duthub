@@ -134,7 +134,8 @@ mod tests {
     use super::*;
 
     fn spawn_idle_child() -> std::process::Child {
-        if cfg!(windows) {
+        #[cfg(windows)]
+        {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             Command::new("cmd")
@@ -145,7 +146,9 @@ mod tests {
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .expect("spawn dummy child on windows")
-        } else {
+        }
+        #[cfg(not(windows))]
+        {
             Command::new("cat")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
