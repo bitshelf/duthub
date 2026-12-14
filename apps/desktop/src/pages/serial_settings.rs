@@ -494,7 +494,7 @@ fn buffer_panel(
     );
     let sb_val = w.settings_input_value(In::SerialScrollback);
     let sb_input =
-        w.settings_text_field(In::SerialScrollback, &sb_val, "1000", true, p, window, cx);
+        w.settings_text_field(In::SerialScrollback, &sb_val, "500000", true, p, window, cx);
     let body = div()
         .child(setting_row(
             i18n::label("scrollOnOutput"),
@@ -637,15 +637,42 @@ impl Workbench {
 
     pub(crate) fn save_serial_scrollback(&mut self) {
         let raw = self.settings_input_value(In::SerialScrollback);
-        if let Ok(parsed) = raw.trim().parse::<u32>() {
-            let clamped = parsed.clamp(200, 20_000);
+        if let Some(clamped) = clamp_scrollback_rows(&raw) {
             let mut next = self.settings.clone();
             next.serial.scrollback_rows = Some(clamped);
             self.persist_settings(next);
             self.form.drafts.remove(&In::SerialScrollback);
+            self.form.reset_field(In::SerialScrollback);
             self.status_toast = Some(format!("Scrollback rows -> {clamped}"));
         } else {
-            self.status_toast = Some("Invalid scrollback row count (200..=20000)".to_owned());
+            self.status_toast = Some(format!(
+                "Invalid scrollback row count ({}..={})",
+                duthub_core::model::MIN_SCROLLBACK_ROWS,
+                duthub_core::model::MAX_SCROLLBACK_ROWS
+            ));
         }
+    }
+}
+
+fn clamp_scrollback_rows(raw: &str) -> Option<u32> {
+    raw.trim().parse::<u32>().ok().map(|parsed| {
+        parsed.clamp(
+            duthub_core::model::MIN_SCROLLBACK_ROWS,
+            duthub_core::model::MAX_SCROLLBACK_ROWS,
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrollback_rows_accepts_default_and_clamps_bounds() {
+        assert_eq!(clamp_scrollback_rows("500000"), Some(500_000));
+        assert_eq!(clamp_scrollback_rows(" 500000 "), Some(500_000));
+        assert_eq!(clamp_scrollback_rows("10"), Some(100));
+        assert_eq!(clamp_scrollback_rows("20000000"), Some(10_000_000));
+        assert_eq!(clamp_scrollback_rows("abc"), None);
     }
 }

@@ -274,6 +274,7 @@ impl TerminalBuffer {
             earlier: earlier_state,
             just_prepended: false,
         });
+        history.older.reserve(added);
         for row in screen.rows.into_iter().rev() {
             history.older.push_front(row);
         }

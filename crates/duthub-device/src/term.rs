@@ -5,7 +5,7 @@
 //! The desktop does not synthesize local TX echo.
 //! Extract visible rows and a bounded history from the terminal grid.
 //! The UI replaces its previous snapshot with the one published on the event bus.
-//! - Scrollback defaults to one million rows and grows as output arrives.
+//! - Scrollback defaults to 500,000 rows and grows lazily as output arrives.
 //!   Live snapshots use a separate row budget.
 
 use std::time::Instant;
@@ -24,9 +24,9 @@ use duthub_core::ipc::{ScreenRow, ScreenSnapshot};
 pub const SNAPSHOT_MAX_ROWS: usize = 400;
 /// The live frame budget is independent of stored history.
 pub const LIVE_SNAPSHOT_ROW_CAP: usize = 1_000;
-/// Default scrollback capacity. The grid allocates rows as they are needed.
-pub const SCROLLBACK_HISTORY: usize = 1_000_000;
-pub const MIN_SCROLLBACK_ROWS: usize = 100;
+/// Default scrollback capacity. The grid allocates rows lazily as they are needed.
+pub const SCROLLBACK_HISTORY: usize = duthub_core::model::DEFAULT_SCROLLBACK_ROWS as usize;
+pub const MIN_SCROLLBACK_ROWS: usize = duthub_core::model::MIN_SCROLLBACK_ROWS as usize;
 /// The terminal engine indexes rows with signed 32-bit line offsets.
 pub const MAX_SCROLLBACK_ROWS: usize = i32::MAX as usize;
 /// Older rows are read on demand, independently of live frame publication.
@@ -70,16 +70,14 @@ pub fn create_term() -> Term<VoidListener> {
 /// Create a terminal with the configured number of scrollback rows.
 #[must_use]
 pub fn create_term_with_scrollback(scrollback_rows: usize) -> Term<VoidListener> {
-    let mut term = create_term_with_grid(TermGrid::new(DEFAULT_COLS, DEFAULT_ROWS));
-    term.grid_mut()
-        .update_history(scrollback_rows.clamp(MIN_SCROLLBACK_ROWS, MAX_SCROLLBACK_ROWS));
-    term
+    let history = scrollback_rows.clamp(MIN_SCROLLBACK_ROWS, MAX_SCROLLBACK_ROWS);
+    create_term_with_grid(TermGrid::new(DEFAULT_COLS, DEFAULT_ROWS), history)
 }
 
-fn create_term_with_grid(grid: TermGrid) -> Term<VoidListener> {
+fn create_term_with_grid(grid: TermGrid, scrolling_history: usize) -> Term<VoidListener> {
     Term::new(
         Config {
-            scrolling_history: SCROLLBACK_HISTORY,
+            scrolling_history,
             ..Config::default()
         },
         &grid,
@@ -103,6 +101,7 @@ pub fn reset_terminal(term: &mut Term<VoidListener>, parser: &mut Processor<StdS
 /// supplied in `text` are escaped before reaching the terminal grid.
 /// The line starts at column 0 (moving off a prompt or a countdown that left
 /// the cursor mid-line) and ends with a line feed.
+#[cfg(any(feature = "real-hardware", test))]
 pub(crate) fn print_annotation(term: &mut Term<VoidListener>, text: &str) {
     let mut local_parser = Processor::<StdSyncHandler>::new();
     local_parser.advance(term, b"\x1b[0m");
@@ -567,7 +566,7 @@ mod tests {
 
     #[test]
     fn reset_recovers_from_fullscreen_state_and_an_unfinished_escape_sequence() {
-        let mut term = create_term_with_grid(TermGrid::new(82, 19));
+        let mut term = create_term_with_grid(TermGrid::new(82, 19), SCROLLBACK_HISTORY);
         let mut parser = Processor::<StdSyncHandler>::new();
         parser.advance(
             &mut term,
@@ -600,7 +599,7 @@ mod tests {
     /// prompt that left the cursor mid-line, or on the current empty line.
     #[test]
     fn annotation_takes_its_own_line_and_leaves_the_cursor_at_column_zero() {
-        let mut term = create_term_with_grid(TermGrid::new(80, 6));
+        let mut term = create_term_with_grid(TermGrid::new(80, 6), SCROLLBACK_HISTORY);
         let mut parser = Processor::<StdSyncHandler>::new();
         parser.advance(&mut term, b"root@board:~# ");
         print_annotation(&mut term, "[TX] uname -a\\r");
@@ -636,7 +635,7 @@ mod tests {
 
     #[test]
     fn annotation_does_not_corrupt_in_progress_device_csi() {
-        let mut term = create_term_with_grid(TermGrid::new(80, 6));
+        let mut term = create_term_with_grid(TermGrid::new(80, 6), SCROLLBACK_HISTORY);
         let mut device_parser = Processor::<StdSyncHandler>::new();
         // Device emits half of a CSI color sequence before the Agent writes.
         device_parser.advance(&mut term, b"\x1b[31");
@@ -651,7 +650,7 @@ mod tests {
 
     #[test]
     fn annotation_cannot_inject_ansi_clear_screen() {
-        let mut term = create_term_with_grid(TermGrid::new(80, 6));
+        let mut term = create_term_with_grid(TermGrid::new(80, 6), SCROLLBACK_HISTORY);
         let mut device_parser = Processor::<StdSyncHandler>::new();
         device_parser.advance(&mut term, b"boot ok\r\n");
         print_annotation(&mut term, "[TX] \x1b[2J");

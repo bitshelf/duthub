@@ -112,7 +112,7 @@ pub struct Workbench {
     adb_refresh_inflight: bool,
     target_generation: u64,
     pub(crate) tools_status: Vec<ToolStatusDto>,
-    alerts: Vec<AlertItem>,
+    pub(crate) alerts: Vec<AlertItem>,
     pub(crate) active_alert_dialog: Option<(String, AlertSource)>,
     pub(crate) pending_toasts: Vec<String>,
     pub(crate) active_relay_holds: BTreeMap<(String, String), u8>,
@@ -893,7 +893,7 @@ impl Workbench {
             self.apply_usb_shell_screen(screen, false);
         }
 
-        // Trigger taskbar jump (no tray blinking) and balloon notifications for new alerts.
+        // Trigger taskbar flash, tray icon shake, and balloon notifications for new alerts.
         if !new_alerts.is_empty()
             && !self.settings.alerts.mute_taskbar_alerts
             && let Some(tray) = self.tray.as_ref()
@@ -3191,7 +3191,6 @@ impl Workbench {
         }
         let blocked = self.hidden_to_tray
             || minimized
-            || self.settings_overlay.is_some()
             || self.remote_modal.is_some()
             || self.switcher.open
             || self.active_alert_dialog.is_some()

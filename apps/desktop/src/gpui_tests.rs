@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
+use duthub_core::alerts::{AlertItem, AlertLevel, AlertSource, AlertText};
 use duthub_core::heartbeat::HeartbeatConfig;
 use duthub_core::ipc::{GarbledStats, ScreenRow, ScreenSnapshot};
 use duthub_core::model::{
@@ -11,6 +12,7 @@ use duthub_core::model::{
     OpenOcdConfig, RelayConfig, SerialConfig,
 };
 use gpui_kit::base::Root;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
     AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds, WindowHandle,
@@ -449,4 +451,54 @@ fn float_window_opens_without_reentrant_borrow_and_syncs_palette(cx: &mut TestAp
         wb.sync_brand_theme(cx);
         assert!(wb.float_window.is_none());
     });
+}
+
+#[gpui_kit::test]
+fn alert_dialog_opens_while_settings_overlay_is_active(cx: &mut TestAppContext) {
+    let harness = open_test_workbench(cx);
+
+    harness.workbench.update(cx, |wb, cx| {
+        wb.open_settings_page(SettingsPage::Mcp);
+        cx.notify();
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("settings-overlay-root").visible());
+        assert!(!window.has_active_dialog(cx));
+    })
+    .expect("open settings overlay before alert arrives");
+
+    harness.workbench.update(cx, |wb, cx| {
+        wb.alerts.push(AlertItem {
+            id: 42,
+            text: AlertText::raw("Serial Disconnected", "Port COM3 disconnected unexpectedly"),
+            source: AlertSource::Serial,
+            level: AlertLevel::Warning,
+            at: 1,
+            dut_id: "dut-a".to_owned(),
+            repeat: 0,
+        });
+        cx.notify();
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("settings-overlay-root").visible());
+        assert!(
+            window.has_active_dialog(cx),
+            "notify alert dialog should appear without closing Settings"
+        );
+        assert!(window.find("alert-ack").visible());
+        assert!(window.find("alert-suppress").visible());
+        window.click("alert-suppress", cx);
+    })
+    .expect("verify alert dialog renders above Settings and can be dismissed");
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("settings-overlay-root").visible());
+        assert!(!window.has_active_dialog(cx));
+    })
+    .expect("verify Settings remains open after acknowledging alert");
 }

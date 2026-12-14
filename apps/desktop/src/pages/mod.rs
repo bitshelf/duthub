@@ -1082,7 +1082,7 @@ impl Workbench {
                 .settings
                 .serial
                 .scrollback_rows
-                .unwrap_or(1000)
+                .unwrap_or(duthub_core::model::DEFAULT_SCROLLBACK_ROWS)
                 .to_string(),
             In::SerialRuleRegex | In::SerialRuleDescription => {
                 let mut rules = self.settings.serial.highlight_rules.clone();
