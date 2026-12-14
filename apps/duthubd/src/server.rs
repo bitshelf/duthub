@@ -122,7 +122,9 @@ struct ClientGuard {
 impl Drop for ClientGuard {
     fn drop(&mut self) {
         self.core.holds().release_client(self.client_id);
-        lock_unpoisoned(self.core.media()).release_client_monitors(self.client_id);
+        let teardown =
+            { lock_unpoisoned(self.core.media()).release_client_monitors(self.client_id) };
+        drop(teardown);
         self.connected.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -937,41 +939,26 @@ async fn dispatch_request(
             .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
             Ok(json!({ "ok": true }))
         }
-        Method::ControlEnterMaskrom | Method::ControlEnterLoader => {
+        Method::ControlEnterDownload => {
             let dut_id = req_str(&params, "dutId")?.to_owned();
             let hold_ms = params
                 .get("holdMs")
                 .and_then(Value::as_u64)
                 .unwrap_or(1_500)
                 .clamp(200, 10_000);
-            let is_maskrom = matches!(method, Method::ControlEnterMaskrom);
             let core = core.clone();
             tokio::task::spawn_blocking(move || {
-                let action = if is_maskrom {
-                    "control.enter_maskrom"
-                } else {
-                    "control.enter_loader"
-                };
                 let tok = core.mcp_state().approval_issue(
                     &dut_id,
-                    action,
+                    "control.enter_download",
                     &json!({"holdMs": hold_ms}).to_string(),
                 );
-                if is_maskrom {
-                    core.mcp_state().control_enter_maskrom(
-                        &dut_id,
-                        hold_ms,
-                        &tok.token,
-                        WriteIdentity::gui(),
-                    )
-                } else {
-                    core.mcp_state().control_enter_loader(
-                        &dut_id,
-                        hold_ms,
-                        &tok.token,
-                        WriteIdentity::gui(),
-                    )
-                }
+                core.mcp_state().control_enter_download(
+                    &dut_id,
+                    hold_ms,
+                    &tok.token,
+                    WriteIdentity::gui(),
+                )
             })
             .await
             .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
@@ -1086,8 +1073,42 @@ async fn dispatch_request(
             Ok(json!({ "ok": true }))
         }
         Method::RelayHoldStop => {
+            let dut_id = params
+                .get("dutId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let channel = params
+                .get("channel")
+                .and_then(Value::as_u64)
+                .and_then(|v| u8::try_from(v).ok())
+                .filter(|&c| c > 0);
+            let target = match (dut_id, channel) {
+                (Some(id), Some(ch)) => Some((id.to_owned(), ch)),
+                (Some(id), None) => {
+                    if let Some(role) = params.get("role").and_then(Value::as_str) {
+                        let duts = core.config().duts();
+                        let dut =
+                            duts.duts.iter().find(|d| d.id == id).ok_or_else(|| {
+                                IpcError::not_found(format!("DUT not found: {id}"))
+                            })?;
+                        let ch = resolve_relay_channel(dut, &duts, role).ok_or_else(|| {
+                            IpcError::invalid_params(format!(
+                                "DUT '{id}' has no configured relay channel for role '{role}'"
+                            ))
+                        })?;
+                        Some((id.to_owned(), ch))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
             core.holds()
-                .stop_hold(client_id)
+                .stop_hold(
+                    client_id,
+                    target.as_ref().map(|(id, ch)| (id.as_str(), *ch)),
+                )
                 .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
             Ok(json!({ "ok": true }))
         }
@@ -1475,6 +1496,7 @@ async fn dispatch_request(
         }
         Method::McpExportConfig => {
             let dut_id = params.get("dutId").and_then(Value::as_str);
+            let credential_id = params.get("credentialId").and_then(Value::as_str);
             if let Some(id) = dut_id {
                 let current = core.config().settings();
                 let needs_provision = match current.agent_access.listener_for_dut(id) {
@@ -1494,6 +1516,15 @@ async fn dispatch_request(
                     {
                         let _ = core.ensure_dut_mcp_endpoints(&duts);
                     }
+                }
+            } else if credential_id.is_none() {
+                let current = core.config().settings();
+                let has_generic = current.agent_access.agents.iter().any(|cred| {
+                    current.agent_access.is_generic_credential(cred)
+                        && !cred.token.trim().is_empty()
+                });
+                if !has_generic {
+                    let _ = core.ensure_global_mcp_credential();
                 }
             }
             let settings = core.config().settings();
@@ -1524,14 +1555,58 @@ async fn dispatch_request(
                     })
                     .map_or_else(String::new, |c| c.token.clone());
                 (mcp_server_name(dut_id), port, token)
-            } else {
-                let token = settings
+            } else if let Some(cid) = credential_id {
+                let cred = settings
                     .agent_access
                     .agents
                     .iter()
-                    .find(|c| c.listener_id.is_none() && c.enabled)
-                    .map_or_else(String::new, |c| c.token.clone());
-                ("duthub".to_owned(), settings.agent_access.http_port, token)
+                    .find(|c| c.id == cid)
+                    .ok_or_else(|| {
+                        IpcError::not_found(format!("MCP credential not found: {cid}"))
+                    })?;
+                let port = cred
+                    .listener_id
+                    .as_deref()
+                    .and_then(|id| {
+                        settings
+                            .agent_access
+                            .listeners
+                            .iter()
+                            .find(|l| l.id == id)
+                            .map(|l| l.port)
+                    })
+                    .unwrap_or(settings.agent_access.http_port);
+                ("duthub".to_owned(), port, cred.token.clone())
+            } else {
+                let cred = settings
+                    .agent_access
+                    .agents
+                    .iter()
+                    .find(|c| {
+                        settings.agent_access.is_generic_credential(c)
+                            && c.enabled
+                            && !c.token.trim().is_empty()
+                    })
+                    .or_else(|| {
+                        settings
+                            .agent_access
+                            .agents
+                            .iter()
+                            .find(|c| settings.agent_access.is_generic_credential(c))
+                    });
+                let port = cred
+                    .and_then(|c| c.listener_id.as_deref())
+                    .and_then(|id| {
+                        settings
+                            .agent_access
+                            .listeners
+                            .iter()
+                            .find(|l| l.id == id)
+                            .map(|l| l.port)
+                    })
+                    .unwrap_or(settings.agent_access.http_port);
+                let token = cred.map_or_else(String::new, |c| c.token.clone());
+                ("duthub".to_owned(), port, token)
             };
             let url = mcp_client_url(port, lan_ip);
             let config_json = mcp_client_config(&server_name, &url, &token);
@@ -1816,7 +1891,10 @@ async fn dispatch_request(
             Ok(json!({ "url": url }))
         }
         Method::AdbListDevices => {
-            let devices = core.mcp_state().adb_list();
+            let core = core.clone();
+            let devices = tokio::task::spawn_blocking(move || core.mcp_state().adb_list())
+                .await
+                .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?;
             Ok(json!({ "devices": devices }))
         }
         Method::UsbListDevices => {
@@ -2052,7 +2130,10 @@ fn process_result_to_dto(res: duthub_core::backend::ProcessResult) -> ProcessRes
 
 #[cfg(test)]
 mod tests {
-    use super::parse_session_write_bytes;
+    use super::*;
+    use duthub_core::agent_access::AgentListener;
+    use duthub_core::keys::MemorySecretStore;
+    use duthub_headless::DaemonOptions;
     use duthub_proto::ErrorCode;
     use serde_json::json;
 
@@ -2069,5 +2150,105 @@ mod tests {
                 .expect_err("invalid byte array element must be rejected");
             assert_eq!(err.code, ErrorCode::InvalidParams);
         }
+    }
+
+    fn test_server_context(root: &std::path::Path) -> Arc<ServerContext> {
+        let config_dir = root.join(".duthub");
+        let work_dir = config_dir.join("data");
+        let core = DaemonCore::start(DaemonOptions {
+            config_dir,
+            work_dir,
+            artifact_root: root.to_path_buf(),
+            secrets: Arc::new(MemorySecretStore::default()),
+            hid_backend: None,
+            control_backend: None,
+            start_protocol_servers: false,
+            start_device_watchers: false,
+            demo_delay_ms: 10,
+        })
+        .expect("start core");
+        let (shutdown_tx, _rx) = watch::channel(false);
+        Arc::new(ServerContext::new(
+            core,
+            "test-token".to_owned(),
+            shutdown_tx,
+        ))
+    }
+
+    #[test]
+    fn mcp_export_config_supports_default_and_specific_credential_id() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ctx = test_server_context(tmp.path());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+
+        // Default export without parameters returns the auto-provisioned global token.
+        let default_val = rt
+            .block_on(dispatch_request(
+                &ctx,
+                1,
+                Method::McpExportConfig,
+                json!({}),
+            ))
+            .expect("default export");
+        let default_dto: ExportedClientConfigDto =
+            serde_json::from_value(default_val).expect("parse default dto");
+        assert_eq!(default_dto.server_name, "duthub");
+        assert!(default_dto.token.starts_with("dth-"));
+        assert!(default_dto.config_json.contains(&default_dto.token));
+
+        // Add an extra non-DUT listener and a credential bound to that listener.
+        let mut next = ctx.core.config().settings();
+        next.agent_access.listeners.push(AgentListener {
+            id: "mcp-extra".to_owned(),
+            port: 19_876,
+            dut_id: None,
+        });
+        let base_rev = ctx.core.config().revisions().settings;
+        ctx.core
+            .commit_settings(next, Some(base_rev))
+            .expect("save extra listener");
+
+        let (_, custom_token) = ctx
+            .core
+            .mcp_credential_upsert(AgentCredential {
+                id: "cred-custom-global".to_owned(),
+                listener_id: Some("mcp-extra".to_owned()),
+                agent_name: "Custom Client".to_owned(),
+                token: String::new(),
+                enabled: true,
+                grants: Vec::new(),
+            })
+            .expect("upsert custom cred");
+
+        let custom_val = rt
+            .block_on(dispatch_request(
+                &ctx,
+                1,
+                Method::McpExportConfig,
+                json!({ "credentialId": "cred-custom-global" }),
+            ))
+            .expect("credential export");
+        let custom_dto: ExportedClientConfigDto =
+            serde_json::from_value(custom_val).expect("parse custom dto");
+        assert_eq!(custom_dto.token, custom_token);
+        assert!(custom_dto.url.contains(":19876/mcp"), "{}", custom_dto.url);
+        assert!(custom_dto.config_json.contains(&custom_token));
+
+        // Unknown credentialId returns NOT_FOUND.
+        let err = rt
+            .block_on(dispatch_request(
+                &ctx,
+                1,
+                Method::McpExportConfig,
+                json!({ "credentialId": "cred-missing" }),
+            ))
+            .expect_err("missing credential must fail");
+        assert_eq!(err.code, ErrorCode::NotFound);
+
+        drop(rt);
+        ctx.core.shutdown();
     }
 }

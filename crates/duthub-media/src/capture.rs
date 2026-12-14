@@ -111,7 +111,7 @@ struct Stream {
 pub struct Capture {
     pub input: CaptureInput,
     ffmpeg: PathBuf,
-    child: Child,
+    child: Option<Child>,
     preview: Option<Child>,
     stream: Arc<Stream>,
     shutdown: Option<oneshot::Sender<()>>,
@@ -131,9 +131,40 @@ impl std::fmt::Debug for Capture {
     }
 }
 
-struct Recording {
+pub(crate) struct Recording {
     stop: Arc<AtomicBool>,
-    task: std::thread::JoinHandle<Result<PathBuf, String>>,
+    task: Option<std::thread::JoinHandle<Result<PathBuf, String>>>,
+}
+
+impl std::fmt::Debug for Recording {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Recording")
+            .field("stop", &self.stop.load(Ordering::Acquire))
+            .field("has_task", &self.task.is_some())
+            .finish()
+    }
+}
+
+impl Recording {
+    /// Wait for the recording worker to flush, close the output file, and
+    /// return its final path without relying on `Drop`.
+    pub(crate) fn join_finish(mut self) -> Option<Result<PathBuf, String>> {
+        self.stop.store(true, Ordering::Release);
+        let task = self.task.take()?;
+        Some(
+            task.join()
+                .unwrap_or_else(|_| Err("recording worker thread exited unexpectedly".into())),
+        )
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(task) = self.task.take() {
+            let _ = task.join();
+        }
+    }
 }
 
 fn capture_file(
@@ -230,6 +261,8 @@ impl Capture {
                 "zerolatency",
                 "-pix_fmt",
                 "yuv420p",
+                "-x264-params",
+                "keyint=15:min-keyint=15:scenecut=0:repeat-headers=1",
                 "-force_key_frames",
                 "expr:gte(t,n_forced*1)",
                 "-f",
@@ -292,7 +325,7 @@ impl Capture {
         Ok(Self {
             input: input.clone(),
             ffmpeg,
-            child,
+            child: Some(child),
             preview: None,
             stream,
             shutdown: Some(shutdown),
@@ -390,26 +423,21 @@ impl Capture {
     ) -> impl FnOnce() -> Result<PathBuf, String> + use<> {
         let ffmpeg = self.ffmpeg.clone();
         let url = self.url.clone();
+        let stream = self.stream.clone();
+        let error_tail = self.error_tail.clone();
         let (root, dut_id, name) = (root.to_owned(), dut_id.to_owned(), name.to_owned());
         move || {
-            let args = [
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-i",
-                &url,
-                "-map",
-                "0:v:0",
-                "-frames:v",
-                "1",
-                "-c:v",
-                "png",
-                "-f",
-                "image2pipe",
-                "pipe:1",
-            ]
-            .map(str::to_string);
+            if stream.ended.load(Ordering::Acquire) {
+                let detail = duthub_core::util::lock_unpoisoned(&error_tail)
+                    .trim()
+                    .to_owned();
+                return Err(if detail.is_empty() {
+                    "capture stream ended".to_owned()
+                } else {
+                    detail
+                });
+            }
+            let args = screenshot_args(&url);
             let png = duthub_core::process::run_binary(
                 &ffmpeg,
                 &args,
@@ -490,7 +518,10 @@ impl Capture {
             output.flush().map_err(|error| error.to_string())?;
             Ok(path)
         });
-        self.recording = Some(Recording { stop, task });
+        self.recording = Some(Recording {
+            stop,
+            task: Some(task),
+        });
         Ok(first_path)
     }
 
@@ -505,17 +536,51 @@ impl Capture {
         }
     }
 
+    /// Signal the recording thread to stop and detach it for out-of-lock joining.
+    pub(crate) fn finish_recording(&mut self) -> Option<Recording> {
+        let recording = self.recording.take()?;
+        recording.stop.store(true, Ordering::Release);
+        Some(recording)
+    }
+
     pub fn poll_recording(&mut self) -> Option<Result<PathBuf, String>> {
-        if self.recording.as_ref()?.task.is_finished() {
-            let recording = self.recording.take().unwrap();
+        if self
+            .recording
+            .as_ref()?
+            .task
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            let mut recording = self.recording.take().unwrap();
+            let task = recording.task.take()?;
             Some(
-                recording
-                    .task
-                    .join()
+                task.join()
                     .unwrap_or_else(|_| Err("recording worker thread exited unexpectedly".into())),
             )
         } else {
             None
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ended_for_test(url: &str, error: &str) -> Self {
+        let (tx, _) = broadcast::channel(4);
+        Self {
+            input: CaptureInput::default(),
+            ffmpeg: PathBuf::from("ffmpeg"),
+            child: None,
+            preview: None,
+            stream: Arc::new(Stream {
+                tx,
+                clients: Arc::new(Semaphore::new(1)),
+                ended: AtomicBool::new(true),
+                ready: AtomicBool::new(false),
+            }),
+            shutdown: None,
+            recording: None,
+            error_tail: Arc::new(Mutex::new(error.to_owned())),
+            started: Instant::now(),
+            url: url.to_owned(),
         }
     }
 }
@@ -530,11 +595,47 @@ impl Drop for Capture {
         if let Some(preview) = self.preview.as_mut() {
             terminate(preview);
         }
-        terminate(&mut self.child);
-        if let Some(recording) = self.recording.take() {
-            let _ = recording.task.join();
+        if let Some(child) = self.child.as_mut() {
+            terminate(child);
         }
+        drop(self.recording.take());
     }
+}
+
+/// Low-latency `FFmpeg` arguments for single-frame PNG screenshot capture.
+///
+/// The probe flags must precede `-i` so `FFmpeg` does not buffer up to its
+/// 5 MB / 5 s default analysis window on live MPEG-TS streams.
+fn screenshot_args(url: &str) -> Vec<String> {
+    [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-fflags",
+        "nobuffer+discardcorrupt",
+        "-flags",
+        "low_delay",
+        "-probesize",
+        "2097152",
+        "-analyzeduration",
+        "2000000",
+        "-i",
+        url,
+        "-map",
+        "0:v:0",
+        "-frames:v",
+        "1",
+        "-c:v",
+        "png",
+        "-compression_level",
+        "1",
+        "-f",
+        "image2pipe",
+        "pipe:1",
+    ]
+    .map(str::to_owned)
+    .to_vec()
 }
 
 fn terminate(child: &mut Child) {
@@ -1184,5 +1285,75 @@ mod tests {
         assert!(!is_v4l2_video_node_name("video"));
         assert!(!is_v4l2_video_node_name("video-dec0"));
         assert!(!is_v4l2_video_node_name("video-enc0"));
+    }
+
+    #[test]
+    fn screenshot_args_place_low_latency_probes_before_input() {
+        let args = screenshot_args("http://127.0.0.1:9/live/test.ts");
+        let input = args.iter().position(|arg| arg == "-i").expect("input arg");
+        let fflags_idx = args
+            .iter()
+            .position(|arg| arg == "-fflags")
+            .expect("fflags arg");
+        let codec_flags_idx = args
+            .iter()
+            .position(|arg| arg == "-flags")
+            .expect("flags arg");
+        let probe = args
+            .iter()
+            .position(|arg| arg == "-probesize")
+            .expect("probesize arg");
+        let analyzed = args
+            .iter()
+            .position(|arg| arg == "-analyzeduration")
+            .expect("analyzeduration arg");
+        assert!(fflags_idx < input, "-fflags must precede -i");
+        assert!(codec_flags_idx < input, "-flags must precede -i");
+        assert!(probe < input, "-probesize must precede -i");
+        assert!(analyzed < input, "-analyzeduration must precede -i");
+        assert_eq!(
+            args.get(fflags_idx + 1).map(String::as_str),
+            Some("nobuffer+discardcorrupt")
+        );
+        assert_eq!(
+            args.get(codec_flags_idx + 1).map(String::as_str),
+            Some("low_delay")
+        );
+        assert_eq!(args.get(probe + 1).map(String::as_str), Some("2097152"));
+        assert_eq!(args.get(analyzed + 1).map(String::as_str), Some("2000000"));
+    }
+
+    #[test]
+    fn screenshot_fails_fast_when_stream_has_ended() {
+        let capture = Capture::ended_for_test("http://127.0.0.1:9/live/test.ts", "dshow failed");
+        let dir = std::env::temp_dir().join(format!("duthub-shot-ended-{}", Uuid::new_v4()));
+        let quota = DutQuota::new(GIB);
+        let task = capture.screenshot(&dir, "dut-1", "DUT", quota);
+        let err = task().expect_err("ended stream must fail without spawning ffmpeg");
+        assert!(err.contains("dshow failed"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn finish_recording_clears_recording_state_immediately() {
+        let mut capture = Capture::ended_for_test("http://127.0.0.1:9/live/test.ts", "");
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let task = std::thread::spawn(move || {
+            while !worker_stop.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(PathBuf::from("dummy.ts"))
+        });
+        capture.recording = Some(Recording {
+            stop,
+            task: Some(task),
+        });
+        assert!(capture.is_recording());
+        let detached = capture.finish_recording().expect("detached recording");
+        assert!(
+            !capture.is_recording(),
+            "finish_recording must immediately clear is_recording()"
+        );
+        assert_eq!(detached.join_finish(), Some(Ok(PathBuf::from("dummy.ts"))));
     }
 }

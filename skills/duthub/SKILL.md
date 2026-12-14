@@ -18,7 +18,7 @@ metadata:
   - A **DUT-dedicated endpoint** token holds **every action for that one DUT** (`read`, `serialWrite`, `adb`, `relay`, `power`, `reset`, `flash`, `capture`) and reaches no other DUT. Enabling that DUT's MCP service is the single switch that grants it.
   - A **global endpoint** credential reaches whichever DUTs the operator ticked for it; tick all for an administrator. Manage both under **Settings → MCP** in duthub.
   - Neither works while the MCP master switch is off: every endpoint, dedicated ones included, stops listening.
-- **Manual takeover**: when the operator takes manual control, every write-class call (`dut_control` reset/relay/power/flash, `serial_exec`, `adb_exec`, uploads) is refused until it is released. Read-only tools and HDMI snapshot/recording keep working so you can keep watching the board.
+- **Manual takeover**: when the operator takes manual control, every write-class call (`dut_control` reset/relay/power/flash, `serial_exec`, write `adb_exec` such as `shell`/`reboot`/`reboot_loader`/`push`, uploads) is refused until it is released. Read-only tools, read-only `adb_exec` (`logcat`/`pull`), and HDMI snapshot/recording keep working so you can keep watching the board.
 - **Visible input**: every line or key you write is shown to the operator as a `[TX]` line in the duthub terminal and published in the serial stream. `[TX]` lines are this side's own echo: `waitFor` / `expect` never match them, so a board that stays silent cannot end a wait.
 - **HTTP Transport Rules (Avoid Common Pitfalls)**:
   - **Bypass HTTP proxies for LAN endpoints**: configure `NO_PROXY` to include the duthub LAN IP so corporate/local HTTP proxies do not intercept LAN traffic and return empty `502 Bad Gateway` (`Proxy-Connection`) responses.
@@ -57,7 +57,7 @@ Always execute the full 8-step flash flow (exact copy-paste commands in [`refere
 1. Preflight `dut_status` (`capabilities.flash`, `bootModes`, `flashPresets`, `transfer`) + `dut_files(category="image")`.
 2. If the image is missing, upload via `curl -T` (`PUT`) with SHA-256 verification (or a tus 1.0.0 client when resumability is needed) and confirm via `dut_files(category="image")`.
 3. Acquire exclusive lease: `dut_control(action="acquire_lease", sessionName="...", waitMs=15000)`.
-4. Enter Loader/MaskROM per `bootModes`: hardware `enter_loader`/`enter_maskrom` when available; `adb_exec(op="reboot_loader")` only after `adb_list_devices` lists this DUT as `device` (the flag reflects configuration, not presence); otherwise the relay-reset + U-Boot recipe (`serial_exec` with `triggerReset`, `keys`, `waitFor`, `thenSend`) from `references/recipes.md`.
+4. Enter Loader/MaskROM per `bootModes`: hardware `enter_download` when `bootModes.canEnterDownload == true`; `adb_exec(op="reboot_loader")` only after `adb_list_devices` lists this DUT as `device` (the flag reflects configuration, not presence); otherwise the relay-reset + U-Boot recipe (`serial_exec` with `triggerReset`, `keys`, `waitFor`, `thenSend`) from `references/recipes.md`.
 5. Confirm device state: `dut_control(action="flash_list")` (`inLoader == true` or `inMaskrom == true`).
 6. Flash: `dut_control(action="flash_update", fileId="image/<name.img>", presetId="<optional>", leaseId="<leaseId>")` (set MCP HTTP client timeout ≥ 300s).
 7. Reboot & verify: `dut_control(action="flash_reboot")` → verify boot banner with `serial_read(sinceSeq, waitRegex)` and version via `adb_exec(op="shell")`.
@@ -84,18 +84,18 @@ Always execute the full 8-step flash flow (exact copy-paste commands in [`refere
 
 | Tool / Resource | Scope | Purpose |
 |---|---|---|
-| `dut_list` / `dut_status` | `read` | Discover DUTs, `dutState`, `capabilities`, `flashPresets`, `transfer`, `logsExport`, `sessionEpoch`, `bootModes`, lease occupancy. |
+| `dut_list` / `dut_status` | `read` | Discover DUTs, `dutState`, `capabilities`, `flashPresets`, `transfer`, `logsExport`, `sessionEpoch`, `bootModes`, `relay.keys` (with descriptions), `captures` (with descriptions), lease occupancy. |
 | `serial_read` | `read` | ANSI-free cursor stream (`sinceSeq`, `limit`), newest chunks (`tail=1..=400`), VT100 screen (`mode="screen"`), or read-only wait (`waitFor`, `waitRegex`, `timeoutMs`). |
 | `log_export` | `read` | Snapshot-bounded bulk export of all/filtered archived log segments with SHA-256 (inline ≤256 KiB or single HTTP GET `downloadUrl` / `gzipDownloadUrl`). |
 | `log_segments` / `log_segment_read` | `read` | List and paginate individual persisted serial log segments. |
 | `dut_files` / `dut_file_read` | `read` | Browse and Base64-read DUT folder files; `category`: `image` (includes `image/`, `images/data/`, and root `.img`/`.bin`/`.iso`), `TEST`, `压力&老化`, `串口日志`, `misc`, `feedback`. Each listing entry carries `sha256` once known (upload or first download) plus `mtimeUnixMs`; large files download via `GET /dut/<dutId>/files/<fileId>` (Bearer, Range-capable streaming). |
 | `workspace_list` / `workspace_read_text` | `read` | Browse and UTF-8 read files under the confined virtual workspace root `/` (hides `.duthub` internals, symlinks/junctions, and unauthorized DUT folders; DUT-dedicated endpoints restrict `/` to that DUT's own folder); download files via `GET /workspace/files/<path>` (Bearer, Range-capable streaming). |
 | `adb_list_devices` | `read` | List online ADB devices bound to authorized DUTs. |
-| `media_streams` | `read` / `capture` | Query HDMI/camera streams; `op`: `snapshot` (PNG), `recordStart`, `recordStop`. |
+| `media_streams` | `read` / `capture` | Query HDMI/camera/custom capture streams (including descriptions); `op`: `snapshot` (PNG), `recordStart`, `recordStop`. |
 | `skill_export` | `read` | Return this `SKILL.md` text with live endpoint and actual credential permissions. |
 | `serial_exec` | `serialWrite` (+`reset`) | Send `text` and/or `keys`, write `[mark]`, or run millisecond boot triggers (`triggerReset` + `waitFor` + `send` + `thenSend`). |
-| `dut_control` | `power`/`reset`/`relay`/`flash` | Atomic hardware actions, flashing (`flash_list`, `flash_update`, `flash_reboot`), and exclusive leases (`acquire_lease` **requires `sessionName`**, `renew_lease`, `release_lease`). |
-| `dut_node` | `read` / union of recipe grants | Inspect unified `DutNode` hardware topology (`action="describe"`) or execute high-level recipes (`action="run"`, `recipe`: `reboot`, `reboot_into_loader`, `reboot_into_maskrom`) by stable `dutId`. **Prefer `dut_node` recipes over manual COM/relay sequences.** |
+| `dut_control` | `power`/`reset`/`relay`/`flash` | Atomic hardware actions (`enter_download`, `custom_key` via `keyId` from `dut_status.relay.keys`, etc.), flashing (`flash_list`, `flash_update`, `flash_reboot`), and exclusive leases (`acquire_lease` **requires `sessionName`**, `renew_lease`, `release_lease`). |
+| `dut_node` | `read` / union of recipe grants | Inspect unified `DutNode` hardware topology (`action="describe"`) or execute high-level recipes (`action="run"`, `recipe`: `reboot`, `reboot_into_download`) by stable `dutId`. **Prefer `dut_node` recipes over manual COM/relay sequences.** |
 | `openocd` | `read` (`status`) / `probe` | Control the DUT's bound OpenOCD SWD/JTAG debug probe (`status`, `halt`, `resume`, `reset`, `reset_halt`, `flash_write`, `mdw`, `mww`, `regs`). |
 | `hid` | `hid` | Inject USB HID keyboard/mouse input into the DUT (`key_tap`, `key_chord`, `type_text`, `mouse_move`, `mouse_click`). |
 | `adb_exec` | `adb` | Board-scoped ADB (`shell`, `reboot`, `reboot_loader`, `logcat`, `push`, `pull`); host files strictly inside the DUT directory. |

@@ -180,7 +180,7 @@ in the duthub terminal as a `[TX] <text>` line ahead of the device's own echo.
 }
 ```
 4. Enter Loader, confirm `inLoader == true`, then flash (set HTTP client timeout ≥ 300s). Pick the path from `dut_status.bootModes`:
-   - `canEnterLoaderByHardware == true` → `dut_control(action="enter_loader", leaseId)`.
+   - `canEnterDownload == true` → `dut_control(action="enter_download", leaseId)`.
    - `canEnterLoaderByAdb == true` → **first** call `adb_list_devices` and only use `adb_exec(op="reboot_loader", leaseId)` if this DUT's serial is listed with state `device`. The flag reflects configuration, not presence; an unlisted or `unauthorized` device makes the call fail.
    - otherwise → the relay-reset + U-Boot recipe in section 6.
 ```json
@@ -265,8 +265,8 @@ Prefer `dut_node` recipes over manually coordinating COM ports and relay channel
 {"dutId": "<id>", "action": "describe"}
 ```
 ```json
-// Tool: dut_node (reboot or enter loader/maskrom by stable dutId)
-{"dutId": "<id>", "action": "run", "recipe": "reboot_into_loader"}
+// Tool: dut_node (reboot or enter download mode by stable dutId)
+{"dutId": "<id>", "action": "run", "recipe": "reboot_into_download"}
 ```
 ```json
 // Tool: openocd (query probe status or halt/read memory via bound SWD/JTAG probe)

@@ -110,6 +110,7 @@ impl McpState for FlashTransferFixture {
             },
             adb_serial: Some("7208c83dd51a8ec8".into()),
             relay: None,
+            captures: Vec::new(),
             mcp_label: None,
             session_lines: Some(12),
         })

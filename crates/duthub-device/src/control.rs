@@ -37,14 +37,14 @@ pub enum ControlAction {
     PowerKey {
         long_press: bool,
     },
-    /// Hold the `maskrom` relay channel while pulsing reset (or cycling power),
-    /// then unconditionally release `maskrom` back to OFF.
-    EnterMaskrom {
+    /// Hold the `download` relay channel while pulsing reset (or cycling power),
+    /// then unconditionally release `download` back to OFF.
+    EnterDownload {
         hold_ms: u64,
     },
-    /// Hold the `recovery` relay channel while pulsing reset (or cycling power),
-    /// then unconditionally release `recovery` back to OFF.
-    EnterLoader {
+    /// Pulse a user-defined custom relay key ON for `hold_ms`, then release OFF.
+    CustomKey {
+        key_id: String,
         hold_ms: u64,
     },
 }
@@ -82,8 +82,8 @@ impl ControlAction {
             ControlAction::PowerCycle { .. } => "control.power_cycle",
             ControlAction::Reset => "control.reset",
             ControlAction::PowerKey { .. } => "control.power_key",
-            ControlAction::EnterMaskrom { .. } => "control.enter_maskrom",
-            ControlAction::EnterLoader { .. } => "control.enter_loader",
+            ControlAction::EnterDownload { .. } => "control.enter_download",
+            ControlAction::CustomKey { .. } => "control.custom_key",
         }
     }
 
@@ -91,14 +91,14 @@ impl ControlAction {
     #[must_use]
     pub fn mark_label(&self) -> &'static str {
         match self {
-            ControlAction::Power { on: true } => "继电器 power ON",
-            ControlAction::Power { on: false } => "继电器 power OFF",
-            ControlAction::PowerCycle { .. } => "继电器 power cycle",
-            ControlAction::Reset => "继电器 reset",
-            ControlAction::PowerKey { long_press: true } => "继电器 power key 长按",
-            ControlAction::PowerKey { long_press: false } => "继电器 power key 短按",
-            ControlAction::EnterMaskrom { .. } => "继电器 enter MaskROM",
-            ControlAction::EnterLoader { .. } => "继电器 enter Loader",
+            ControlAction::Power { on: true } => "relay power ON",
+            ControlAction::Power { on: false } => "relay power OFF",
+            ControlAction::PowerCycle { .. } => "relay power cycle",
+            ControlAction::Reset => "relay reset",
+            ControlAction::PowerKey { long_press: true } => "relay power key long press",
+            ControlAction::PowerKey { long_press: false } => "relay power key short press",
+            ControlAction::EnterDownload { .. } => "relay enter Download",
+            ControlAction::CustomKey { .. } => "relay custom key",
         }
     }
 
@@ -114,8 +114,11 @@ impl ControlAction {
             ControlAction::PowerKey { long_press } => {
                 serde_json::json!({ "long_press": long_press }).to_string()
             }
-            ControlAction::EnterMaskrom { hold_ms } | ControlAction::EnterLoader { hold_ms } => {
+            ControlAction::EnterDownload { hold_ms } => {
                 serde_json::json!({ "holdMs": hold_ms }).to_string()
+            }
+            ControlAction::CustomKey { key_id, hold_ms } => {
+                serde_json::json!({ "keyId": key_id, "holdMs": hold_ms }).to_string()
             }
         }
     }
@@ -130,6 +133,78 @@ pub enum ControlEntryError {
     Device(#[from] DeviceError),
 }
 
+#[derive(Default)]
+struct RelayGateState {
+    readers: usize,
+    holds: usize,
+}
+
+/// Gate allowing concurrent relay hold-to-test channels while fencing one-shot
+/// actions and non-blocking monitor probes (`try_read`).
+#[derive(Default)]
+struct RelayHoldGate {
+    state: Mutex<RelayGateState>,
+}
+
+struct RelayReadGuard<'a>(&'a RelayHoldGate);
+impl Drop for RelayReadGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = duthub_core::util::lock_unpoisoned(&self.0.state);
+        st.readers = st.readers.saturating_sub(1);
+    }
+}
+
+struct RelayHoldGuard<'a>(&'a RelayHoldGate);
+impl Drop for RelayHoldGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = duthub_core::util::lock_unpoisoned(&self.0.state);
+        st.holds = st.holds.saturating_sub(1);
+    }
+}
+
+impl RelayHoldGate {
+    fn try_read(&self) -> Result<RelayReadGuard<'_>, DeviceError> {
+        let mut st = duthub_core::util::lock_unpoisoned(&self.state);
+        if st.holds > 0 {
+            return Err(DeviceError::Busy);
+        }
+        st.readers += 1;
+        Ok(RelayReadGuard(self))
+    }
+
+    fn acquire_hold(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<RelayHoldGuard<'_>, DeviceError> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            {
+                let mut st = duthub_core::util::lock_unpoisoned(&self.state);
+                if st.readers == 0 {
+                    st.holds += 1;
+                    return Ok(RelayHoldGuard(self));
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(DeviceError::Busy);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+struct HoldLeaseGuard<'a> {
+    service: &'a ControlService,
+    dut_id: &'a str,
+    ok: bool,
+}
+
+impl Drop for HoldLeaseGuard<'_> {
+    fn drop(&mut self) {
+        self.service.release_dut_hold_lease(self.dut_id, self.ok);
+    }
+}
+
 /// Shared device-control entry point.
 /// Registered DUT configurations keep address resolution independent of the UI.
 pub struct ControlService {
@@ -142,7 +217,8 @@ pub struct ControlService {
     power_boundary: OnceLock<PowerBoundarySink>,
     power_outcome: OnceLock<LogMarkSink>,
     runtime: crate::RuntimeOwner,
-    relay_writes: std::sync::RwLock<()>,
+    relay_gate: RelayHoldGate,
+    dut_hold_leases: Mutex<HashMap<String, (usize, ControlAdmission)>>,
     /// Check control leases before consuming approval.
     /// Share the lease manager with the serial write path.
     lease: Option<Arc<ControlLeaseManager>>,
@@ -191,8 +267,44 @@ impl ControlService {
             power_outcome: OnceLock::new(),
             runtime,
             lease: None,
-            relay_writes: std::sync::RwLock::new(()),
+            relay_gate: RelayHoldGate::default(),
+            dut_hold_leases: Mutex::new(HashMap::new()),
             audit: None,
+        }
+    }
+
+    fn acquire_dut_hold_lease<'a>(
+        &'a self,
+        dut_id: &'a str,
+    ) -> Result<HoldLeaseGuard<'a>, DeviceError> {
+        let mut leases = duthub_core::util::lock_unpoisoned(&self.dut_hold_leases);
+        if let Some((count, _)) = leases.get_mut(dut_id) {
+            *count += 1;
+        } else {
+            let admission = self.admit_control(dut_id, &WriteIdentity::gui())?;
+            leases.insert(dut_id.to_owned(), (1, admission));
+        }
+        Ok(HoldLeaseGuard {
+            service: self,
+            dut_id,
+            ok: false,
+        })
+    }
+
+    fn release_dut_hold_lease(&self, dut_id: &str, ok: bool) {
+        let finished = {
+            let mut leases = duthub_core::util::lock_unpoisoned(&self.dut_hold_leases);
+            match leases.get_mut(dut_id) {
+                Some((count, _)) if *count > 1 => {
+                    *count -= 1;
+                    None
+                }
+                Some(_) => leases.remove(dut_id).map(|(_, admission)| admission),
+                None => None,
+            }
+        };
+        if let Some(admission) = finished {
+            self.finish_control(dut_id, &admission, "control.hold_test", ok);
         }
     }
 
@@ -434,10 +546,7 @@ impl ControlService {
             ),
             _ => None,
         };
-        let _relay_write = self
-            .relay_writes
-            .try_read()
-            .map_err(|_| DeviceError::Busy)?;
+        let _relay_write = self.relay_gate.try_read()?;
         // Check the lease before validating approval.
         let admission = self
             .admit_control(&dut.id, writer)
@@ -473,9 +582,7 @@ impl ControlService {
             return Err(ControlEntryError::Device(err));
         }
         let boot_trigger = match action {
-            ControlAction::EnterMaskrom { .. } | ControlAction::EnterLoader { .. } => {
-                Some(resolve_boot_trigger(dut)?)
-            }
+            ControlAction::EnterDownload { .. } => Some(resolve_boot_trigger(dut)?),
             _ => None,
         };
         let outcome = self.runtime.block_on(async move {
@@ -491,8 +598,7 @@ impl ControlService {
                 ControlAction::PowerKey { long_press } => {
                     backend.power_key(&target, long_press).await
                 }
-                ControlAction::EnterMaskrom { hold_ms }
-                | ControlAction::EnterLoader { hold_ms } => {
+                ControlAction::EnterDownload { hold_ms } => {
                     let trigger = boot_trigger.expect("boot trigger pre-resolved");
                     let hold = hold_ms.clamp(MIN_BOOT_HOLD_MS, MAX_BOOT_HOLD_MS);
                     // Energize the boot-strap channel first; if ON fails, still
@@ -522,12 +628,24 @@ impl ControlService {
                     };
                     // Unconditionally release the boot-strap channel even when
                     // the reset or power-cycle step fails so the board is never
-                    // left latched in MaskROM/Recovery.
+                    // left latched in Download mode.
                     let strap_off = match backend.power(&target, false).await {
                         Ok(()) => Ok(()),
                         Err(_) => backend.power(&target, false).await,
                     };
                     strap_off.and(strap_on).and(triggered)
+                }
+                ControlAction::CustomKey { hold_ms, .. } => {
+                    let hold = hold_ms.clamp(50, MAX_BOOT_HOLD_MS);
+                    let press = backend.power(&target, true).await;
+                    if press.is_ok() {
+                        tokio::time::sleep(std::time::Duration::from_millis(hold)).await;
+                    }
+                    let release = match backend.power(&target, false).await {
+                        Ok(()) => Ok(()),
+                        Err(_) => backend.power(&target, false).await,
+                    };
+                    release.and(press)
                 }
             }
         });
@@ -576,8 +694,8 @@ impl ControlService {
         let Some(backend) = self.backend.clone() else {
             return RelayProbeSample::Unsupported("控制后端未接线".into());
         };
-        let Ok(_read_gate) = self.relay_writes.try_read() else {
-            return RelayProbeSample::Gated("继电器按住测试进行中".into());
+        let Ok(_read_gate) = self.relay_gate.try_read() else {
+            return RelayProbeSample::Gated("relay test in progress".into());
         };
         match self
             .runtime
@@ -589,42 +707,20 @@ impl ControlService {
         }
     }
 
-    /// Upper bound a press-and-hold waits for the relay write gate.
-    ///
-    /// The board monitor holds the read gate for one STATUS round-trip
-    /// (≤300 ms on a healthy board). A press that lands in that window waits
-    /// instead of failing with `Busy`; a wedged probe (30 s port timeout)
-    /// still gives up and reports `Busy` after this bound, so the UI is never
-    /// stuck behind a dead port.
+    /// Upper bound a hold test waits for the relay write gate.
     const RELAY_WRITE_GATE_WAIT: std::time::Duration = std::time::Duration::from_millis(1_000);
 
-    /// Acquire the exclusive relay write gate, waiting briefly for an
-    /// in-flight board probe.
-    ///
-    /// Safety/ordering is unchanged: the gate is still exclusive for the whole
-    /// hold, only the acquisition retries for a bounded time.
-    fn acquire_relay_write_gate(&self) -> Result<std::sync::RwLockWriteGuard<'_, ()>, DeviceError> {
-        let deadline = std::time::Instant::now() + Self::RELAY_WRITE_GATE_WAIT;
-        loop {
-            match self.relay_writes.try_write() {
-                Ok(guard) => return Ok(guard),
-                Err(_) if std::time::Instant::now() >= deadline => {
-                    return Err(DeviceError::Busy);
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
-            }
-        }
-    }
-
-    /// Local press-and-hold test. Dropping the release sender always schedules OFF
+    /// Local relay hold test. Dropping the release sender always schedules OFF
     /// for the same physical target, even if the original DUT binding changes.
+    /// Multiple channels may be held concurrently; one-shot actions and probes
+    /// are fenced until all holds release.
     pub fn hold_channel(
         &self,
         dut: &DutConfig,
         channel: u8,
         mut released: tokio::sync::oneshot::Receiver<()>,
     ) -> Result<(), ControlEntryError> {
-        let _exclusive = self.acquire_relay_write_gate()?;
+        let _hold_gate = self.relay_gate.acquire_hold(Self::RELAY_WRITE_GATE_WAIT)?;
         let dut_id = dut.id.as_str();
         let address = relay_node(dut)?;
         let RelayConfig::UsbSerial {
@@ -633,18 +729,10 @@ impl ControlService {
         else {
             return Err(DeviceError::Unsupported.into());
         };
-        if channel == 0
-            || ![
-                channels.power,
-                channels.reset,
-                channels.power_key,
-                channels.maskrom,
-            ]
-            .into_iter()
-            .flatten()
-            .any(|assigned| assigned == channel)
-        {
-            return Err(DeviceError::Invalid("通道未绑定到可测试的 DUT 功能".into()).into());
+        if channel == 0 || !channels.assigned().any(|assigned| assigned == channel) {
+            return Err(
+                DeviceError::Invalid("channel is not bound to any DUT function".into()).into(),
+            );
         }
         let backend = self.backend.as_ref().ok_or(DeviceError::Unsupported)?;
         let _handoff = self
@@ -652,16 +740,15 @@ impl ControlService {
             .as_ref()
             .map(|lease| lease.serial_io().try_read().map_err(|_| DeviceError::Busy))
             .transpose()?;
-        let admission = self.admit_control(dut_id, &WriteIdentity::gui())?;
-        let operation = "control.hold_test";
+        let mut lease_guard = self.acquire_dut_hold_lease(dut_id)?;
         if !matches!(
             released.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ) {
-            self.finish_control(dut_id, &admission, operation, true);
+            lease_guard.ok = true;
             return Ok(());
         }
-        // The relay write gate owns this hold. A relay transport failure must
+        // The relay gate owns this hold. A relay transport failure must
         // not move the separate serial session into DUT-wide inspection.
         let target = ControlTarget {
             address,
@@ -671,10 +758,7 @@ impl ControlService {
         let supply = channels.power == Some(channel);
         if supply {
             // A failed activation marker blocks ON, so no compensating OFF is required.
-            if let Err(err) = self.begin_power_boundary(dut_id, true) {
-                self.finish_control(dut_id, &admission, operation, false);
-                return Err(err.into());
-            }
+            self.begin_power_boundary(dut_id, true)?;
         }
         let closed = self.runtime.block_on(backend.power(&target, true));
         if closed.is_ok() {
@@ -693,13 +777,13 @@ impl ControlService {
             }
         });
         let outcome = opened.and(closed);
-        let label = format!("继电器按住测试 CH{channel}");
+        lease_guard.ok = outcome.is_ok();
+        let label = format!("relay test hold CH{channel}");
         if supply {
             self.emit_power_outcome(dut_id, &label, outcome.as_ref());
         } else {
             self.emit_action_mark(dut_id, &label, outcome.as_ref());
         }
-        self.finish_control(dut_id, &admission, operation, outcome.is_ok());
         outcome.map_err(ControlEntryError::from)
     }
 
@@ -744,10 +828,7 @@ impl ControlService {
             ),
             _ => None,
         };
-        let _relay_write = self
-            .relay_writes
-            .try_read()
-            .map_err(|_| DeviceError::Busy)?;
+        let _relay_write = self.relay_gate.try_read()?;
         // Verify the lease before consuming approval.
         let admission = self
             .admit_control(&dut.id, writer)
@@ -848,8 +929,7 @@ fn relay_node(dut: &DutConfig) -> DeviceResult<String> {
     }
 }
 
-/// Trigger used to reboot the board while a boot-strap pin (`maskrom` / `recovery`)
-/// is held active.
+/// Trigger used to reboot the board while the `download` boot-strap pin is held active.
 enum BootTrigger {
     Reset(ControlTarget),
     PowerCycle(ControlTarget),
@@ -863,14 +943,21 @@ fn configured_channel_names(channels: &duthub_core::model::RelayChannels) -> Str
     if let Some(ch) = channels.reset {
         names.push(format!("reset=CH{ch}"));
     }
-    if let Some(ch) = channels.recovery {
-        names.push(format!("recovery=CH{ch}"));
-    }
-    if let Some(ch) = channels.maskrom {
-        names.push(format!("maskrom=CH{ch}"));
-    }
     if let Some(ch) = channels.power_key {
         names.push(format!("powerKey=CH{ch}"));
+    }
+    if let Some(ch) = channels.download {
+        names.push(format!("download=CH{ch}"));
+    }
+    for key in &channels.custom_keys {
+        if let Some(ch) = key.channel {
+            let label = if key.name.trim().is_empty() {
+                key.id.as_str()
+            } else {
+                key.name.trim()
+            };
+            names.push(format!("{label}=CH{ch}"));
+        }
     }
     if names.is_empty() {
         "none".into()
@@ -939,24 +1026,24 @@ pub fn resolve_target(dut: &DutConfig, action: &ControlAction) -> DeviceResult<C
                 ControlAction::PowerKey { .. } => channels
                     .power_key
                     .ok_or_else(|| DeviceError::Invalid("未配置电源按键通道".into()))?,
-                ControlAction::EnterMaskrom { .. } => {
+                ControlAction::EnterDownload { .. } => {
                     let _ = resolve_boot_trigger(dut)?;
-                    channels.maskrom.ok_or_else(|| {
+                    channels.download.ok_or_else(|| {
                         DeviceError::Invalid(format!(
-                            "MaskROM relay channel is not configured on this DUT (configured: {})",
+                            "Download relay channel is not configured on this DUT (configured: {})",
                             configured_channel_names(channels)
                         ))
                     })?
                 }
-                ControlAction::EnterLoader { .. } => {
-                    let _ = resolve_boot_trigger(dut)?;
-                    channels.recovery.ok_or_else(|| {
+                ControlAction::CustomKey { key_id, .. } => channels
+                    .find_custom_key(key_id)
+                    .and_then(|k| k.channel)
+                    .ok_or_else(|| {
                         DeviceError::Invalid(format!(
-                            "Recovery/Loader relay channel is not configured on this DUT (configured: {})",
+                            "Custom relay key '{key_id}' is not bound on this DUT (configured: {})",
                             configured_channel_names(channels)
                         ))
-                    })?
-                }
+                    })?,
             };
             Ok(ControlTarget {
                 address: node.clone(),
@@ -982,8 +1069,8 @@ pub fn resolve_target(dut: &DutConfig, action: &ControlAction) -> DeviceResult<C
             // The SNMP PDU supports power switching only.
             ControlAction::Reset
             | ControlAction::PowerKey { .. }
-            | ControlAction::EnterMaskrom { .. }
-            | ControlAction::EnterLoader { .. } => Err(DeviceError::Unsupported),
+            | ControlAction::EnterDownload { .. }
+            | ControlAction::CustomKey { .. } => Err(DeviceError::Unsupported),
         },
     }
 }
@@ -1123,9 +1210,8 @@ mod tests {
                 channels: RelayChannels {
                     power: Some(4),
                     reset: Some(1),
-                    recovery: None,
-                    maskrom: None,
                     power_key: Some(2),
+                    ..RelayChannels::default()
                 },
             },
             mcp: McpConfig::StreamableHttp {
@@ -1626,7 +1712,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             *marks.lock().unwrap(),
-            vec![("dut-a".to_string(), "继电器 power ON".to_string())],
+            vec![("dut-a".to_string(), "relay power ON".to_string())],
             "successful action must emit a [mark] entry"
         );
         // OFF has a distinct marker label.
@@ -1634,7 +1720,7 @@ mod tests {
         svc.execute_by_id("dut-a", ControlAction::Power { on: false }, &token.token)
             .unwrap();
         let marks = marks.lock().unwrap();
-        assert_eq!(marks[1].1, "继电器 power OFF");
+        assert_eq!(marks[1].1, "relay power OFF");
     }
 
     #[test]
@@ -1650,7 +1736,7 @@ mod tests {
         let marks = marks.lock().unwrap();
         assert_eq!(marks.len(), 1, "failed action must also emit a mark");
         assert!(
-            marks[0].1.starts_with("继电器 power ON 失败: "),
+            marks[0].1.starts_with("relay power ON 失败: "),
             "failure mark must include reason: {}",
             marks[0].1
         );
@@ -1701,8 +1787,8 @@ mod tests {
         assert_eq!(
             labels,
             vec![
-                "继电器 reset".to_string(),
-                "继电器 power key 长按".to_string(),
+                "relay reset".to_string(),
+                "relay power key long press".to_string(),
                 "继电器 relay_test CH1".to_string(),
             ]
         );
@@ -1808,7 +1894,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_maskrom_and_loader_always_release_strap_channel_off() {
+    fn enter_download_and_custom_key_always_release_strap_channel_off() {
         let backend = MockBackend::new();
         let (svc, approval) = service(Some(backend.clone()));
         let mut dut = dut_with_relay("dut-boot");
@@ -1816,13 +1902,20 @@ mod tests {
             ref mut channels, ..
         } = dut.relay
         {
-            channels.maskrom = Some(5);
-            channels.recovery = Some(6);
+            channels.download = Some(5);
+            channels
+                .custom_keys
+                .push(duthub_core::model::CustomRelayKey {
+                    id: "vol-up".into(),
+                    name: "Vol+".into(),
+                    description: "Volume Up key".into(),
+                    channel: Some(6),
+                });
         }
         svc.register_dut(dut.clone());
 
-        // 1) Normal MaskROM entry: maskrom ON -> reset -> maskrom OFF.
-        let action = ControlAction::EnterMaskrom { hold_ms: 200 };
+        // 1) Normal Download entry: download ON -> reset -> download OFF.
+        let action = ControlAction::EnterDownload { hold_ms: 200 };
         let token = approval.issue(&dut.id, action.name(), &action.args_json());
         svc.execute_by_id(&dut.id, action, &token.token).unwrap();
         assert_eq!(
@@ -1834,21 +1927,23 @@ mod tests {
             ]
         );
 
-        // 2) Normal Loader entry: recovery ON -> reset -> recovery OFF.
+        // 2) Custom key pulse: CH6 ON -> hold -> CH6 OFF.
         backend.calls.lock().unwrap().clear();
-        let action = ControlAction::EnterLoader { hold_ms: 200 };
+        let action = ControlAction::CustomKey {
+            key_id: "vol-up".into(),
+            hold_ms: 50,
+        };
         let token = approval.issue(&dut.id, action.name(), &action.args_json());
         svc.execute_by_id(&dut.id, action, &token.token).unwrap();
         assert_eq!(
             *backend.calls.lock().unwrap(),
             [
                 "power addr=COM7 driver=CH340 ch=6 on=true",
-                "reset addr=COM7 driver=CH340 ch=1",
                 "power addr=COM7 driver=CH340 ch=6 on=false",
             ]
         );
 
-        // 3) Unbound maskrom channel (only reset wired) fails clearly without touching hardware.
+        // 3) Unbound download channel (only reset wired) fails clearly without touching hardware.
         backend.calls.lock().unwrap().clear();
         let mut reset_only = dut_with_relay("dut-reset-only");
         if let RelayConfig::UsbSerial {
@@ -1857,12 +1952,11 @@ mod tests {
         {
             channels.power = None;
             channels.power_key = None;
-            channels.maskrom = None;
-            channels.recovery = None;
+            channels.download = None;
             channels.reset = Some(1);
         }
         svc.register_dut(reset_only.clone());
-        let action = ControlAction::EnterMaskrom { hold_ms: 200 };
+        let action = ControlAction::EnterDownload { hold_ms: 200 };
         let token = approval.issue(&reset_only.id, action.name(), &action.args_json());
         let err = svc
             .execute_by_id(&reset_only.id, action, &token.token)
@@ -1870,5 +1964,51 @@ mod tests {
             .to_string();
         assert!(err.contains("reset=CH1"), "{err}");
         assert!(backend.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_hold_channels_share_gui_lease_until_last_release() {
+        let backend = MockBackend::new();
+        let (svc, _) = service(Some(backend.clone()));
+        let lease = Arc::new(ControlLeaseManager::new(None));
+        let svc = Arc::new(svc.with_lease_authority(lease.clone()));
+        let dut = dut_with_relay("dut-multi-hold");
+
+        let (rel1, rx1) = tokio::sync::oneshot::channel();
+        let (rel2, rx2) = tokio::sync::oneshot::channel();
+        let svc1 = svc.clone();
+        let dut1 = dut.clone();
+        let w1 = std::thread::spawn(move || svc1.hold_channel(&dut1, 1, rx1));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while backend.calls.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let svc2 = svc.clone();
+        let dut2 = dut.clone();
+        let w2 = std::thread::spawn(move || svc2.hold_channel(&dut2, 2, rx2));
+        while backend.calls.lock().unwrap().len() < 2 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            lease.status(&dut.id).phase,
+            duthub_core::lease::LeasePhase::Held
+        );
+        drop(rel1);
+        w1.join().unwrap().unwrap();
+        // Second hold is still active, so the GUI lease stays held.
+        assert_eq!(
+            lease.status(&dut.id).phase,
+            duthub_core::lease::LeasePhase::Held
+        );
+
+        drop(rel2);
+        w2.join().unwrap().unwrap();
+        assert_eq!(
+            lease.status(&dut.id).phase,
+            duthub_core::lease::LeasePhase::Free
+        );
     }
 }

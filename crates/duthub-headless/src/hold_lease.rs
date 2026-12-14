@@ -34,8 +34,6 @@ pub enum HoldError {
 }
 
 struct ActiveHold {
-    dut_id: String,
-    channel: u8,
     release_tx: Option<oneshot::Sender<()>>,
     join: Option<JoinHandle<Result<(), String>>>,
 }
@@ -60,7 +58,7 @@ pub struct HoldLeaseManager {
     /// Shared alert center and the event stream that pushes accepted alerts to
     /// connected thin clients.
     alerts: Option<(Arc<Mutex<AlertCenter>>, broadcast::Sender<DaemonEvent>)>,
-    active: Mutex<HashMap<u64, ActiveHold>>,
+    active: Mutex<HashMap<(u64, String, u8), ActiveHold>>,
 }
 
 impl std::fmt::Debug for HoldLeaseManager {
@@ -94,21 +92,21 @@ impl HoldLeaseManager {
 
     /// Start holding `channel` ON for `client_id` on `dut`.
     ///
-    /// If `client_id` already holds another channel, its previous hold is
-    /// released first before starting the new one.
+    /// One client may hold multiple distinct channels concurrently. Starting a
+    /// hold on a `(dut_id, channel)` already held by `client_id` is idempotent.
     pub fn start_hold(&self, client_id: u64, dut: DutConfig, channel: u8) -> Result<(), HoldError> {
         let dut_id = dut.id.clone();
-        let previous = {
-            let mut map = lock_unpoisoned(&self.active);
-            for (&other_client, hold) in map.iter() {
-                if other_client != client_id && hold.dut_id == dut_id && hold.channel == channel {
+        let key = (client_id, dut_id.clone(), channel);
+        {
+            let map = lock_unpoisoned(&self.active);
+            if map.contains_key(&key) {
+                return Ok(());
+            }
+            for (other_client, entry_dut, entry_ch) in map.keys() {
+                if *other_client != client_id && entry_dut == &dut_id && *entry_ch == channel {
                     return Err(HoldError::Busy { dut_id, channel });
                 }
             }
-            map.remove(&client_id)
-        };
-        if let Some(prev) = previous {
-            let _ = prev.release_and_join();
         }
 
         let (release_tx, release_rx) = oneshot::channel::<()>();
@@ -118,7 +116,7 @@ impl HoldLeaseManager {
         // Alerts address the operator, so they name the DUT rather than its id.
         let alert_dut_name = dut.name.clone();
         let join = std::thread::Builder::new()
-            .name(format!("duthub-hold-{client_id}"))
+            .name(format!("duthub-hold-{client_id}-{channel}"))
             .spawn(move || {
                 let result = control
                     .hold_channel(&dut, channel, release_rx)
@@ -148,10 +146,8 @@ impl HoldLeaseManager {
             .map_err(|err| HoldError::Worker(err.to_string()))?;
 
         lock_unpoisoned(&self.active).insert(
-            client_id,
+            key,
             ActiveHold {
-                dut_id,
-                channel,
                 release_tx: Some(release_tx),
                 join: Some(join),
             },
@@ -159,18 +155,38 @@ impl HoldLeaseManager {
         Ok(())
     }
 
-    /// Release the active hold owned by `client_id` and wait for OFF to finish.
-    pub fn stop_hold(&self, client_id: u64) -> Result<(), String> {
-        let active = lock_unpoisoned(&self.active).remove(&client_id);
-        match active {
-            Some(hold) => hold.release_and_join(),
-            None => Ok(()),
+    /// Release the targeted hold `(dut_id, channel)` or all active holds owned
+    /// by `client_id` when `target` is `None`, waiting for OFF to finish.
+    pub fn stop_hold(&self, client_id: u64, target: Option<(&str, u8)>) -> Result<(), String> {
+        let holds: Vec<ActiveHold> = {
+            let mut map = lock_unpoisoned(&self.active);
+            if let Some((dut_id, channel)) = target {
+                map.remove(&(client_id, dut_id.to_owned(), channel))
+                    .into_iter()
+                    .collect()
+            } else {
+                let keys: Vec<(u64, String, u8)> = map
+                    .keys()
+                    .filter(|(cid, _, _)| *cid == client_id)
+                    .cloned()
+                    .collect();
+                keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+            }
+        };
+        let mut first_err = None;
+        for hold in holds {
+            if let Err(err) = hold.release_and_join()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
         }
+        first_err.map_or(Ok(()), Err)
     }
 
     /// Release any hold owned by a disconnecting client.
     pub fn release_client(&self, client_id: u64) {
-        let _ = self.stop_hold(client_id);
+        let _ = self.stop_hold(client_id, None);
     }
 
     /// Release every active hold and join all worker threads (called on shutdown).
@@ -273,6 +289,62 @@ mod tests {
             "the pushed alert must also wait in the pending list"
         );
 
-        assert!(holds.stop_hold(1).is_err(), "the worker error is returned");
+        assert!(
+            holds.stop_hold(1, None).is_err(),
+            "the worker error is returned"
+        );
+    }
+
+    struct OkBackend(Mutex<Vec<(u16, bool)>>);
+
+    #[async_trait]
+    impl ControlBackend for OkBackend {
+        async fn power(&self, target: &ControlTarget, on: bool) -> DeviceResult<()> {
+            lock_unpoisoned(&self.0).push((target.channel, on));
+            Ok(())
+        }
+        async fn reset(&self, _target: &ControlTarget) -> DeviceResult<()> {
+            Ok(())
+        }
+        async fn power_key(&self, _target: &ControlTarget, _long_press: bool) -> DeviceResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn single_client_can_hold_multiple_channels_and_stop_selectively() {
+        let calls = Arc::new(OkBackend(Mutex::new(Vec::new())));
+        let backend: Arc<dyn ControlBackend> = calls.clone();
+        let control = Arc::new(ControlService::new(
+            Some(backend),
+            Arc::new(ApprovalManager::new()),
+        ));
+        let holds = HoldLeaseManager::new(control, None);
+        let mut dut = dut_with_reset_channel();
+        if let duthub_core::model::RelayConfig::UsbSerial {
+            ref mut channels, ..
+        } = dut.relay
+        {
+            channels.power_key = Some(2);
+        }
+
+        holds.start_hold(7, dut.clone(), 1).expect("hold ch1");
+        holds.start_hold(7, dut, 2).expect("hold ch2");
+        assert_eq!(holds.active_count(), 2);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while lock_unpoisoned(&calls.0).len() < 2 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        holds.stop_hold(7, Some(("dut-a", 1))).expect("stop ch1");
+        assert_eq!(holds.active_count(), 1);
+        assert!(lock_unpoisoned(&calls.0).contains(&(1, false)));
+        assert!(!lock_unpoisoned(&calls.0).contains(&(2, false)));
+
+        holds.stop_hold(7, None).expect("stop remaining");
+        assert_eq!(holds.active_count(), 0);
+        assert!(lock_unpoisoned(&calls.0).contains(&(2, false)));
     }
 }

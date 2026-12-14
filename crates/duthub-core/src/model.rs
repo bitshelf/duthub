@@ -669,11 +669,19 @@ pub struct CaptureDevice {
     pub input: CaptureInput,
 }
 
+pub const DEFAULT_HDMI_CAPTURE_DESC: &str =
+    "HDMI video/audio capture stream from the DUT display output";
+pub const DEFAULT_CAMERA_CAPTURE_DESC: &str =
+    "External camera monitoring the DUT hardware or screen";
+pub const DEFAULT_AUX_CAPTURE_DESC: &str = "Auxiliary video/audio capture stream for the DUT";
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CaptureInput {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
     /// Older configurations enable an input by specifying a video device.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
@@ -686,6 +694,15 @@ pub struct CaptureInput {
 }
 
 impl CaptureInput {
+    #[must_use]
+    pub fn effective_description<'a>(&'a self, default_desc: &'a str) -> &'a str {
+        let trimmed = self.description.trim();
+        if trimmed.is_empty() {
+            default_desc
+        } else {
+            trimmed
+        }
+    }
     #[must_use]
     pub fn same_capture(&self, other: &Self) -> bool {
         self.is_enabled() == other.is_enabled()
@@ -1116,33 +1133,81 @@ impl RelayConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomRelayKey {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u8>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelayChannels {
     #[serde(default)]
     pub power: Option<u8>,
     #[serde(default)]
     pub reset: Option<u8>,
-    #[serde(default)]
-    pub recovery: Option<u8>,
-    #[serde(default)]
-    pub maskrom: Option<u8>,
-    /// Power key channel (Rockchip power key, triggered via a short-circuit pulse).
+    /// Power key channel (triggered via a short-circuit pulse).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power_key: Option<u8>,
+    /// Unified boot/download strap channel (held during reset or power-cycle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download: Option<u8>,
+    /// Optional operator-defined descriptions keyed by built-in role (`power`, `reset`, `powerKey`, `download`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub descriptions: std::collections::BTreeMap<String, String>,
+    /// User-defined relay keys with custom names, descriptions, and optional channel bindings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_keys: Vec<CustomRelayKey>,
 }
 
 impl RelayChannels {
+    #[must_use]
+    pub fn default_description(role_key: &str) -> &'static str {
+        match role_key {
+            "power" => "Main power supply relay for turning DUT power ON/OFF or power-cycling",
+            "reset" => "Hardware reset pin relay for pulsing a hard board reset",
+            "powerKey" | "power_key" => {
+                "Power key button relay (short press to wake/sleep, long press to power on/off)"
+            }
+            "download" => {
+                "Download / boot-strap pin relay held during reset or power-cycle to enter download/flashing mode"
+            }
+            _ => "",
+        }
+    }
+
+    #[must_use]
+    pub fn builtin_description(&self, role_key: &str) -> &str {
+        self.descriptions
+            .get(role_key)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| Self::default_description(role_key))
+    }
+
+    #[must_use]
+    pub fn find_custom_key(&self, key_id_or_name: &str) -> Option<&CustomRelayKey> {
+        let q = key_id_or_name.trim();
+        if q.is_empty() {
+            return None;
+        }
+        self.custom_keys
+            .iter()
+            .find(|k| k.id == q || k.name.trim().eq_ignore_ascii_case(q))
+    }
+
     pub fn assigned(&self) -> impl Iterator<Item = u8> {
-        [
-            self.power,
-            self.reset,
-            self.recovery,
-            self.power_key,
-            self.maskrom,
-        ]
-        .into_iter()
-        .flatten()
+        [self.power, self.reset, self.power_key, self.download]
+            .into_iter()
+            .flatten()
+            .chain(self.custom_keys.iter().filter_map(|k| k.channel))
     }
 }
 
@@ -1506,7 +1571,7 @@ mod tests {
                     "host": "local",
                     "node": "COM25",
                     "driver": "ch340",
-                    "channels": {"maskrom": 2}
+                    "channels": {"download": 2}
                 }
             }]
         }))
@@ -1520,7 +1585,7 @@ mod tests {
         assert_eq!(board.node, "COM25");
         assert_eq!(board.driver, "ch340");
         assert_eq!(board.channel_count, 8);
-        for (dut, reset, power, maskrom) in [
+        for (dut, reset, power, download) in [
             (&file.duts[0], Some(1), Some(4), None),
             (&file.duts[1], None, None, Some(2)),
         ] {
@@ -1530,7 +1595,7 @@ mod tests {
             assert_eq!(board_id, &board.id);
             assert_eq!(channels.reset, reset);
             assert_eq!(channels.power, power);
-            assert_eq!(channels.maskrom, maskrom);
+            assert_eq!(channels.download, download);
         }
 
         // Re-running the migration keeps one board and the existing bindings.
@@ -1561,5 +1626,45 @@ mod tests {
         );
         let decoded: DutsFile = serde_json::from_value(raw).unwrap();
         assert_eq!(decoded, file);
+    }
+
+    #[test]
+    fn relay_channels_descriptions_custom_keys_and_capture_defaults() {
+        let mut channels = RelayChannels {
+            power: Some(1),
+            power_key: Some(3),
+            custom_keys: vec![CustomRelayKey {
+                id: "vol-up".into(),
+                name: "Vol+".into(),
+                description: "Hold Volume Up during boot".into(),
+                channel: Some(6),
+            }],
+            ..RelayChannels::default()
+        };
+        assert!(
+            channels
+                .builtin_description("powerKey")
+                .contains("Power key")
+        );
+        channels
+            .descriptions
+            .insert("powerKey".into(), "PMIC PWRKEY pin".into());
+        assert_eq!(channels.builtin_description("powerKey"), "PMIC PWRKEY pin");
+        assert_eq!(channels.assigned().collect::<Vec<_>>(), vec![1, 3, 6]);
+        assert_eq!(
+            channels.find_custom_key("vol+").and_then(|k| k.channel),
+            Some(6)
+        );
+
+        let mut cap = CaptureInput::default();
+        assert_eq!(
+            cap.effective_description(DEFAULT_HDMI_CAPTURE_DESC),
+            DEFAULT_HDMI_CAPTURE_DESC
+        );
+        cap.description = "Main 4K HDMI capture card".into();
+        assert_eq!(
+            cap.effective_description(DEFAULT_HDMI_CAPTURE_DESC),
+            "Main 4K HDMI capture card"
+        );
     }
 }

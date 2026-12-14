@@ -135,7 +135,7 @@ fn config_roundtrip_and_node_validate(bencher: Bencher<'_, '_>, dut_count: usize
         let parsed: DutsFile = serde_json::from_str(divan::black_box(&json)).expect("parse duts");
         let conflicts = validate_node_resources(&parsed);
         let node = DutNode::new(&parsed, &parsed.duts[0]);
-        let plan = plan_recipe(&node, NodeRecipe::RebootIntoMaskrom).expect("plan maskrom");
+        let plan = plan_recipe(&node, NodeRecipe::RebootIntoDownload).expect("plan download");
         divan::black_box((conflicts.len(), plan.len()))
     });
 }
