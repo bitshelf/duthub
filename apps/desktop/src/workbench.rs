@@ -112,7 +112,7 @@ pub struct Workbench {
     adb_refresh_inflight: bool,
     target_generation: u64,
     pub(crate) tools_status: Vec<ToolStatusDto>,
-    alerts: Vec<AlertItem>,
+    pub(crate) alerts: Vec<AlertItem>,
     pub(crate) active_alert_dialog: Option<(String, AlertSource)>,
     pub(crate) pending_toasts: Vec<String>,
     pub(crate) active_relay_holds: BTreeMap<(String, String), u8>,
@@ -601,16 +601,17 @@ impl Workbench {
             if buf.line_ending.is_empty() {
                 buf.line_ending = "lf";
             }
-            buf.screen_text = payload.screen_text;
-            if payload.seq > buf.seq {
-                buf.seq = payload.seq;
+            if buf.min_seq > 0 && payload.seq <= buf.min_seq {
+                return;
             }
+            buf.screen_text = payload.screen_text;
             if let Some(snap) = payload.snapshot {
                 buf.update_snapshot(payload.seq, snap);
             }
             if !payload.recent_chunks.is_empty() {
                 buf.merge_chunks(payload.recent_chunks);
             }
+            buf.seq = buf.seq.max(payload.seq);
         }
     }
 
@@ -766,6 +767,9 @@ impl Workbench {
                             if buf.line_ending.is_empty() {
                                 buf.line_ending = "lf";
                             }
+                            if buf.min_seq > 0 && env.seq <= buf.min_seq {
+                                continue;
+                            }
                             match env.event {
                                 UiEvent::SerialScreen { screen } => {
                                     buf.update_snapshot(env.seq, (*screen).clone());
@@ -777,7 +781,7 @@ impl Workbench {
                                     {
                                         buf.disconnected_reason = None;
                                     }
-                                    buf.push_chunk(env.seq, text, style);
+                                    buf.push_chunk(env.seq, &text, style);
                                 }
                                 UiEvent::SerialDisconnected { reason } => {
                                     // The driver already printed the console-style
@@ -786,7 +790,7 @@ impl Workbench {
                                     if !reason.starts_with(SERIAL_OPEN_FAILED_REASON_PREFIX) {
                                         buf.push_chunk(
                                             env.seq,
-                                            format!("[serial] disconnected: {reason}"),
+                                            &format!("[serial] disconnected: {reason}"),
                                             duthub_core::ipc::ChunkStyle::Error,
                                         );
                                         self.status_toast = Some(format!("{dut_id}: {reason}"));
@@ -895,7 +899,7 @@ impl Workbench {
             self.apply_usb_shell_screen(screen, false);
         }
 
-        // Trigger taskbar jump (no tray blinking) and balloon notifications for new alerts.
+        // Trigger taskbar flash, tray icon shake, and balloon notifications for new alerts.
         if !new_alerts.is_empty()
             && !self.settings.alerts.mute_taskbar_alerts
             && let Some(tray) = self.tray.as_ref()
@@ -1377,6 +1381,7 @@ impl Workbench {
         self.switcher.close();
         self.settings_overlay = None;
         self.clear_settings_search();
+        let switched = self.active_tab_dut.as_deref() != Some(dut_id);
         if !self.open_tabs.iter().any(|id| id == dut_id) {
             self.open_tabs.push(dut_id.to_owned());
         }
@@ -1386,6 +1391,9 @@ impl Workbench {
         self.term_grid = None;
         self.terminal_ctx = None;
         self.find.reset_results();
+        if switched {
+            self.reset_terminal_scroll();
+        }
         if let Some(buf) = self.terminals.get_mut(dut_id)
             && buf.scrollback.is_none()
         {
@@ -1406,9 +1414,24 @@ impl Workbench {
         if self.is_dut_open(dut_id) {
             let _ = self.core.session_close(dut_id);
         }
+        if let Some(buf) = self.terminals.get_mut(dut_id) {
+            let floor = buf.seq;
+            buf.reset_for_new_session(floor);
+        }
+        let was_active = self.active_tab_dut.as_deref() == Some(dut_id);
         self.open_tabs.retain(|id| id != dut_id);
-        if self.active_tab_dut.as_deref() == Some(dut_id) {
+        if was_active {
             self.active_tab_dut = self.open_tabs.last().cloned();
+            self.term_grid = None;
+            self.terminal_ctx = None;
+            self.find.reset_results();
+            self.reset_terminal_scroll();
+            if let Some(next_dut) = self.active_tab_dut.clone()
+                && let Some(buf) = self.terminals.get_mut(&next_dut)
+                && buf.scrollback.is_none()
+            {
+                buf.scroll_to_bottom_pending = true;
+            }
         }
         self.refresh_sessions_and_ports();
     }
@@ -1418,7 +1441,7 @@ impl Workbench {
         let demo = dut
             .as_ref()
             .is_none_or(|d| d.serial.port.is_empty() || d.serial.port.eq_ignore_ascii_case("demo"));
-        let res = self.core.session_open(
+        let res = self.core.session_open_with_seq(
             dut_id,
             dut.as_ref().map(|d| d.name.as_str()),
             dut.as_ref().map(|d| d.serial.port.as_str()),
@@ -1426,9 +1449,12 @@ impl Workbench {
             demo,
         );
         match res {
-            Ok(_) => {
+            Ok((_, start_seq)) => {
                 let buf = self.terminals.entry(dut_id.to_owned()).or_default();
-                buf.disconnected_reason = None;
+                buf.reset_for_new_session(start_seq);
+                self.reset_terminal_scroll();
+                self.refresh_sessions_and_ports();
+                self.refresh_screen_for(dut_id);
             }
             Err(err) => {
                 tracing::warn!(
@@ -1436,10 +1462,13 @@ impl Workbench {
                     %err,
                     "serial session open request failed"
                 );
+                self.status_toast = Some(format!("{dut_id}: {err}"));
+                self.refresh_sessions_and_ports();
+                if self.is_dut_open(dut_id) {
+                    self.refresh_screen_for(dut_id);
+                }
             }
         }
-        self.refresh_sessions_and_ports();
-        self.refresh_screen_for(dut_id);
         self.focus_pending = true;
     }
 
@@ -1448,6 +1477,7 @@ impl Workbench {
             return;
         }
         self.close_dut_tab(dut_id);
+        self.terminals.remove(dut_id);
         match self
             .core
             .config_remove_dut(dut_id, Some(self.duts_revision))
@@ -3193,7 +3223,6 @@ impl Workbench {
         }
         let blocked = self.hidden_to_tray
             || minimized
-            || self.settings_overlay.is_some()
             || self.remote_modal.is_some()
             || self.switcher.open
             || self.active_alert_dialog.is_some()

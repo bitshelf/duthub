@@ -16,10 +16,10 @@ fn settings_with(agents: Vec<duthub_core::AgentCredential>, enabled: bool) -> Se
     settings
 }
 
-/// Legacy `settings.json` without `agentAccess` loads as the default section (auth off, no
-/// credentials) and omits the whole section on serialize without changing the legacy file shape.
+/// Legacy `settings.json` without `agentAccess` loads default MCP toggles (`true`) and omits the
+/// whole section on serialize without changing the legacy file shape.
 #[test]
-fn legacy_settings_file_defaults_to_auth_off_and_omits_section() {
+fn legacy_settings_file_defaults_mcp_switches_on_and_omits_section() {
     let legacy = serde_json::json!({
         "version": 1,
         "appearance": { "theme": "dark", "language": "zh-CN", "platform": "windows" }
@@ -30,7 +30,12 @@ fn legacy_settings_file_defaults_to_auth_off_and_omits_section() {
         AgentAccessSettings::default(),
         "legacy file missing section must deserialize to default"
     );
-    assert!(!parsed.agent_access.enabled, "auth must default to off");
+    assert!(parsed.agent_access.enabled, "MCP service defaults to on");
+    assert!(parsed.agent_access.lan_access, "LAN access defaults to on");
+    assert!(
+        parsed.agent_access.experimental_file_uploads,
+        "MCP file transfer defaults to on"
+    );
     assert_eq!(parsed.agent_access.http_port, 8797);
     assert_eq!(parsed.agent_access.lease_ttl_secs, 120);
     // Default section is omitted on serialize (required for lossless round-trips).
@@ -70,7 +75,10 @@ fn agent_access_section_roundtrips_camel_case() {
     let section = value
         .get("agentAccess")
         .expect("non-default section must be serialized");
-    assert_eq!(section["enabled"], serde_json::json!(true));
+    assert!(
+        section.get("enabled").is_none(),
+        "default true enabled flag is omitted: {section}"
+    );
     assert_eq!(section["httpPort"], serde_json::json!(8797));
     assert_eq!(section["leaseTtlSecs"], serde_json::json!(120));
     assert_eq!(

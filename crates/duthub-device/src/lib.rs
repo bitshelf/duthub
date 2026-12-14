@@ -38,6 +38,15 @@ use crate::logs::SessionLogWriter;
 use crate::session::Registry;
 pub use crate::session::{LineEnding, SessionCommand, SessionKind};
 
+/// Metadata returned when opening a new serial session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenedSession {
+    pub session_id: String,
+    /// Bus sequence watermark captured after dropping any previous session buffer
+    /// and before spawning the new session actor.
+    pub start_seq: u64,
+}
+
 pub(crate) enum RuntimeOwner {
     Owned(tokio::runtime::Runtime),
     Shared(tokio::runtime::Handle),
@@ -493,10 +502,12 @@ impl DeviceService {
         )
     }
 
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "public API used by desktop callers"
-    )]
+    /// Whether a session for `dut_id` is currently tearing down after a close request.
+    #[must_use]
+    pub fn is_session_closing(&self, dut_id: &str) -> bool {
+        duthub_core::util::lock_unpoisoned(&self.registry).is_closing(dut_id)
+    }
+
     pub fn open_named_session_with_log_options(
         &self,
         dut_id: &str,
@@ -506,6 +517,23 @@ impl DeviceService {
         kind: SessionKind,
         options: SerialLogOptions<'_>,
     ) -> DeviceResult<String> {
+        self.open_named_session_with_log_options_and_seq(dut_id, name, port, baud, kind, options)
+            .map(|opened| opened.session_id)
+    }
+
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "public API used by desktop callers"
+    )]
+    pub fn open_named_session_with_log_options_and_seq(
+        &self,
+        dut_id: &str,
+        name: &str,
+        port: &str,
+        baud: u32,
+        kind: SessionKind,
+        options: SerialLogOptions<'_>,
+    ) -> DeviceResult<OpenedSession> {
         let reference = options.load_reference(dut_id);
         let mut registry = duthub_core::util::lock_unpoisoned(&self.registry);
         if registry.is_reserved(dut_id) {
@@ -544,6 +572,7 @@ impl DeviceService {
             duthub_core::util::lock_unpoisoned(&logs).set_enabled(false);
         }
         self.bus.drop_session(&session_id);
+        let start_seq = self.bus.current_seq();
         let bus = self.bus.clone();
         let session_for_task = session_id.clone();
         let opened_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -608,7 +637,10 @@ impl DeviceService {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     bus.expire_closed_session(&observed_session, final_seq);
                 });
-                Ok(session_id)
+                Ok(OpenedSession {
+                    session_id,
+                    start_seq,
+                })
             }
             Err(err) => {
                 registry.unlock_port("local", port);
@@ -1160,6 +1192,70 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(disconnected, "closing must emit a Disconnected event");
+    }
+
+    #[test]
+    fn reopened_session_start_seq_fences_prior_session_events() {
+        let service = test_service("reopen-seq");
+        service
+            .open_session("dut-reopen", "COM3", 115_200, SessionKind::Demo)
+            .unwrap();
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while service.read_log("sess-dut-reopen", 0, 1).is_empty() {
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "first session should emit at least one event"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let old_last_seq = service.session_last_seq("dut-reopen");
+        assert!(old_last_seq > 0);
+        service.close_session("dut-reopen").unwrap();
+
+        let reopen_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let opened = loop {
+            match service.open_named_session_with_log_options_and_seq(
+                "dut-reopen",
+                "dut-reopen",
+                "COM3",
+                115_200,
+                SessionKind::Demo,
+                SerialLogOptions {
+                    split: true,
+                    reference: None,
+                },
+            ) {
+                Ok(opened) => break opened,
+                Err(DeviceError::Busy) if std::time::Instant::now() < reopen_deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => panic!("expected reopened session: {result:?}"),
+            }
+        };
+        assert!(
+            opened.start_seq >= old_last_seq,
+            "start_seq ({}) must be >= previous session last seq ({old_last_seq})",
+            opened.start_seq
+        );
+
+        let new_event_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let events = loop {
+            let events = service.read_log("sess-dut-reopen", 0, usize::MAX);
+            if !events.is_empty() {
+                break events;
+            }
+            assert!(
+                std::time::Instant::now() < new_event_deadline,
+                "reopened session should emit events"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            events.iter().all(|event| event.seq > opened.start_seq),
+            "every event in the reopened session must have seq > start_seq ({})",
+            opened.start_seq
+        );
+        service.close_session("dut-reopen").unwrap();
     }
 
     #[test]

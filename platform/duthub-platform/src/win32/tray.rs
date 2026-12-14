@@ -9,7 +9,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::HBRUSH;
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetObjectW, HBITMAP, HBRUSH, HGDIOBJ,
+    SelectObject,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::{LIM_SMALL, LoadIconMetric};
@@ -21,22 +25,23 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, Shell_NotifyIconGetRect, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, FLASHW_ALL, FLASHW_STOP, FLASHW_TIMERNOFG, FLASHWINFO,
-    FlashWindowEx, GetCursorPos, GetMenuItemCount, GetMenuItemID, GetMessageW, HCURSOR, HICON,
-    HMENU, IsIconic, IsWindow, IsWindowVisible, KillTimer, MF_SEPARATOR, MF_STRING, MSG,
-    PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW,
-    SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SetForegroundWindow, SetTimer, ShowWindowAsync, SystemParametersInfoW, TPM_BOTTOMALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CANCELMODE,
-    WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_TIMER, WNDCLASS_STYLES, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DI_NORMAL, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, DrawIconEx, FLASHW_ALL, FLASHW_STOP,
+    FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx, GetCursorPos, GetIconInfo, GetMenuItemCount,
+    GetMenuItemID, GetMessageW, HCURSOR, HICON, HMENU, ICONINFO, IsIconic, IsWindow,
+    IsWindowVisible, KillTimer, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+    PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, SPI_GETCLIENTAREAANIMATION,
+    SW_HIDE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer,
+    ShowWindowAsync, SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CANCELMODE, WM_CONTEXTMENU, WM_DESTROY,
+    WM_LBUTTONUP, WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASS_STYLES,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{BOOL, GUID, PCWSTR};
 
 use crate::tray::{
-    self as tray_ui, FLASH_INTERVAL_MS, FLASH_MAX_MS, NotificationGate, TrayBackend, TrayError,
-    TrayEvent, TrayNotification, TrayNotifyLevel, TrayOptions, TrayProbe,
+    self as tray_ui, FLASH_INTERVAL_MS, FLASH_MAX_MS, NotificationGate, SHAKE_INTERVAL_MS,
+    TrayBackend, TrayError, TrayEvent, TrayNotification, TrayNotifyLevel, TrayOptions, TrayProbe,
 };
 use crate::window::WindowHandle;
 
@@ -158,9 +163,10 @@ enum TrayCommand {
 struct TrayCtx {
     shared: Arc<Shared>,
     base_icon: HICON,
+    shake_icons: [Option<HICON>; 2],
     alert_icon: Option<HICON>,
     flash_started: Mutex<Option<Instant>>,
-    flash_lit: AtomicBool,
+    flash_step: AtomicU32,
     commands: Mutex<Option<Receiver<TrayCommand>>>,
     menu_active: AtomicBool,
 }
@@ -332,8 +338,9 @@ impl TrayHandle {
     }
 
     /// Flashes the main window's taskbar button until the window comes to
-    /// the foreground (no-op if the window is already foreground).
+    /// the foreground, and shakes the system-tray icon concurrently.
     pub fn flash_taskbar(&self) {
+        self.set_alert(true);
         if !self.main_window_valid() {
             return;
         }
@@ -352,8 +359,9 @@ impl TrayHandle {
         }
     }
 
-    /// Stops any active taskbar button flash on the main window.
+    /// Stops any active taskbar button flash and tray-icon shake on the main window.
     pub fn stop_taskbar_flash(&self) {
+        self.set_alert(false);
         if !self.main_window_valid() {
             return;
         }
@@ -833,8 +841,16 @@ unsafe fn tray_setup(
             "resource {RESOURCE_APP_ICON} failed to load"
         )));
     };
-    // SAFETY: Same module handle invariant; optional alert icon is destroyed in `tray_run`.
+    // SAFETY: Same module handle invariant; optional alert and shake icons are destroyed in `tray_run`.
     let alert_icon = unsafe { load_alert_icon(hinst) };
+    // SAFETY: `base_icon` is a valid `HICON` just loaded above; the returned shake
+    // handles are exclusively owned by `TrayCtx` and destroyed in `tray_run`.
+    let shake_icons = unsafe {
+        [
+            create_shifted_icon(base_icon, -2, -1),
+            create_shifted_icon(base_icon, 2, 1),
+        ]
+    };
 
     shared.tray_hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
     // SAFETY: `GetCurrentThreadId` has no preconditions and always succeeds.
@@ -848,9 +864,10 @@ unsafe fn tray_setup(
     let ctx = Rc::new(TrayCtx {
         shared: Arc::clone(shared),
         base_icon,
+        shake_icons,
         alert_icon,
         flash_started: Mutex::new(None),
-        flash_lit: AtomicBool::new(false),
+        flash_step: AtomicU32::new(0),
         commands: Mutex::new(Some(commands)),
         menu_active: AtomicBool::new(false),
     });
@@ -897,6 +914,143 @@ unsafe fn load_alert_icon(hinst: HINSTANCE) -> Option<HICON> {
     unsafe { load_icon(hinst, RESOURCE_ALERT_ICON, false) }
 }
 
+/// Synthesizes a pixel-shifted copy of `source` so tray alert notifications can
+/// shake the existing app icon without swapping to a system warning triangle.
+///
+/// # Safety
+///
+/// `source` must be a valid `HICON` handle owned by the caller or process. The
+/// caller takes ownership of the returned `HICON` and must release it with
+/// `DestroyIcon`.
+unsafe fn create_shifted_icon(source: HICON, dx: i32, dy: i32) -> Option<HICON> {
+    let mut icon_info = ICONINFO::default();
+    // SAFETY: `source` is guaranteed valid by the caller; `icon_info` is a stack struct.
+    unsafe { GetIconInfo(source, &raw mut icon_info) }.ok()?;
+
+    let mut width = 16_i32;
+    let mut height = 16_i32;
+    let query_bmp = if icon_info.hbmColor.is_invalid() {
+        icon_info.hbmMask
+    } else {
+        icon_info.hbmColor
+    };
+    if !query_bmp.is_invalid() {
+        let mut bmp = BITMAP::default();
+        let bytes = i32::try_from(std::mem::size_of::<BITMAP>()).unwrap_or(0);
+        // SAFETY: `query_bmp` is a valid HBITMAP returned by `GetIconInfo`; `bmp` is sized accordingly.
+        let read = unsafe {
+            GetObjectW(
+                HGDIOBJ::from(query_bmp),
+                bytes,
+                Some((&raw mut bmp).cast::<c_void>()),
+            )
+        };
+        if read > 0 && bmp.bmWidth > 0 && bmp.bmHeight > 0 {
+            let measured_h = if icon_info.hbmColor.is_invalid() {
+                (bmp.bmHeight / 2).max(1)
+            } else {
+                bmp.bmHeight
+            };
+            width = bmp.bmWidth.clamp(1, 256);
+            height = measured_h.clamp(1, 256);
+        }
+    }
+    // SAFETY: `GetIconInfo` creates independent bitmap copies that the caller must free.
+    unsafe {
+        if !icon_info.hbmColor.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ::from(icon_info.hbmColor));
+        }
+        if !icon_info.hbmMask.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ::from(icon_info.hbmMask));
+        }
+    }
+
+    // SAFETY: Creates a memory DC compatible with the screen; checked via `.is_invalid()`.
+    let hdc = unsafe { CreateCompatibleDC(None) };
+    if hdc.is_invalid() {
+        return None;
+    }
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: u32::try_from(std::mem::size_of::<BITMAPINFOHEADER>()).unwrap_or(40),
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `hdc` is a valid memory DC and `bmi` describes a top-down 32bpp DIB;
+    // Windows zero-initializes the backing buffer.
+    let color_bmp: HBITMAP = match unsafe {
+        CreateDIBSection(
+            Some(hdc),
+            &raw const bmi,
+            DIB_RGB_COLORS,
+            &raw mut bits,
+            None,
+            0,
+        )
+    } {
+        Ok(bmp) if !bmp.is_invalid() => bmp,
+        _ => {
+            // SAFETY: `hdc` was created above and has no active custom bitmap selected.
+            unsafe {
+                let _ = DeleteDC(hdc);
+            }
+            return None;
+        }
+    };
+
+    // SAFETY: Selects `color_bmp` into `hdc`, draws `source` offset by `(dx, dy)`,
+    // then immediately restores the prior GDI object and deletes `hdc`.
+    let drawn = unsafe {
+        let prev = SelectObject(hdc, HGDIOBJ::from(color_bmp));
+        let ok = DrawIconEx(hdc, dx, dy, source, width, height, 0, None, DI_NORMAL).is_ok();
+        let _ = SelectObject(hdc, prev);
+        let _ = DeleteDC(hdc);
+        ok
+    };
+    if !drawn {
+        // SAFETY: `color_bmp` is no longer selected into any DC.
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ::from(color_bmp));
+        }
+        return None;
+    }
+
+    // SAFETY: Creates a 1bpp mask bitmap for `CreateIconIndirect` (32bpp DIB carries alpha).
+    let mask_bmp = unsafe { CreateBitmap(width, height, 1, 1, None) };
+    if mask_bmp.is_invalid() {
+        // SAFETY: `color_bmp` is owned locally and unused elsewhere.
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ::from(color_bmp));
+        }
+        return None;
+    }
+
+    let shifted_info = ICONINFO {
+        fIcon: BOOL(1),
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask_bmp,
+        hbmColor: color_bmp,
+    };
+    // SAFETY: `shifted_info` points to valid `mask_bmp` and `color_bmp`; `CreateIconIndirect`
+    // duplicates both bitmaps so we immediately free our local GDI handles afterward.
+    let result = unsafe { CreateIconIndirect(&raw const shifted_info) }.ok();
+    // SAFETY: Both bitmaps are owned exclusively by this function and unused after `CreateIconIndirect`.
+    unsafe {
+        let _ = DeleteObject(HGDIOBJ::from(mask_bmp));
+        let _ = DeleteObject(HGDIOBJ::from(color_bmp));
+    }
+    result
+}
+
 /// Runs the tray thread's Win32 message loop until `WM_QUIT`, then tears down
 /// the tray icon, hidden host window, and owned `HICON` handles.
 ///
@@ -940,6 +1094,9 @@ unsafe fn tray_run(ctx: &TrayCtx) {
         // than after a join from the UI thread) means a wedged thread can never
         // free an icon it is still painting with.
         let _ = DestroyIcon(ctx.base_icon);
+        for icon in ctx.shake_icons.into_iter().flatten() {
+            let _ = DestroyIcon(icon);
+        }
         if let Some(alert_icon) = ctx.alert_icon {
             let _ = DestroyIcon(alert_icon);
         }
@@ -1299,14 +1456,19 @@ impl TrayCtx {
         if let Ok(mut started) = self.flash_started.lock() {
             *started = Some(Instant::now());
         }
-        self.flash_lit.store(false, Ordering::SeqCst);
+        self.flash_step.store(0, Ordering::SeqCst);
+        let interval_ms = if matches!(self.shake_icons, [Some(_), Some(_)]) {
+            SHAKE_INTERVAL_MS
+        } else {
+            FLASH_INTERVAL_MS
+        };
         // SAFETY: `hwnd` is the live tray host window owned by this thread;
         // `None` timer proc delivers `WM_TIMER` to `tray_wndproc`.
         unsafe {
             SetTimer(
                 Some(hwnd),
                 FLASH_TIMER_ID,
-                u32::try_from(FLASH_INTERVAL_MS).expect("the flash timer interval fits in u32"),
+                u32::try_from(interval_ms).expect("the flash timer interval fits in u32"),
                 None,
             );
         }
@@ -1323,7 +1485,7 @@ impl TrayCtx {
         if let Ok(mut started) = self.flash_started.lock() {
             *started = None;
         }
-        self.flash_lit.store(false, Ordering::SeqCst);
+        self.flash_step.store(0, Ordering::SeqCst);
         if self.shared.icon_added.load(Ordering::SeqCst) {
             self.modify_icon(self.base_icon);
         }
@@ -1344,12 +1506,21 @@ impl TrayCtx {
             self.stop_flash();
             return;
         }
-        let lit = !self.flash_lit.load(Ordering::SeqCst);
-        self.flash_lit.store(lit, Ordering::SeqCst);
-        // Never swap to a system warning triangle; only switch if an explicit
-        // custom alert icon resource was embedded.
-        if let Some(alert_icon) = self.alert_icon {
-            let icon = if lit { alert_icon } else { self.base_icon };
+        let step = self.flash_step.fetch_add(1, Ordering::SeqCst);
+        // Prefer shaking the existing app icon rather than swapping to a system warning triangle.
+        if let [Some(left), Some(right)] = self.shake_icons {
+            let icon = match step % 4 {
+                0 => left,
+                2 => right,
+                _ => self.base_icon,
+            };
+            self.modify_icon(icon);
+        } else if let Some(alert_icon) = self.alert_icon {
+            let icon = if step.is_multiple_of(2) {
+                alert_icon
+            } else {
+                self.base_icon
+            };
             self.modify_icon(icon);
         }
     }
@@ -1656,6 +1827,30 @@ mod tests {
         // SAFETY: destroys the window created above.
         unsafe {
             let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "invokes Win32 GDI/icon FFI")]
+    fn create_shifted_icon_builds_distinct_handles() {
+        use windows::Win32::UI::WindowsAndMessaging::{IDI_APPLICATION, LoadIconW};
+
+        // SAFETY: `IDI_APPLICATION` is a valid predefined system icon identifier.
+        let base = unsafe { LoadIconW(None, IDI_APPLICATION) }.expect("system icon");
+        // SAFETY: `base` is a valid shared icon handle; created copies are destroyed below.
+        let (left, right) = unsafe {
+            (
+                create_shifted_icon(base, -2, -1).expect("left shifted icon"),
+                create_shifted_icon(base, 2, 1).expect("right shifted icon"),
+            )
+        };
+        assert!(!left.is_invalid());
+        assert!(!right.is_invalid());
+        assert_ne!(left.0, right.0);
+        // SAFETY: `left` and `right` were created by `create_shifted_icon` and are owned here.
+        unsafe {
+            let _ = DestroyIcon(left);
+            let _ = DestroyIcon(right);
         }
     }
 }

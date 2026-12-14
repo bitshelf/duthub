@@ -8,6 +8,9 @@ use std::fmt;
 /// Blink half-period in milliseconds.
 pub const FLASH_INTERVAL_MS: u64 = 500;
 
+/// Shake frame period in milliseconds for tray icon alert motion.
+pub const SHAKE_INTERVAL_MS: u64 = 160;
+
 /// Hard cap for a single blinking episode in milliseconds.
 pub const FLASH_MAX_MS: u64 = 30_000;
 

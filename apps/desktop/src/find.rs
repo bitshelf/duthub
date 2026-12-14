@@ -114,11 +114,12 @@ impl TerminalFind {
 /// Extract searchable plain row strings aligned with [`TerminalBuffer`] row rendering.
 #[must_use]
 pub fn extract_searchable_rows(buf: &TerminalBuffer) -> Vec<String> {
-    if let Some(snap) = buf.snapshot.as_ref() {
-        snap.rows.iter().map(|r| r.text.clone()).collect()
-    } else {
-        buf.chunks.iter().map(|c| c.text.clone()).collect()
-    }
+    (0..buf.list_item_count())
+        .map(|idx| {
+            buf.list_item_text(idx)
+                .map_or_default(std::borrow::Cow::into_owned)
+        })
+        .collect()
 }
 
 /// Spawn an async search over `rows` and apply results back into `T`'s [`TerminalFind`]

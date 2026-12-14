@@ -77,9 +77,10 @@ fn is_true(value: &bool) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentAccessSettings {
-    /// Auth switch: `false` (default) = HTTP always returns 401 (fail closed; stdio/GUI still use
-    /// `LocalAdmin`); `true` = deny by default. Tools require authorization and a lease.
-    #[serde(default)]
+    /// Auth switch: `true` (default) = HTTP Bearer authentication active; `false` = HTTP always
+    /// returns 401 (fail closed; stdio/GUI still use `LocalAdmin`). Tools require authorization
+    /// and a lease.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub enabled: bool,
     /// LAN access master switch (default: true). When enabled, DUT-dedicated listeners bind
     /// `0.0.0.0` unless their DUT opted into loopback only, and the main/extra listeners bind
@@ -108,8 +109,8 @@ pub struct AgentAccessSettings {
         skip_serializing_if = "is_default_max_binary_resource_bytes"
     )]
     pub max_binary_resource_bytes: u64,
-    /// Allow negotiated file transfers on user-configured loopback listeners.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Allow negotiated file transfers over MCP HTTP (default: true).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub experimental_file_uploads: bool,
 }
 
@@ -159,7 +160,7 @@ impl AgentAccessSettings {
 impl Default for AgentAccessSettings {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             lan_access: true,
             allowed_hosts: Vec::new(),
             http_port: default_http_port(),
@@ -167,7 +168,7 @@ impl Default for AgentAccessSettings {
             agents: Vec::new(),
             listeners: Vec::new(),
             max_binary_resource_bytes: default_max_binary_resource_bytes(),
-            experimental_file_uploads: false,
+            experimental_file_uploads: true,
         }
     }
 }
@@ -958,7 +959,10 @@ mod tests {
 
     #[test]
     fn auth_disabled_treats_everything_as_local_admin() {
-        let rt = AgentAccessRuntime::from_settings(AgentAccessSettings::default());
+        let rt = AgentAccessRuntime::from_settings(AgentAccessSettings {
+            enabled: false,
+            ..Default::default()
+        });
         assert!(!rt.enabled());
         assert_eq!(
             rt.authenticate(None).unwrap(),
@@ -1179,7 +1183,23 @@ mod tests {
         // Default serialization structure: If agents is empty, the keys will be omitted
         let back = serde_json::to_value(AgentAccessSettings::default()).unwrap();
         assert!(back.get("agents").is_none());
-        assert_eq!(back["enabled"], serde_json::json!(false));
+        assert!(back.get("enabled").is_none());
+        assert!(back.get("lanAccess").is_none());
+        assert!(back.get("experimentalFileUploads").is_none());
+
+        let disabled = AgentAccessSettings {
+            enabled: false,
+            experimental_file_uploads: false,
+            ..Default::default()
+        };
+        let disabled_val = serde_json::to_value(&disabled).unwrap();
+        assert_eq!(disabled_val["enabled"], serde_json::json!(false));
+        assert_eq!(
+            disabled_val["experimentalFileUploads"],
+            serde_json::json!(false)
+        );
+        let roundtrip: AgentAccessSettings = serde_json::from_value(disabled_val).unwrap();
+        assert_eq!(roundtrip, disabled);
     }
 
     #[test]

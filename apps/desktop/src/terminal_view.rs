@@ -54,6 +54,40 @@ pub struct TerminalScrollback {
     pub just_prepended: bool,
 }
 
+/// Unified virtual-list entry rendered by the terminal viewport.
+#[derive(Debug, Clone, Copy)]
+pub enum TerminalListItem<'a> {
+    SnapshotRow {
+        row: &'a ScreenRow,
+        cursor_char: Option<u32>,
+    },
+    Chunk(&'a SerialChunkDto),
+    PlainLine(&'a str),
+}
+
+fn split_chunk_lines(text: &str) -> Vec<String> {
+    if !text.contains('\n') && !text.contains('\r') {
+        return vec![text.to_owned()];
+    }
+    let normalized = text.replace("\r\n", "\n").replace('\r', "");
+    let mut lines: Vec<String> = normalized.split('\n').map(str::to_owned).collect();
+    if normalized.ends_with('\n') && lines.len() > 1 {
+        lines.pop();
+    }
+    lines
+}
+
+fn sanitize_single_line(text: &str) -> Cow<'_, str> {
+    if !text.contains('\n') && !text.contains('\r') {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.replace("\r\n", " ")
+            .replace('\n', " ")
+            .replace('\r', ""),
+    )
+}
+
 /// Per-DUT client-side terminal viewport state mirrored from `duthubd` events and RPCs.
 #[derive(Debug, Default)]
 pub struct TerminalBuffer {
@@ -61,6 +95,12 @@ pub struct TerminalBuffer {
     pub screen_text: String,
     pub chunks: Vec<SerialChunkDto>,
     pub seq: u64,
+    /// Sequence watermark fencing stale events from a previously closed session.
+    pub min_seq: u64,
+    /// Sequence number of the currently stored VT100 snapshot.
+    pub snapshot_seq: u64,
+    /// Whether the current session has displayed non-empty VT100 snapshot rows.
+    pub has_screen_output: bool,
     pub output_seq: u64,
     pub last_followed_seq: u64,
     pub scroll_to_bottom_pending: bool,
@@ -87,12 +127,56 @@ impl TerminalBuffer {
         }
     }
 
+    /// Reset all viewport, snapshot, chunk, scrollback, and selection state for a
+    /// new session while fencing events at or below `floor_seq`.
+    pub fn reset_for_new_session(&mut self, floor_seq: u64) {
+        let fence = floor_seq.max(self.seq);
+        self.snapshot = None;
+        self.screen_text.clear();
+        self.chunks.clear();
+        self.scrollback = None;
+        self.scrollback_pending = None;
+        self.selection = None;
+        self.disconnected_reason = None;
+        self.min_seq = fence;
+        self.seq = fence;
+        self.snapshot_seq = 0;
+        self.has_screen_output = false;
+        self.last_garbled_level = GarbleLevel::Clean;
+        self.last_followed_seq = 0;
+        self.scroll_to_bottom_pending = true;
+        self.output_seq = self.output_seq.wrapping_add(1);
+    }
+
+    /// Clear displayed rows and status lines for an explicit terminal reset without
+    /// resurrecting raw RX chunks when a VT100 session is active.
+    pub fn reset_display(&mut self) {
+        self.chunks.clear();
+        self.scrollback = None;
+        self.scrollback_pending = None;
+        self.selection = None;
+        self.screen_text.clear();
+        self.last_garbled_level = GarbleLevel::Clean;
+        self.scroll_to_bottom_pending = true;
+        self.output_seq = self.output_seq.wrapping_add(1);
+        if self.snapshot.is_some() || self.has_screen_output {
+            self.snapshot = Some(Arc::new(ScreenSnapshot::default()));
+            self.has_screen_output = true;
+        }
+    }
+
     /// Push a streaming status or raw fallback chunk, deduplicating by monotonic sequence number.
-    pub fn push_chunk(&mut self, seq: u64, text: String, style: ChunkStyle) {
+    pub fn push_chunk(&mut self, seq: u64, text: &str, style: ChunkStyle) {
+        if self.min_seq > 0 && seq <= self.min_seq {
+            return;
+        }
         if seq <= self.seq && self.chunks.iter().any(|c| c.seq == seq) {
             return;
         }
         self.seq = self.seq.max(seq);
+        if self.snapshot.is_some() && style == ChunkStyle::Normal {
+            return;
+        }
         self.output_seq = self.output_seq.wrapping_add(1);
         let style_str = match style {
             ChunkStyle::Normal => "normal",
@@ -102,11 +186,13 @@ impl TerminalBuffer {
             ChunkStyle::Prompt => "prompt",
             ChunkStyle::Dim => "dim",
         };
-        self.chunks.push(SerialChunkDto {
-            seq,
-            style: style_str.to_owned(),
-            text,
-        });
+        for line in split_chunk_lines(text) {
+            self.chunks.push(SerialChunkDto {
+                seq,
+                style: style_str.to_owned(),
+                text: line,
+            });
+        }
         if self.chunks.len() > MAX_CHUNKS {
             let drain = self.chunks.len() - MAX_CHUNKS;
             self.chunks.drain(..drain);
@@ -116,10 +202,24 @@ impl TerminalBuffer {
     /// Merge initial or backlog chunks from `session.screenFull`.
     pub fn merge_chunks(&mut self, incoming: Vec<SerialChunkDto>) {
         let mut max_seq = self.seq;
+        let mut added = false;
         for chunk in incoming {
+            if self.min_seq > 0 && chunk.seq <= self.min_seq {
+                continue;
+            }
             max_seq = max_seq.max(chunk.seq);
+            if self.snapshot.is_some() && chunk.style == "normal" {
+                continue;
+            }
             if !self.chunks.iter().any(|c| c.seq == chunk.seq) {
-                self.chunks.push(chunk);
+                for line in split_chunk_lines(&chunk.text) {
+                    self.chunks.push(SerialChunkDto {
+                        seq: chunk.seq,
+                        style: chunk.style.clone(),
+                        text: line,
+                    });
+                }
+                added = true;
             }
         }
         self.seq = max_seq;
@@ -127,14 +227,27 @@ impl TerminalBuffer {
             let drain = self.chunks.len() - MAX_CHUNKS;
             self.chunks.drain(..drain);
         }
-        self.output_seq = self.output_seq.wrapping_add(1);
+        if added {
+            self.output_seq = self.output_seq.wrapping_add(1);
+        }
     }
 
     /// Absorb an updated ANSI screen snapshot from daemon RPC or event stream.
     pub fn update_snapshot(&mut self, seq: u64, snapshot: ScreenSnapshot) {
+        if self.min_seq > 0 && seq <= self.min_seq {
+            return;
+        }
+        if self.snapshot.is_some() && seq < self.snapshot_seq {
+            return;
+        }
         self.seq = self.seq.max(seq);
+        self.snapshot_seq = seq;
         self.output_seq = self.output_seq.wrapping_add(1);
         self.last_garbled_level = snapshot.garbled.level;
+        if !snapshot.rows.is_empty() {
+            self.has_screen_output = true;
+        }
+        self.chunks.retain(|c| c.style != "normal");
         self.snapshot = Some(Arc::new(snapshot));
     }
 
@@ -274,6 +387,7 @@ impl TerminalBuffer {
             earlier: earlier_state,
             just_prepended: false,
         });
+        history.older.reserve(added);
         for row in screen.rows.into_iter().rev() {
             history.older.push_front(row);
         }
@@ -330,52 +444,84 @@ impl TerminalBuffer {
         forced_jump || jump_for_output || has_new_output || resumed_stale_tail
     }
 
+    fn disconnect_prefix_len(&self) -> usize {
+        if self.disconnected_reason.is_some() {
+            self.chunks.len().min(4)
+        } else {
+            0
+        }
+    }
+
     /// Number of rendered items in the virtual list (`chunks` fallback or `snapshot` rows).
     #[must_use]
     pub fn list_item_count(&self) -> usize {
         let rows_len = self.displayed_rows_len();
         if rows_len > 0 {
-            let prefix = usize::from(self.disconnected_reason.is_some() && !self.chunks.is_empty())
-                * self.chunks.len().min(4);
-            prefix + rows_len
+            self.disconnect_prefix_len() + rows_len
+        } else if self.has_screen_output {
+            self.disconnect_prefix_len()
         } else if !self.chunks.is_empty() {
             self.chunks.len()
+        } else if !self.screen_text.trim().is_empty() {
+            self.screen_text.lines().count()
         } else {
-            usize::from(!self.screen_text.trim().is_empty())
+            0
         }
     }
 
-    /// Extract the plain line string corresponding to virtual list item `item_idx`.
+    /// Retrieve the typed entry corresponding to virtual list item `item_idx`.
     #[must_use]
-    pub fn list_item_text(&self, item_idx: usize) -> Option<Cow<'_, str>> {
+    pub fn list_item(&self, item_idx: usize) -> Option<TerminalListItem<'_>> {
         let rows_len = self.displayed_rows_len();
         if rows_len > 0 {
-            let tail_chunks = if self.disconnected_reason.is_some() && !self.chunks.is_empty() {
-                self.chunks.len().min(4)
-            } else {
-                0
-            };
+            let tail_chunks = self.disconnect_prefix_len();
             if item_idx < tail_chunks {
                 let start = self.chunks.len().saturating_sub(4);
                 return self
                     .chunks
                     .get(start + item_idx)
-                    .map(|c| Cow::Borrowed(c.text.as_str()));
+                    .map(TerminalListItem::Chunk);
             }
+            let row_idx = item_idx - tail_chunks;
             return self
-                .displayed_row(item_idx - tail_chunks)
-                .map(|row| Cow::Borrowed(row.text.as_str()));
+                .displayed_row(row_idx)
+                .map(|row| TerminalListItem::SnapshotRow {
+                    row,
+                    cursor_char: self.displayed_cursor(row_idx),
+                });
+        }
+        if self.has_screen_output {
+            let tail_chunks = self.disconnect_prefix_len();
+            if item_idx < tail_chunks {
+                let start = self.chunks.len().saturating_sub(4);
+                return self
+                    .chunks
+                    .get(start + item_idx)
+                    .map(TerminalListItem::Chunk);
+            }
+            return None;
         }
         if !self.chunks.is_empty() {
-            return self
-                .chunks
-                .get(item_idx)
-                .map(|c| Cow::Borrowed(c.text.as_str()));
+            return self.chunks.get(item_idx).map(TerminalListItem::Chunk);
         }
-        if item_idx == 0 && !self.screen_text.trim().is_empty() {
-            return Some(Cow::Borrowed(self.screen_text.as_str()));
+        if !self.screen_text.trim().is_empty() {
+            return self
+                .screen_text
+                .lines()
+                .nth(item_idx)
+                .map(TerminalListItem::PlainLine);
         }
         None
+    }
+
+    /// Extract the plain line string corresponding to virtual list item `item_idx`.
+    #[must_use]
+    pub fn list_item_text(&self, item_idx: usize) -> Option<Cow<'_, str>> {
+        match self.list_item(item_idx)? {
+            TerminalListItem::SnapshotRow { row, .. } => Some(Cow::Borrowed(row.text.as_str())),
+            TerminalListItem::Chunk(chunk) => Some(sanitize_single_line(&chunk.text)),
+            TerminalListItem::PlainLine(line) => Some(Cow::Borrowed(line)),
+        }
     }
 
     /// Plain text copy of all currently visible terminal rows or chunks.
@@ -392,6 +538,9 @@ impl TerminalBuffer {
                 }
             }
             return out;
+        }
+        if self.has_screen_output {
+            return String::new();
         }
         if !self.chunks.is_empty() {
             return self
@@ -584,6 +733,7 @@ pub fn render_snapshot_row_item(
     let default_fg = row.fg.map_or(p.term_fg, theme::rgba_hex);
     let mut el = div()
         .h(row_height)
+        .overflow_hidden()
         .pr(px(19.))
         .line_height(row_height)
         .text_size(font_size)
@@ -655,12 +805,14 @@ pub fn render_chunk_line_item(
     };
     let el = div()
         .h(row_height)
+        .overflow_hidden()
         .pr(px(19.))
         .line_height(row_height)
         .text_size(font_size)
         .whitespace_nowrap()
         .text_color(fg);
-    let segments = row_segments_with_selection(&chunk.text, &[], None, selection, search);
+    let clean_text = sanitize_single_line(&chunk.text);
+    let segments = row_segments_with_selection(clean_text.as_ref(), &[], None, selection, search);
     if segments.is_empty() {
         return el.child(" ").into_any_element();
     }
@@ -863,11 +1015,119 @@ mod tests {
     #[test]
     fn buffer_deduplicates_chunks_and_counts_find_matches() {
         let mut buf = TerminalBuffer::new();
-        buf.push_chunk(1, "Connecting to COM8 @ 115200...".into(), ChunkStyle::Dim);
-        buf.push_chunk(1, "duplicate".into(), ChunkStyle::Dim);
-        buf.push_chunk(2, "U-Boot SPL ready on COM8".into(), ChunkStyle::Normal);
+        buf.push_chunk(1, "Connecting to COM8 @ 115200...", ChunkStyle::Dim);
+        buf.push_chunk(1, "duplicate", ChunkStyle::Dim);
+        buf.push_chunk(2, "U-Boot SPL ready on COM8", ChunkStyle::Normal);
         assert_eq!(buf.chunks.len(), 2);
         buf.find_query = "com8".into();
         assert_eq!(buf.find_match_count(), 2);
+    }
+
+    #[test]
+    fn reopen_resets_state_fences_stale_events_and_ignores_empty_resize_fallback() {
+        let mut buf = TerminalBuffer::new();
+        buf.push_chunk(10, "p", ChunkStyle::Normal);
+        buf.push_chunk(11, "line1\r\nline2\r\n", ChunkStyle::Normal);
+        buf.update_snapshot(
+            12,
+            ScreenSnapshot {
+                rows: make_rows(0..4),
+                ..ScreenSnapshot::default()
+            },
+        );
+        buf.disconnected_reason = Some("closed".into());
+
+        buf.reset_for_new_session(12);
+        assert!(buf.snapshot.is_none());
+        assert_eq!(buf.chunks, [] as [SerialChunkDto; 0]);
+        assert!(buf.disconnected_reason.is_none());
+        assert!(!buf.has_screen_output);
+        assert_eq!(buf.min_seq, 12);
+
+        // Stale chunks and snapshots at or below min_seq must be dropped.
+        buf.push_chunk(12, "stale chunk", ChunkStyle::Dim);
+        buf.update_snapshot(
+            11,
+            ScreenSnapshot {
+                rows: make_rows(0..2),
+                ..ScreenSnapshot::default()
+            },
+        );
+        assert_eq!(buf.list_item_count(), 0);
+
+        buf.push_chunk(13, "Connecting to COM4 @ 115200...", ChunkStyle::Dim);
+        buf.push_chunk(14, "Connected.", ChunkStyle::Dim);
+        // Empty resize snapshot before any device rows arrived keeps status notices visible.
+        buf.update_snapshot(15, ScreenSnapshot::default());
+        assert_eq!(buf.list_item_count(), 2);
+        assert_eq!(
+            buf.list_item_text(0).as_deref(),
+            Some("Connecting to COM4 @ 115200...")
+        );
+        assert_eq!(buf.list_item_text(1).as_deref(), Some("Connected."));
+    }
+
+    #[test]
+    fn active_vt100_session_purges_raw_chunks_and_reset_keeps_viewport_empty() {
+        let mut buf = TerminalBuffer::new();
+        buf.push_chunk(1, "Connecting to COM4 @ 115200...", ChunkStyle::Dim);
+        buf.push_chunk(2, "raw-before-snapshot\r\nsecond\r\n", ChunkStyle::Normal);
+        buf.update_snapshot(
+            3,
+            ScreenSnapshot {
+                rows: make_rows(0..2),
+                ..ScreenSnapshot::default()
+            },
+        );
+        // Raw normal chunks are purged once VT100 snapshots take over.
+        assert!(buf.chunks.iter().all(|c| c.style != "normal"));
+        assert_eq!(buf.chunks.len(), 1);
+
+        // Subsequent raw normal chunks are ignored for active VT100 sessions.
+        buf.push_chunk(4, "raw-after-snapshot", ChunkStyle::Normal);
+        assert_eq!(buf.chunks.len(), 1);
+
+        // Empty snapshot after screen output (clear/reset) must render 0 rows, not raw chunks.
+        buf.update_snapshot(5, ScreenSnapshot::default());
+        assert_eq!(buf.list_item_count(), 0);
+        assert_eq!(buf.plain_text(), "");
+
+        // Disconnect prefix contains only status notices, never raw RX blobs.
+        buf.disconnected_reason = Some("EOF".into());
+        assert_eq!(buf.list_item_count(), 1);
+        assert_eq!(
+            buf.list_item_text(0).as_deref(),
+            Some("Connecting to COM4 @ 115200...")
+        );
+
+        // Explicit terminal reset clears chunks and stays empty.
+        buf.reset_display();
+        buf.disconnected_reason = None;
+        assert_eq!(buf.list_item_count(), 0);
+    }
+
+    #[test]
+    fn multiline_chunks_split_to_single_line_items_and_demo_keeps_normal_chunks() {
+        let mut buf = TerminalBuffer::new();
+        buf.push_chunk(1, "alpha\r\nbeta\ngamma\r\n", ChunkStyle::Normal);
+        assert_eq!(buf.list_item_count(), 3);
+        let lines: Vec<String> = (0..buf.list_item_count())
+            .filter_map(|idx| buf.list_item_text(idx).map(Cow::into_owned))
+            .collect();
+        assert_eq!(lines, vec!["alpha", "beta", "gamma"]);
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.contains('\n') && !line.contains('\r'))
+        );
+
+        // Direct chunk sanitization fallback for callers constructing SerialChunkDto directly.
+        let mut raw_buf = TerminalBuffer::new();
+        raw_buf.chunks.push(SerialChunkDto {
+            seq: 1,
+            style: "normal".into(),
+            text: "a\r\nb\nc".into(),
+        });
+        assert_eq!(raw_buf.list_item_text(0).as_deref(), Some("a b c"));
     }
 }
