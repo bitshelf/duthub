@@ -293,11 +293,7 @@ impl Workbench {
         if self.applied_theme_mode != Some(self.theme_mode) {
             theme::apply_brand(cx, self.theme_mode);
             self.applied_theme_mode = Some(self.theme_mode);
-            if self.float_window_live(cx)
-                && let Some(float) = self.frame_pump.float_handle()
-            {
-                let _ = float.update(cx, |_, cx| cx.notify());
-            }
+            self.sync_float_palette(cx);
         }
     }
 
