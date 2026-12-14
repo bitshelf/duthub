@@ -20,8 +20,9 @@ pub use frame::{
     read_bounded_line,
 };
 pub use spawn::{
-    DEFAULT_SPAWN_TIMEOUT, ensure_local_daemon, sibling_daemon_executable, spawn_detached_daemon,
-    spawn_detached_daemon_with_config, try_connect_existing,
+    DEFAULT_SPAWN_TIMEOUT, ensure_local_daemon, ensure_local_daemon_with_parent,
+    sibling_daemon_executable, spawn_detached_daemon, spawn_detached_daemon_with_config,
+    spawn_detached_daemon_with_parent, try_connect_existing,
 };
 #[cfg(windows)]
 pub use transport::PipeServerFactory;

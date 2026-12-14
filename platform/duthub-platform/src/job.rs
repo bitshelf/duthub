@@ -36,6 +36,21 @@ impl Job {
             Ok(())
         }
     }
+
+    /// Keep the containment job handle open until OS process teardown.
+    ///
+    /// Dropping a `KILL_ON_JOB_CLOSE` handle inside the contained process itself
+    /// immediately terminates the current process inside `CloseHandle` with exit
+    /// code `0`, skipping remaining destructors and masking non-zero `ExitCode`s.
+    /// Leaving the handle open on normal return lets `ExitProcess` close it
+    /// atomically, preserving the exact process exit code while still reaping
+    /// all descendant processes.
+    pub fn leak_until_process_exit(self) {
+        #[cfg(windows)]
+        std::mem::forget(self);
+        #[cfg(not(windows))]
+        let _ = self;
+    }
 }
 
 /// Contain the current process tree so force-killing the process reaps child
