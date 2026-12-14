@@ -63,13 +63,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
 
-      - name: Install musl toolchains
+      - name: Install x86_64 musl toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools binutils
-          mkdir -p "$HOME/.local/toolchains"
-          curl -fsSL https://musl.cc/aarch64-linux-musl-cross.tgz -o /tmp/aarch64-musl.tgz
-          tar -xzf /tmp/aarch64-musl.tgz -C "$HOME/.local/toolchains"
 
       - name: Build static x86_64 musl duthubd (zero glibc)
         env:
@@ -83,6 +80,12 @@ jobs:
             echo "ERROR: $bin is dynamically linked" >&2
             exit 1
           fi
+
+      - name: Install aarch64-linux-musl cross toolchain
+        uses: taiki-e/setup-cross-toolchain-action@2c4f1f98ffaee85d11b5409fb11d468fa847abf2 # v1.45.0
+        with:
+          target: aarch64-unknown-linux-musl
+          runner: none
 
       - name: Build static aarch64 musl duthubd (zero glibc)
         run: bash scripts/cross-aarch64.sh
