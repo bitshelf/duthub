@@ -145,7 +145,6 @@ pub struct ConnectionUiState {
     pub a2a_cache: HashMap<String, (String, Option<String>, Option<String>)>,
     pub cache_refresh_gen: u64,
     pub sandbox_refresh_started: Option<Instant>,
-    pub holding_relay_binding: Option<(String, &'static str)>,
     pub relay_board_selected: usize,
     pub relay_board_draft: Option<duthub_core::model::RelayBoard>,
     pub flash_output: String,
@@ -171,6 +170,10 @@ pub struct SettingsUiState {
     pub provider_selected: usize,
     pub provider_test_output: Option<String>,
     pub import_json_draft: String,
+    /// Global MCP credential whose `.mcp.json` preview block is expanded.
+    pub expanded_global_mcp_cred: Option<String>,
+    /// Per-credential `.mcp.json` exports cached on demand (`config.get` redacts tokens).
+    pub global_mcp_export_cache: HashMap<String, ExportedClientConfigDto>,
     /// Index of the expanded third-party license notice in Settings > About.
     pub expanded_license: Option<usize>,
 }
@@ -185,6 +188,8 @@ impl SettingsUiState {
         self.agent_probe_result = None;
         self.agent_credential_listener = None;
         self.provider_test_output = None;
+        self.expanded_global_mcp_cred = None;
+        self.global_mcp_export_cache.clear();
     }
 
     /// Toggle the expanded third-party license notice in Settings > About.
@@ -226,7 +231,6 @@ impl Default for ConnectionUiState {
             a2a_cache: HashMap::new(),
             cache_refresh_gen: 0,
             sandbox_refresh_started: None,
-            holding_relay_binding: None,
             relay_board_selected: 0,
             relay_board_draft: None,
             flash_output: String::new(),
@@ -257,7 +261,6 @@ impl ConnectionUiState {
         self.a2a_cache.clear();
         self.cache_refresh_gen = self.cache_refresh_gen.wrapping_add(1);
         self.sandbox_refresh_started = None;
-        self.holding_relay_binding = None;
         self.relay_board_draft = None;
         self.flash_output.clear();
         self.media_output.clear();
@@ -500,7 +503,7 @@ pub fn endpoint_copy_row(
 }
 
 pub fn config_block(
-    id: &'static str,
+    id: impl Into<SharedString>,
     label: Option<&str>,
     text: &str,
     copy_label: &str,
@@ -508,6 +511,7 @@ pub fn config_block(
     p: &'static Palette,
     cx: &mut Context<Workbench>,
 ) -> Div {
+    let id: SharedString = id.into();
     let copy = text.to_owned();
     let toast = toast.to_owned();
     let mut lines = div().flex().flex_col().line_height(px(17.));
@@ -833,7 +837,7 @@ impl Workbench {
 
     pub(crate) fn toggle_connection_dock(&mut self, cx: &mut Context<Self>) {
         if self.conn.open {
-            self.release_active_hold();
+            self.release_all_holds();
             self.conn.open = false;
             self.conn.scoped_dut_id = None;
             self.form.close_dropdown();
@@ -907,6 +911,7 @@ impl Workbench {
                         this.conn.heartbeat_cache.insert(id.clone(), hb);
                     }
                     if let Some(lease) = lease {
+                        this.manual_control = lease.manual_control;
                         this.conn.lease_cache.insert(id.clone(), lease);
                     }
                     if let Some(a2a) = a2a {
@@ -988,6 +993,7 @@ impl Workbench {
                     this.conn.heartbeat_cache.insert(dut_id.clone(), hb);
                 }
                 if let Some(lease) = lease {
+                    this.manual_control = lease.manual_control;
                     this.conn.lease_cache.insert(dut_id.clone(), lease);
                 }
                 if let Some(a2a) = a2a {
@@ -1226,7 +1232,7 @@ impl Workbench {
 
 #[cfg(test)]
 mod tests {
-    use super::SettingsUiState;
+    use super::{ExportedClientConfigDto, SettingsUiState};
 
     #[test]
     fn settings_ui_state_toggles_expanded_license() {
@@ -1241,5 +1247,25 @@ mod tests {
 
         ui.toggle_license(1);
         assert_eq!(ui.expanded_license, None);
+    }
+
+    #[test]
+    fn settings_ui_state_resets_global_mcp_preview_cache_on_target_switch() {
+        let mut ui = SettingsUiState {
+            expanded_global_mcp_cred: Some("cred-1".to_owned()),
+            ..Default::default()
+        };
+        ui.global_mcp_export_cache.insert(
+            "cred-1".to_owned(),
+            ExportedClientConfigDto {
+                server_name: "duthub".to_owned(),
+                url: "http://127.0.0.1:8797/mcp".to_owned(),
+                config_json: "{}".to_owned(),
+                token: "dth-secret".to_owned(),
+            },
+        );
+        ui.reset_for_target_switch();
+        assert_eq!(ui.expanded_global_mcp_cred, None);
+        assert!(ui.global_mcp_export_cache.is_empty());
     }
 }

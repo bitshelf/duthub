@@ -13,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled,
-    Window, anchored, deferred, div, px, uniform_list,
+    TestSupportExt, Window, anchored, deferred, div, px, uniform_list,
 };
 
 use crate::components::copy_text;
@@ -35,6 +35,24 @@ use crate::workbench::Workbench;
 
 const LIVE_SCROLLBACK_CAP_HINT: usize = 400;
 const GARBLE_BAUD_CHOICES: [u32; 4] = [9_600, 115_200, 921_600, 1_500_000];
+pub(crate) const TERMINAL_KEY_CONTEXT: &str = "DuthubTerminal";
+
+gpui_kit::actions!(duthub_terminal, [TerminalTab, TerminalBackTab]);
+
+#[derive(Default)]
+struct TerminalKeybindingsRegistered;
+impl gpui_kit::Global for TerminalKeybindingsRegistered {}
+
+pub(crate) fn ensure_terminal_keybindings(cx: &mut gpui_kit::App) {
+    if cx.has_global::<TerminalKeybindingsRegistered>() {
+        return;
+    }
+    cx.set_global(TerminalKeybindingsRegistered);
+    cx.bind_keys([
+        gpui_kit::KeyBinding::new("tab", TerminalTab, Some(TERMINAL_KEY_CONTEXT)),
+        gpui_kit::KeyBinding::new("shift-tab", TerminalBackTab, Some(TERMINAL_KEY_CONTEXT)),
+    ]);
+}
 
 fn find_form_binding(scope: Option<String>) -> FormBinding<'static, Workbench> {
     FormBinding {
@@ -676,6 +694,7 @@ impl Workbench {
 
         let mut viewport = div()
             .id("terminal-viewport")
+            .test_support()
             .flex()
             .flex_1()
             .flex_col()
@@ -1015,6 +1034,7 @@ impl Workbench {
             .is_some_and(|id| self.is_live() && self.is_dut_open(id));
         let mut dock = div()
             .id("command-dock")
+            .test_support()
             .flex()
             .items_center()
             .flex_1()
@@ -1032,6 +1052,7 @@ impl Workbench {
             dock = dock.child(
                 div()
                     .id(SharedString::from(format!("dock-cmd-{index}")))
+                    .test_support()
                     .when(can_run, |btn| {
                         btn.cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1180,7 +1201,11 @@ impl Workbench {
         let bytes: Option<Vec<u8>> = match key {
             "enter" => Some(enter_bytes.to_vec()),
             "backspace" => Some(vec![bs_byte]),
-            "tab" => Some(b"\t".to_vec()),
+            "tab" => Some(if shift {
+                b"\x1b[Z".to_vec()
+            } else {
+                b"\t".to_vec()
+            }),
             "escape" => Some(b"\x1b".to_vec()),
             "delete" => Some(b"\x1b[3~".to_vec()),
             "pageup" => Some(b"\x1b[5~".to_vec()),
@@ -1200,6 +1225,33 @@ impl Workbench {
             self.clear_terminal_selection(dut_id);
             self.scroll_terminal_on_input();
             let _ = self.core.enqueue_session_write_bytes(dut_id, raw);
+        }
+    }
+
+    pub(crate) fn handle_terminal_tab_action(
+        &mut self,
+        back_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.focus.is_focused(window) || self.overlay_blocks_terminal(window, cx) {
+            cx.propagate();
+            return;
+        }
+        let Some(dut_id) = self.active_tab_dut.clone() else {
+            cx.propagate();
+            return;
+        };
+        if self.is_live() && self.is_dut_open(&dut_id) {
+            let raw = if back_tab {
+                b"\x1b[Z".to_vec()
+            } else {
+                b"\t".to_vec()
+            };
+            self.clear_terminal_selection(&dut_id);
+            self.scroll_terminal_on_input();
+            let _ = self.core.enqueue_session_write_bytes(&dut_id, raw);
+            cx.notify();
         }
     }
 }

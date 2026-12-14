@@ -19,5 +19,6 @@ xtask = ["run", "--package", "xtask", "--"]
 # Strict checks matching the GitHub crate-compile workflow.
 ci-check = "clippy --workspace --all-targets --all-features --config .cargo/ci-config.toml -- -D warnings"
 ci-test = "test --workspace --all-features --config .cargo/ci-config.toml"
+gpui-test = "test -p duthub-desktop --test gpui_ui"
 # Release build with the bundle profile overrides; append -p/--target as needed.
 bundle = "build --release --config .cargo/bundle-config.toml"

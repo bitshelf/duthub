@@ -258,33 +258,39 @@ pub const SEARCH_INDEX: &[SearchEntry] = &[
     ),
     SearchEntry::new(
         SettingsPage::Mcp,
-        "agentAccessTitle",
-        Some("agentAccessSaveHint"),
-        &["agent", "access", "接入", "token", "凭据", "credential"],
+        "mcpSettingsTitle",
+        Some("mcpServiceSwitchDesc"),
+        &["mcp", "agent", "access", "接入", "lan", "局域网"],
+    ),
+    SearchEntry::new(
+        SettingsPage::Mcp,
+        "mcpServicePanelTitle",
+        Some("mcpServiceSwitchDesc"),
+        &["mcp", "service", "服务", "access", "接入", "http"],
     ),
     SearchEntry::new(
         SettingsPage::Mcp,
         "agentAccessAuthSwitch",
-        None,
-        &["auth", "认证", "开关", "token"],
+        Some("mcpServiceSwitchDesc"),
+        &["auth", "认证", "开关", "token", "enable", "启用"],
     ),
     SearchEntry::new(
         SettingsPage::Mcp,
         "agentAccessHttpPort",
         None,
-        &["mcp", "http", "port", "端口", "监听"],
+        &["mcp", "http", "port", "端口", "监听", "random", "随机"],
     ),
     SearchEntry::new(
         SettingsPage::Mcp,
         "agentAccessLeaseTtl",
-        Some("agentAccessLeaseTtlHint"),
+        None,
         &["lease", "租约", "ttl", "timeout", "超时"],
     ),
     SearchEntry::new(
         SettingsPage::Mcp,
         "agentAccessCredentialsSection",
         None,
-        &["credential", "凭据", "token", "密钥"],
+        &["credential", "凭据", "token", "密钥", "权限", "permission"],
     ),
     SearchEntry::new(
         SettingsPage::Mcp,
@@ -301,7 +307,7 @@ pub const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry::new(
         SettingsPage::Mcp,
         "mcpLanAccess",
-        Some("mcpLanPlaintextWarning"),
+        Some("mcpLanAccessDesc"),
         &["mcp", "lan", "局域网", "network", "网络"],
     ),
     SearchEntry::new(
@@ -313,8 +319,8 @@ pub const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry::new(
         SettingsPage::Mcp,
         "mcpExperimentalFiles",
-        None,
-        &["mcp", "file", "文件", "实验性", "experimental"],
+        Some("mcpFileTransferDesc"),
+        &["mcp", "file", "文件", "transfer", "传输"],
     ),
     SearchEntry::new(
         SettingsPage::General,
@@ -601,6 +607,12 @@ pub const SEARCH_INDEX: &[SearchEntry] = &[
         "reset",
         None,
         &["reset", "复位", "重启", "reboot"],
+    ),
+    SearchEntry::new(
+        SettingsPage::Relay,
+        "download",
+        None,
+        &["download", "maskrom", "recovery", "loader", "下载", "烧录"],
     ),
     SearchEntry::new(
         SettingsPage::Relay,

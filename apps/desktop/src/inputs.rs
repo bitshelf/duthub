@@ -34,6 +34,7 @@ pub enum MediaField {
     Ffplay,
     Listen,
     Name(MediaSourceKey),
+    Description(MediaSourceKey),
     Video(MediaSourceKey),
     Audio(MediaSourceKey),
     Size(MediaSourceKey),
@@ -49,22 +50,40 @@ impl MediaField {
             Self::Ffmpeg => "ffmpeg-exe",
             Self::Ffplay => "ffplay-exe",
             Self::Listen => "media-listen-ip",
+            Self::Description(MediaSourceKey::Hdmi) => "hdmi-desc",
             Self::Video(MediaSourceKey::Hdmi) => "hdmi-video",
             Self::Audio(MediaSourceKey::Hdmi) => "hdmi-audio",
             Self::Size(MediaSourceKey::Hdmi) => "hdmi-size",
             Self::Rate(MediaSourceKey::Hdmi) => "hdmi-rate",
             Self::Port(MediaSourceKey::Hdmi) => "hdmi-port",
+            Self::Description(MediaSourceKey::Camera) => "camera-desc",
             Self::Video(MediaSourceKey::Camera) => "camera-video",
             Self::Audio(MediaSourceKey::Camera) => "camera-audio",
             Self::Size(MediaSourceKey::Camera) => "camera-size",
             Self::Rate(MediaSourceKey::Camera) => "camera-rate",
             Self::Port(MediaSourceKey::Camera) => "camera-port",
             Self::Name(_) => "capture-name",
+            Self::Description(MediaSourceKey::Device(_)) => "capture-desc",
             Self::Video(MediaSourceKey::Device(_)) => "capture-video",
             Self::Audio(MediaSourceKey::Device(_)) => "capture-audio",
             Self::Size(MediaSourceKey::Device(_)) => "capture-size",
             Self::Rate(MediaSourceKey::Device(_)) => "capture-rate",
             Self::Port(MediaSourceKey::Device(_)) => "capture-port",
+        }
+    }
+
+    /// Unique element ID accounting for dynamic capture device slots.
+    #[must_use]
+    pub fn element_id(self) -> SharedString {
+        match self {
+            Self::Name(MediaSourceKey::Device(i))
+            | Self::Description(MediaSourceKey::Device(i))
+            | Self::Video(MediaSourceKey::Device(i))
+            | Self::Audio(MediaSourceKey::Device(i))
+            | Self::Size(MediaSourceKey::Device(i))
+            | Self::Rate(MediaSourceKey::Device(i))
+            | Self::Port(MediaSourceKey::Device(i)) => format!("{}-{i}", self.key()).into(),
+            _ => self.key().into(),
         }
     }
 
@@ -84,6 +103,14 @@ impl MediaField {
     pub const fn is_dut(self) -> bool {
         !matches!(self, Self::Ffmpeg | Self::Ffplay | Self::Listen)
     }
+}
+
+/// Relay built-in description or custom relay key form field identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RelayField {
+    BuiltinDesc(&'static str),
+    CustomName(usize),
+    CustomDesc(usize),
 }
 
 /// Identifies a text input or textarea field managed by [`FormInputs`].
@@ -138,6 +165,7 @@ pub enum In {
     ProxyUrl,
     ToolDownloadUrl(&'static str),
     Media(MediaField),
+    Relay(RelayField),
     A2aName,
     A2aPort,
     CmdName,
@@ -220,6 +248,9 @@ impl In {
             Self::ProxyUrl => "tool-proxy-url",
             Self::ToolDownloadUrl(tool) => tool,
             Self::Media(field) => field.key(),
+            Self::Relay(RelayField::BuiltinDesc(_)) => "relay-builtin-desc",
+            Self::Relay(RelayField::CustomName(_)) => "relay-custom-name",
+            Self::Relay(RelayField::CustomDesc(_)) => "relay-custom-desc",
             Self::A2aName => "a2a-name",
             Self::A2aPort => "a2a-port",
             Self::CmdName => "cmd-name",
@@ -265,6 +296,18 @@ impl In {
                 | Self::DutA2aPort
                 | Self::DutA2aName
         )
+    }
+
+    /// Unique element ID across indexed dynamic fields (capture devices and custom relay keys).
+    #[must_use]
+    pub fn element_id(self) -> SharedString {
+        match self {
+            Self::Media(field) => field.element_id(),
+            Self::Relay(RelayField::BuiltinDesc(role)) => format!("relay-desc-{role}").into(),
+            Self::Relay(RelayField::CustomName(idx)) => format!("relay-custom-name-{idx}").into(),
+            Self::Relay(RelayField::CustomDesc(idx)) => format!("relay-custom-desc-{idx}").into(),
+            _ => self.key().into(),
+        }
     }
 }
 
@@ -365,6 +408,12 @@ impl FormInputs {
     pub fn reset_field(&mut self, id: In) {
         self.text_editors.remove(&id);
         self.textareas.remove(&id);
+    }
+
+    /// Drop cached editors matching a predicate (e.g. dynamic capture or custom relay rows).
+    pub fn reset_fields_where(&mut self, mut predicate: impl FnMut(&In) -> bool) {
+        self.text_editors.retain(|id, _| !predicate(id));
+        self.textareas.retain(|id, _| !predicate(id));
     }
 
     /// Drop any open dropdown popover.
@@ -488,9 +537,10 @@ pub fn text_field<T: 'static>(
     cx: &mut Context<T>,
 ) -> Input {
     let state = ensure_line_editor(view, binding, id, value, placeholder, false, window, cx);
+    let elem_id = id.element_id();
     let input = Input::new(&state)
-        .id(id.key())
-        .accessibility_id(id.key())
+        .id(elem_id.clone())
+        .accessibility_id(elem_id)
         .w_full()
         .bg(p.bg)
         .text_size(px(13.));
@@ -784,7 +834,7 @@ pub fn select_field<T: 'static>(
     view: &T,
     inputs_ref: fn(&T) -> &FormInputs,
     inputs_mut: fn(&mut T) -> &mut FormInputs,
-    key: &'static str,
+    key: impl Into<SharedString>,
     value: String,
     options: Vec<(String, usize)>,
     selected: Option<usize>,
@@ -792,14 +842,16 @@ pub fn select_field<T: 'static>(
     p: &'static Palette,
     cx: &mut Context<T>,
 ) -> Div {
-    let open = inputs_ref(view).open_dd.as_deref() == Some(key);
+    let key: SharedString = key.into();
+    let open = inputs_ref(view).open_dd.as_deref() == Some(key.as_ref());
     let mut container = div().relative().min_w_0();
+    let btn_key = key.clone();
     container = container.child(
         div()
             .id(SharedString::from(format!("{key}-btn")))
             .on_click(cx.listener(move |this, _ev, _win, cx| {
-                let cur = inputs_ref(this).open_dd.as_deref() == Some(key);
-                inputs_mut(this).open_dd = (!cur).then(|| key.to_owned());
+                let cur = inputs_ref(this).open_dd.as_deref() == Some(btn_key.as_ref());
+                inputs_mut(this).open_dd = (!cur).then(|| btn_key.to_string());
                 cx.notify();
             }))
             .min_h(px(33.))

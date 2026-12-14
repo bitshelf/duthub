@@ -4,13 +4,16 @@
 //! (including Shield Manual Control Lock).
 
 use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use duthub_core::ipc::{ScreenRow, ScreenSnapshot};
 use duthub_core::model::DutConfig;
+use duthub_proto::dto::MediaStreamStatusDto;
 use gpui_kit::base::Selectable;
+use gpui_kit::component::Disableable;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::{
     AnyElement, Context, Div, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
@@ -71,7 +74,10 @@ pub struct SidePanelState {
     pub adb_preview_error: Option<String>,
     pub adb_inflight: bool,
     pub last_adb_poll: Option<Instant>,
-    pub recording_path: Option<String>,
+    pub recording_sources: BTreeMap<(String, String), Option<String>>,
+    pub screenshot_inflight: bool,
+    pub record_inflight: bool,
+    pub external_preview_inflight: bool,
 }
 
 impl std::fmt::Debug for SidePanelState {
@@ -110,7 +116,10 @@ impl Default for SidePanelState {
             adb_preview_error: None,
             adb_inflight: false,
             last_adb_poll: None,
-            recording_path: None,
+            recording_sources: BTreeMap::new(),
+            screenshot_inflight: false,
+            record_inflight: false,
+            external_preview_inflight: false,
         }
     }
 }
@@ -122,6 +131,41 @@ impl SidePanelState {
         if self.visible == Some(ToolPanel::Monitor) {
             self.visible = None;
         }
+    }
+
+    /// Whether `(dut_id, source)` is currently marked as actively recording.
+    #[must_use]
+    pub fn is_recording(&self, dut_id: &str, source: &str) -> bool {
+        self.recording_sources
+            .iter()
+            .any(|((d, s), _)| d == dut_id && s == source)
+    }
+
+    /// Whether any capture source has an active manual recording.
+    #[must_use]
+    pub fn is_any_recording(&self) -> bool {
+        !self.recording_sources.is_empty()
+    }
+
+    /// Reconcile local per-source recording state against daemon `media.status`.
+    pub fn sync_recording_statuses(&mut self, streams: &[MediaStreamStatusDto]) {
+        let active: BTreeSet<(String, String)> = streams
+            .iter()
+            .filter(|s| s.recording && !s.ended)
+            .map(|s| (s.dut_id.clone(), s.source.clone()))
+            .collect();
+        self.recording_sources.retain(|k, _| active.contains(k));
+        for key in active {
+            self.recording_sources.entry(key).or_insert(None);
+        }
+    }
+
+    /// Clear transient media recording and in-flight flags on target switch.
+    pub fn clear_transient_media_state(&mut self) {
+        self.recording_sources.clear();
+        self.screenshot_inflight = false;
+        self.record_inflight = false;
+        self.external_preview_inflight = false;
     }
 
     /// Reset server-scoped state when switching daemon targets.
@@ -143,7 +187,7 @@ impl SidePanelState {
         self.adb_preview_active = false;
         self.adb_preview_error = None;
         self.adb_inflight = false;
-        self.recording_path = None;
+        self.clear_transient_media_state();
     }
 }
 
@@ -262,6 +306,7 @@ impl Workbench {
     ) {
         if self.side_panel.shell_open
             && let Some(dut_id) = self.side_panel.dut_id.take()
+            && (self.core.target().is_remote || !self.quitting)
         {
             let _ = self.core.usb_shell_close(&dut_id);
         }
@@ -467,6 +512,7 @@ impl Workbench {
         }
         let target_id = self.core.target().id.clone();
         let target_epoch = self.core.generation();
+        self.sync_media_recording_state(cx);
         let task = match self.core.spawn_media_start(dut_id, Some(source)) {
             Ok(task) => task,
             Err(err) => {
@@ -535,18 +581,191 @@ impl Workbench {
         cx.notify();
     }
 
+    fn is_same_live_target(&self, target_epoch: u64, target_id: &str) -> bool {
+        !self.quitting
+            && self.is_live()
+            && self.core.generation() == target_epoch
+            && self.core.target().id == target_id
+    }
+
+    pub(crate) fn sync_media_recording_state(&mut self, cx: &mut Context<Self>) {
+        if !self.is_live() {
+            return;
+        }
+        let target_id = self.core.target().id.clone();
+        let target_epoch = self.core.generation();
+        let Ok(task) = self.core.spawn_media_status() else {
+            return;
+        };
+        cx.spawn(async move |weak, cx| {
+            let Ok(Ok(streams)) = task.await else {
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| {
+                if !this.is_same_live_target(target_epoch, &target_id) {
+                    return;
+                }
+                this.side_panel.sync_recording_statuses(&streams);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn trigger_monitor_screenshot(
+        &mut self,
+        dut_id: &str,
+        source: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.copy_monitor_screenshot(Some((dut_id, source)), cx);
+    }
+
+    pub(crate) fn toggle_monitor_recording(
+        &mut self,
+        dut_id: &str,
+        source: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.side_panel.record_inflight || !self.is_live() {
+            return;
+        }
+        let stopping = self.side_panel.is_recording(dut_id, source);
+        self.side_panel.record_inflight = true;
+        let target_id = self.core.target().id.clone();
+        let target_epoch = self.core.generation();
+        let key = (dut_id.to_owned(), source.to_owned());
+        if stopping {
+            let task = match self.core.spawn_media_record_stop(dut_id, Some(source)) {
+                Ok(task) => task,
+                Err(err) => {
+                    self.side_panel.record_inflight = false;
+                    self.status_toast = Some(err.to_string());
+                    cx.notify();
+                    return;
+                }
+            };
+            cx.notify();
+            cx.spawn(async move |weak, cx| {
+                let result = match task.await {
+                    Ok(res) => res,
+                    Err(err) => Err(anyhow::anyhow!("media.recordStop task failed: {err}")),
+                };
+                let _ = weak.update(cx, |this, cx| {
+                    if !this.is_same_live_target(target_epoch, &target_id) {
+                        return;
+                    }
+                    this.side_panel.record_inflight = false;
+                    match result {
+                        Ok(()) => {
+                            let saved = this.side_panel.recording_sources.remove(&key).flatten();
+                            this.status_toast = Some(saved.map_or_else(
+                                || i18n::label("captureRecordingStopped").to_owned(),
+                                |path| i18n::message("captureRecordingSaved", &[("path", &path)]),
+                            ));
+                        }
+                        Err(err) => {
+                            this.status_toast = Some(err.to_string());
+                            this.sync_media_recording_state(cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            let task = match self.core.spawn_media_record_start(dut_id, Some(source)) {
+                Ok(task) => task,
+                Err(err) => {
+                    self.side_panel.record_inflight = false;
+                    self.status_toast = Some(err.to_string());
+                    cx.notify();
+                    return;
+                }
+            };
+            cx.notify();
+            cx.spawn(async move |weak, cx| {
+                let result = match task.await {
+                    Ok(res) => res,
+                    Err(err) => Err(anyhow::anyhow!("media.recordStart task failed: {err}")),
+                };
+                let _ = weak.update(cx, |this, cx| {
+                    if !this.is_same_live_target(target_epoch, &target_id) {
+                        return;
+                    }
+                    this.side_panel.record_inflight = false;
+                    match result {
+                        Ok(path) => {
+                            this.side_panel
+                                .recording_sources
+                                .insert(key, Some(path.clone()));
+                            this.status_toast =
+                                Some(i18n::message("captureRecordingStarted", &[("path", &path)]));
+                        }
+                        Err(err) => {
+                            this.status_toast = Some(err.to_string());
+                            this.sync_media_recording_state(cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub(crate) fn open_monitor_external_preview(
+        &mut self,
+        dut_id: &str,
+        source: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.side_panel.external_preview_inflight || !self.is_live() {
+            return;
+        }
+        self.side_panel.external_preview_inflight = true;
+        let target_id = self.core.target().id.clone();
+        let target_epoch = self.core.generation();
+        let task = match self.core.spawn_media_preview_external(dut_id, Some(source)) {
+            Ok(task) => task,
+            Err(err) => {
+                self.side_panel.external_preview_inflight = false;
+                self.status_toast = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let result = match task.await {
+                Ok(res) => res,
+                Err(err) => Err(anyhow::anyhow!("media.previewExternal task failed: {err}")),
+            };
+            let _ = weak.update(cx, |this, cx| {
+                if !this.is_same_live_target(target_epoch, &target_id) {
+                    return;
+                }
+                this.side_panel.external_preview_inflight = false;
+                match result {
+                    Ok(url) => {
+                        this.status_toast =
+                            Some(i18n::message("captureExternalOpened", &[("url", &url)]));
+                    }
+                    Err(err) => this.status_toast = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Bottom-right legacy tool strip (`usb`, `eye`, `spark`, `shield` Manual Control Lock).
     pub fn render_side_strip(&self, p: &'static Palette, cx: &mut Context<Self>) -> Div {
         let dut = self.active_pane_dut();
         let has_usb = dut.is_some_and(|d| !d.adb.serial.trim().is_empty() || d.adb.auto_detect());
         let usb_tool = dut.map_or("adb", |d| d.adb.tool.as_str());
         let has_monitor = dut.is_some_and(|d| !bound_sources(d).is_empty());
-        let dut_id_for_lease = dut.map(|d| d.id.as_str());
-        let manual_locked = dut_id_for_lease
-            .and_then(|id| self.conn.lease_cache.get(id))
-            .is_some_and(|l| {
-                l.phase == "held" && l.holder.as_deref().is_some_and(|h| h.starts_with("GUI"))
-            });
+        let manual_locked = self.manual_control;
 
         let items = [
             (
@@ -599,20 +818,18 @@ impl Workbench {
 
         strip.child(
             icon_btn("manual-control", "shield", p)
-                .tooltip(if manual_locked {
-                    i18n::label("releaseManualControl")
-                } else {
-                    i18n::label("takeManualControlOfAllDuts")
-                })
+                .tooltip(i18n::label("manualControlShort"))
                 .selected(manual_locked)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    match this.core.lease_set_manual_control(!manual_locked) {
+                    let next = !manual_locked;
+                    match this.core.lease_set_manual_control(next) {
                         Ok(()) => {
+                            this.manual_control = next;
                             this.status_toast = Some(
-                                i18n::label(if manual_locked {
-                                    "manualControlReleased"
-                                } else {
+                                i18n::label(if next {
                                     "manualControlEnabledAgentWritesAre"
+                                } else {
+                                    "manualControlReleased"
                                 })
                                 .to_owned(),
                             );
@@ -829,6 +1046,8 @@ impl Workbench {
         let dut_middle = dut.id.clone();
         let dut_right = dut.id.clone();
         let dut_key = dut.id.clone();
+        let dut_tab = dut.id.clone();
+        let dut_back_tab = dut.id.clone();
         let bs_byte = serial_backspace_byte(self.settings.serial.backspace);
         let selection = self.side_panel.shell_selection;
         let selection_bg = terminal_selection_bg(p, self.theme_mode);
@@ -847,6 +1066,19 @@ impl Workbench {
             .overflow_y_scroll()
             .track_scroll(&self.side_panel.shell_scroll)
             .track_focus(&focus)
+            .key_context(crate::terminal_panel::TERMINAL_KEY_CONTEXT)
+            .on_action(
+                cx.listener(move |this, _: &crate::terminal_panel::TerminalTab, _, cx| {
+                    this.send_usb_shell_bytes(&dut_tab, b"\t");
+                    cx.notify();
+                }),
+            )
+            .on_action(cx.listener(
+                move |this, _: &crate::terminal_panel::TerminalBackTab, _, cx| {
+                    this.send_usb_shell_bytes(&dut_back_tab, b"\x1b[Z");
+                    cx.notify();
+                },
+            ))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, win, cx| {
@@ -938,12 +1170,7 @@ impl Workbench {
                 if let Some(bytes) =
                     usb_shell_key_bytes(k, this.side_panel.shell_screen.as_ref(), bs_byte)
                 {
-                    this.side_panel.shell_selection = None;
-                    if this.settings.terminal.jump_to_latest {
-                        this.side_panel.shell_scroll.scroll_to_bottom();
-                    }
-                    let _ = this.core.usb_shell_write(&dut_key, &bytes);
-                    this.poll_usb_shell_screen(&dut_key);
+                    this.send_usb_shell_bytes(&dut_key, &bytes);
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -1049,106 +1276,86 @@ impl Workbench {
             );
         }
 
+        let floating =
+            self.frame_pump.placement() == MonitorPlacement::Floating && self.float_window_live(cx);
+        let frame = self.frame_pump.frame();
+        let notice = self.frame_pump.notice(Instant::now());
+        let has_live_frame = frame.is_some();
+        let has_fatal_notice = notice.as_ref().is_some_and(MonitorNotice::is_fatal);
+
         let shot_dut = dut.id.clone();
         let shot_src = active_src.map(str::to_owned);
         let rec_dut = dut.id.clone();
         let rec_src = active_src.map(str::to_owned);
         let ext_dut = dut.id.clone();
         let ext_src = active_src.map(str::to_owned);
-        let recording = self.media_recording_active;
+        let recording = active_src.is_some_and(|src| self.side_panel.is_recording(&dut.id, src));
+        let shot_disabled =
+            active_src.is_none() || self.side_panel.screenshot_inflight || !has_live_frame;
+        let rec_disabled = active_src.is_none()
+            || self.side_panel.record_inflight
+            || (!recording && has_fatal_notice);
+        let ext_disabled = active_src.is_none() || self.side_panel.external_preview_inflight;
+
+        let mut shot_btn = btn(
+            "mon-screenshot",
+            i18n::label("captureScreenshot"),
+            BtnVariant::Tiny,
+            p,
+        )
+        .loading(self.side_panel.screenshot_inflight)
+        .disabled(shot_disabled);
+        if !has_live_frame {
+            shot_btn = shot_btn.tooltip(notice.as_ref().map_or_else(
+                || i18n::label("waitingForVideo").to_owned(),
+                MonitorNotice::text,
+            ));
+        }
+        if let Some(src) = shot_src {
+            shot_btn = shot_btn.on_click(cx.listener(move |this, _, _, cx| {
+                this.trigger_monitor_screenshot(&shot_dut, &src, cx);
+            }));
+        }
+
+        let mut rec_btn = btn(
+            "mon-record",
+            i18n::label(if recording {
+                "stopRecording"
+            } else {
+                "recordVideo"
+            }),
+            if recording {
+                BtnVariant::TinyPrimary
+            } else {
+                BtnVariant::Tiny
+            },
+            p,
+        )
+        .loading(self.side_panel.record_inflight)
+        .disabled(rec_disabled);
+        if let Some(src) = rec_src {
+            rec_btn = rec_btn.on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_monitor_recording(&rec_dut, &src, cx);
+            }));
+        }
+
+        let mut ext_btn = icon_btn("mon-external", "external-link", p)
+            .tooltip(i18n::label("captureExternalPreview"))
+            .disabled(ext_disabled);
+        if let Some(src) = ext_src {
+            ext_btn = ext_btn.on_click(cx.listener(move |this, _, _, cx| {
+                this.open_monitor_external_preview(&ext_dut, &src, cx);
+            }));
+        }
 
         let actions = div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap(px(6.))
-            .child(
-                btn(
-                    "mon-screenshot",
-                    i18n::label("captureScreenshot"),
-                    BtnVariant::Tiny,
-                    p,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    match this.core.media_screenshot(&shot_dut, shot_src.as_deref()) {
-                        Ok(path) => {
-                            copy_text(cx, &path);
-                            this.status_toast =
-                                Some(i18n::message("captureScreenshotSaved", &[("path", &path)]));
-                        }
-                        Err(err) => this.status_toast = Some(err.to_string()),
-                    }
-                    cx.notify();
-                })),
-            )
-            .child(
-                btn(
-                    "mon-record",
-                    i18n::label(if recording {
-                        "stopRecording"
-                    } else {
-                        "recordVideo"
-                    }),
-                    if recording {
-                        BtnVariant::TinyPrimary
-                    } else {
-                        BtnVariant::Tiny
-                    },
-                    p,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.media_recording_active {
-                        if let Err(err) = this.core.media_record_stop(&rec_dut, rec_src.as_deref())
-                        {
-                            this.status_toast = Some(err.to_string());
-                        } else {
-                            this.media_recording_active = false;
-                            this.status_toast =
-                                Some(this.side_panel.recording_path.take().map_or_else(
-                                    || i18n::label("captureRecordingStopped").to_owned(),
-                                    |path| {
-                                        i18n::message("captureRecordingSaved", &[("path", &path)])
-                                    },
-                                ));
-                        }
-                    } else {
-                        match this.core.media_record_start(&rec_dut, rec_src.as_deref()) {
-                            Ok(path) => {
-                                this.media_recording_active = true;
-                                this.side_panel.recording_path = Some(path.clone());
-                                this.status_toast = Some(i18n::message(
-                                    "captureRecordingStarted",
-                                    &[("path", &path)],
-                                ));
-                            }
-                            Err(err) => this.status_toast = Some(err.to_string()),
-                        }
-                    }
-                    cx.notify();
-                })),
-            )
-            .child(
-                icon_btn("mon-external", "external-link", p)
-                    .tooltip(i18n::label("captureExternalPreview"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        match this
-                            .core
-                            .media_preview_external(&ext_dut, ext_src.as_deref())
-                        {
-                            Ok(url) => {
-                                this.status_toast =
-                                    Some(i18n::message("captureExternalOpened", &[("url", &url)]));
-                            }
-                            Err(err) => this.status_toast = Some(err.to_string()),
-                        }
-                        cx.notify();
-                    })),
-            );
-
-        let floating =
-            self.frame_pump.placement() == MonitorPlacement::Floating && self.float_window_live(cx);
-        let frame = self.frame_pump.frame();
-        let notice = self.frame_pump.notice(Instant::now());
+            .child(shot_btn)
+            .child(rec_btn)
+            .child(ext_btn);
 
         let mut viewport = div()
             .relative()
@@ -1520,6 +1727,14 @@ impl Workbench {
         let _ = self.core.usb_shell_write(dut_id, &bytes);
         self.poll_usb_shell_screen(dut_id);
     }
+    fn send_usb_shell_bytes(&mut self, dut_id: &str, bytes: &[u8]) {
+        self.side_panel.shell_selection = None;
+        if self.settings.terminal.jump_to_latest {
+            self.side_panel.shell_scroll.scroll_to_bottom();
+        }
+        let _ = self.core.usb_shell_write(dut_id, bytes);
+        self.poll_usb_shell_screen(dut_id);
+    }
 }
 
 /// Map a GPUI [`Keystroke`] to the byte sequence expected by an interactive PTY shell.
@@ -1555,7 +1770,11 @@ pub fn usb_shell_key_bytes(
     match key {
         "enter" => Some(vec![b'\r']),
         "backspace" => Some(vec![bs_byte]),
-        "tab" => Some(vec![b'\t']),
+        "tab" => Some(if k.modifiers.shift {
+            b"\x1b[Z".to_vec()
+        } else {
+            vec![b'\t']
+        }),
         "escape" => Some(vec![0x1b]),
         "delete" => Some(b"\x1b[3~".to_vec()),
         "pageup" => Some(b"\x1b[5~".to_vec()),
@@ -1684,5 +1903,80 @@ mod tests {
         state.visible = Some(ToolPanel::Agent);
         state.hide_monitor_for_float();
         assert_eq!(state.visible, Some(ToolPanel::Agent));
+    }
+
+    #[test]
+    fn recording_sources_tracks_per_source_and_syncs_from_daemon_statuses() {
+        let mut state = SidePanelState::default();
+        state.recording_sources.insert(
+            ("dut-a".to_owned(), "hdmi".to_owned()),
+            Some("a.ts".to_owned()),
+        );
+        state.recording_sources.insert(
+            ("dut-b".to_owned(), "camera".to_owned()),
+            Some("b.ts".to_owned()),
+        );
+        assert!(state.is_recording("dut-a", "hdmi"));
+        assert!(!state.is_recording("dut-a", "camera"));
+        assert!(state.is_any_recording());
+
+        let statuses = vec![
+            MediaStreamStatusDto {
+                dut_id: "dut-a".to_owned(),
+                source: "hdmi".to_owned(),
+                url: "http://127.0.0.1:1/live.ts".to_owned(),
+                ready: true,
+                ended: false,
+                recording: true,
+                status: "capturing".to_owned(),
+            },
+            MediaStreamStatusDto {
+                dut_id: "dut-b".to_owned(),
+                source: "camera".to_owned(),
+                url: "http://127.0.0.1:2/live.ts".to_owned(),
+                ready: false,
+                ended: true,
+                recording: true,
+                status: "ended".to_owned(),
+            },
+            MediaStreamStatusDto {
+                dut_id: "dut-c".to_owned(),
+                source: "hdmi".to_owned(),
+                url: "http://127.0.0.1:3/live.ts".to_owned(),
+                ready: true,
+                ended: false,
+                recording: true,
+                status: "capturing".to_owned(),
+            },
+        ];
+        state.sync_recording_statuses(&statuses);
+        assert_eq!(
+            state
+                .recording_sources
+                .get(&("dut-a".to_owned(), "hdmi".to_owned())),
+            Some(&Some("a.ts".to_owned())),
+            "active recording preserves local path"
+        );
+        assert!(!state.is_recording("dut-b", "camera"));
+        assert!(state.is_recording("dut-c", "hdmi"));
+    }
+
+    #[test]
+    fn reset_for_target_switch_clears_recording_and_inflight_flags() {
+        let mut state = SidePanelState {
+            screenshot_inflight: true,
+            record_inflight: true,
+            external_preview_inflight: true,
+            ..SidePanelState::default()
+        };
+        state
+            .recording_sources
+            .insert(("dut-a".to_owned(), "hdmi".to_owned()), None);
+        assert!(state.is_any_recording());
+        state.clear_transient_media_state();
+        assert!(!state.is_any_recording());
+        assert!(!state.screenshot_inflight);
+        assert!(!state.record_inflight);
+        assert!(!state.external_preview_inflight);
     }
 }

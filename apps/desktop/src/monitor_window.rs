@@ -11,10 +11,12 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Context, Div, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, Render, RenderImage, Rgba, Stateful, StatefulInteractiveElement, Styled,
-    StyledImage, WeakEntity, Window, WindowControlArea, WindowKind, WindowOptions, div, img,
-    open_window, px, size,
+    ParentElement, Render, RenderImage, Rgba, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, StyledImage, WeakEntity, Window, WindowControlArea, WindowKind, WindowOptions, div,
+    img, open_window, px, size,
 };
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ExtendedColorType, ImageEncoder as _};
 
 use crate::capture_ui::{MonitorAction, MonitorEvent, MonitorPlacement, next};
 use crate::core_handle::CoreHandle;
@@ -112,6 +114,46 @@ pub fn decode_jpeg_base64(jpeg_base64: &str) -> Result<Arc<RenderImage>, String>
     decode_render_image(&raw, image::ImageFormat::Jpeg, None)
 }
 
+/// Encode a top-down BGRA8 pixel buffer into a fast RGB8 PNG payload.
+pub(crate) fn encode_bgra_to_fast_png(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err("screenshot dimensions must be non-zero".to_owned());
+    }
+    let pixel_count = usize::try_from(width)
+        .map_err(|_| "screenshot width exceeds usize::MAX".to_owned())?
+        .checked_mul(
+            usize::try_from(height)
+                .map_err(|_| "screenshot height exceeds usize::MAX".to_owned())?,
+        )
+        .ok_or_else(|| "screenshot pixel count overflows usize".to_owned())?;
+    let bgra_len = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| "screenshot byte size overflows usize".to_owned())?;
+    if bgra.len() != bgra_len {
+        return Err(format!(
+            "screenshot buffer length {} does not match {width}x{height} ({bgra_len} bytes)",
+            bgra.len()
+        ));
+    }
+    let rgb_len = pixel_count
+        .checked_mul(3)
+        .ok_or_else(|| "screenshot RGB byte size overflows usize".to_owned())?;
+    let mut rgb = Vec::with_capacity(rgb_len);
+    for px in bgra.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+    }
+    let mut png = Vec::with_capacity(rgb_len / 4);
+    let encoder = PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Sub);
+    encoder
+        .write_image(&rgb, width, height, ExtendedColorType::Rgb8)
+        .map_err(|err| format!("failed to encode screenshot PNG: {err}"))?;
+    Ok(png)
+}
+
 /// Single owner of active capture preview state and decoded frame textures across windows.
 pub struct FramePump {
     frame: Option<Arc<RenderImage>>,
@@ -122,6 +164,7 @@ pub struct FramePump {
     placement: MonitorPlacement,
     float: Option<WeakEntity<FloatMonitor>>,
     pump_running: bool,
+    screenshot_copy_inflight: bool,
     attached_at: Option<Instant>,
     last_frame_at: Option<Instant>,
     last_poll_ok_at: Option<Instant>,
@@ -136,6 +179,7 @@ impl std::fmt::Debug for FramePump {
             .field("has_frame", &self.frame.is_some())
             .field("has_notice", &self.notice.is_some())
             .field("pump_running", &self.pump_running)
+            .field("screenshot_copy_inflight", &self.screenshot_copy_inflight)
             .finish_non_exhaustive()
     }
 }
@@ -151,6 +195,7 @@ impl Default for FramePump {
             placement: MonitorPlacement::Docked,
             float: None,
             pump_running: false,
+            screenshot_copy_inflight: false,
             attached_at: None,
             last_frame_at: None,
             last_poll_ok_at: None,
@@ -303,6 +348,8 @@ pub struct FloatWindow {
 pub struct FloatMonitor {
     frame: Option<Arc<RenderImage>>,
     notice: Option<MonitorNotice>,
+    feedback: Option<(String, bool)>,
+    feedback_seq: u64,
     p: &'static Palette,
     topmost: bool,
     workbench: WeakEntity<Workbench>,
@@ -314,6 +361,7 @@ impl std::fmt::Debug for FloatMonitor {
             .field("topmost", &self.topmost)
             .field("has_frame", &self.frame.is_some())
             .field("has_notice", &self.notice.is_some())
+            .field("has_feedback", &self.feedback.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -330,6 +378,8 @@ impl FloatMonitor {
         Self {
             frame,
             notice,
+            feedback: None,
+            feedback_seq: 0,
             p,
             topmost,
             workbench,
@@ -362,6 +412,32 @@ impl FloatMonitor {
     #[must_use]
     pub(crate) fn palette(&self) -> &'static Palette {
         self.p
+    }
+
+    fn show_feedback(&mut self, text: String, is_error: bool, cx: &mut Context<Self>) {
+        self.feedback_seq = self.feedback_seq.wrapping_add(1);
+        let seq = self.feedback_seq;
+        self.feedback = Some((text, is_error));
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.feedback_seq == seq {
+                    this.feedback = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn capture_screenshot(&self, cx: &mut Context<Self>) {
+        if let Some(wb) = self.workbench.upgrade() {
+            wb.update(cx, |this, cx| {
+                this.copy_monitor_screenshot(None, cx);
+                cx.notify();
+            });
+        }
     }
 
     fn toggle_topmost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -400,7 +476,7 @@ const CONTROL_MARGIN: f32 = 10.;
 const CONTROL_PAD: f32 = 3.;
 const CONTROL_BUTTON: f32 = 26.;
 const CONTROL_GAP: f32 = 2.;
-const CONTROL_COUNT: f32 = 4.;
+const CONTROL_COUNT: f32 = 5.;
 
 fn float_icon_button(
     id: &'static str,
@@ -469,6 +545,10 @@ impl Render for FloatMonitor {
             .border_color(p.border)
             .opacity(0.0)
             .group_hover("float-monitor", |style| style.opacity(1.0))
+            .child(
+                float_icon_button("float-screenshot", "camera", false, p)
+                    .on_click(cx.listener(|this, _, _, cx| this.capture_screenshot(cx))),
+            )
             .child(
                 float_icon_button("float-topmost", "pin", self.topmost, p)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_topmost(window, cx))),
@@ -550,6 +630,22 @@ impl Render for FloatMonitor {
             .bottom(px(DRAG_EDGE))
             .window_control_area(WindowControlArea::Drag);
 
+        let feedback_pill = self.feedback.as_ref().map(|(text, is_error)| {
+            div()
+                .absolute()
+                .top(px(CONTROL_MARGIN))
+                .left(px(CONTROL_MARGIN))
+                .px(px(8.))
+                .py(px(5.))
+                .rounded(px(6.))
+                .bg(hud_bg)
+                .border_1()
+                .border_color(p.border)
+                .text_size(px(11.))
+                .text_color(if *is_error { p.red } else { p.text })
+                .child(SharedString::from(text.clone()))
+        });
+
         let mut root = div()
             .relative()
             .size_full()
@@ -559,6 +655,9 @@ impl Render for FloatMonitor {
             .child(drag_top)
             .child(drag_body)
             .child(controls);
+        if let Some(pill) = feedback_pill {
+            root = root.child(pill);
+        }
         if let Some(status) = status {
             root = root.child(status);
         }
@@ -894,6 +993,123 @@ impl Workbench {
         cx.notify();
     }
 
+    pub(crate) fn copy_monitor_screenshot(
+        &mut self,
+        expected_key: Option<(&str, &str)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.frame_pump.screenshot_copy_inflight {
+            return;
+        }
+        if let Some((dut_id, src)) = expected_key
+            && self
+                .frame_pump
+                .key()
+                .is_none_or(|(d, s)| d != dut_id || s != src)
+        {
+            let msg = i18n::label("captureNoSignal").to_owned();
+            self.status_toast = Some(msg.clone());
+            self.show_float_feedback(msg, true, cx);
+            return;
+        }
+        let Some(frame) = self.frame_pump.frame() else {
+            let msg = i18n::label("captureNoSignal").to_owned();
+            self.status_toast = Some(msg.clone());
+            self.show_float_feedback(msg, true, cx);
+            return;
+        };
+        let frame_size = frame.size(0);
+        let (Ok(width), Ok(height)) = (
+            u32::try_from(frame_size.width.0),
+            u32::try_from(frame_size.height.0),
+        ) else {
+            let msg = i18n::label("captureNoSignal").to_owned();
+            self.status_toast = Some(msg.clone());
+            self.show_float_feedback(msg, true, cx);
+            return;
+        };
+        if width == 0 || height == 0 || frame.as_bytes(0).is_none() {
+            let msg = i18n::label("captureNoSignal").to_owned();
+            self.status_toast = Some(msg.clone());
+            self.show_float_feedback(msg, true, cx);
+            return;
+        }
+
+        self.frame_pump.screenshot_copy_inflight = true;
+        self.side_panel.screenshot_inflight = true;
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let bgra = frame
+                        .as_bytes(0)
+                        .ok_or_else(|| "screenshot frame buffer unavailable".to_owned())?;
+                    #[cfg(windows)]
+                    {
+                        let png = match encode_bgra_to_fast_png(width, height, bgra) {
+                            Ok(bytes) => Some(bytes),
+                            Err(err) => {
+                                tracing::warn!(
+                                    %err,
+                                    "failed to encode PNG for clipboard; falling back to CF_DIB"
+                                );
+                                None
+                            }
+                        };
+                        duthub_platform::clipboard::write_image_bgra(
+                            width,
+                            height,
+                            bgra,
+                            png.as_deref(),
+                        )
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        encode_bgra_to_fast_png(width, height, bgra)
+                    }
+                })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                this.frame_pump.screenshot_copy_inflight = false;
+                this.side_panel.screenshot_inflight = false;
+                #[cfg(not(windows))]
+                let result = result.map(|png_bytes| {
+                    let image = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png_bytes);
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&image));
+                });
+                match result {
+                    Ok(()) => {
+                        let msg = i18n::label("captureScreenshotCopied").to_owned();
+                        this.status_toast = Some(msg.clone());
+                        this.show_float_feedback(msg, false, cx);
+                    }
+                    Err(err) => {
+                        let msg = i18n::message("captureScreenshotCopyFailed", &[("error", &err)]);
+                        this.status_toast = Some(msg.clone());
+                        this.show_float_feedback(msg, true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn show_float_feedback(&self, text: String, is_error: bool, cx: &mut Context<Self>) {
+        if !self.float_window_live(cx) {
+            return;
+        }
+        let Some(float) = self.frame_pump.float_handle() else {
+            return;
+        };
+        let _ = float.update(cx, |view, cx| {
+            view.show_feedback(text, is_error, cx);
+        });
+    }
+
     fn float_title(&self) -> String {
         let Some((dut_id, src)) = self.frame_pump.key() else {
             return i18n::label("deviceMonitor").to_owned();
@@ -928,6 +1144,35 @@ mod tests {
         let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
         let decoded = decode_jpeg_base64(&b64).expect("decode base64 jpeg");
         assert_eq!((decoded.size(0).width.0, decoded.size(0).height.0), (2, 2));
+    }
+
+    #[test]
+    fn encode_bgra_to_fast_png_roundtrips_swapped_rgb_channels() {
+        // BGRA pixels: red (0, 0, 255, 255), green (0, 255, 0, 128),
+        // blue (255, 0, 0, 0), white (255, 255, 255, 255).
+        let bgra = [
+            0, 0, 255, 255, 0, 255, 0, 128, // top row
+            255, 0, 0, 0, 255, 255, 255, 255, // bottom row
+        ];
+        let png = encode_bgra_to_fast_png(2, 2, &bgra).expect("encode fast PNG");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let decoded = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .expect("decode fast PNG")
+            .into_rgb8();
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [0, 255, 0]);
+        assert_eq!(decoded.get_pixel(0, 1).0, [0, 0, 255]);
+        assert_eq!(decoded.get_pixel(1, 1).0, [255, 255, 255]);
+    }
+
+    #[test]
+    fn encode_bgra_to_fast_png_rejects_invalid_inputs() {
+        assert!(encode_bgra_to_fast_png(0, 2, &[]).is_err());
+        assert!(encode_bgra_to_fast_png(2, 0, &[]).is_err());
+        assert!(encode_bgra_to_fast_png(2, 2, &[0; 12]).is_err());
+        assert!(encode_bgra_to_fast_png(u32::MAX, 1, &[0; 4]).is_err());
     }
 
     #[test]
