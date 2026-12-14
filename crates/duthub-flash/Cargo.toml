@@ -10,3 +10,5 @@ workspace = true
 
 [dependencies]
 duthub-core = { path = "../duthub-core" }
+fancy-regex.workspace = true
+serde.workspace = true

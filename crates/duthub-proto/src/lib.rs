@@ -276,8 +276,6 @@ pub enum Method {
     LeaseForceTakeover,
     #[serde(rename = "lease.release_gui")]
     LeaseReleaseGui,
-    #[serde(rename = "lease.resolve_inspection")]
-    LeaseResolveInspection,
     #[serde(rename = "media.urls")]
     MediaUrls,
     #[serde(rename = "media.list_devices")]
@@ -449,6 +447,9 @@ pub enum ServerEvent {
     AgentTranscript {
         dut_id: String,
         entries: Vec<dto::TranscriptEntryDto>,
+    },
+    LeaseChanged {
+        lease: dto::LeaseStatusDto,
     },
     Lagged {
         count: u64,
@@ -673,5 +674,37 @@ mod tests {
         let debug = format!("{dto:?}");
         assert!(!debug.contains("dth-secret"), "{debug}");
         assert!(debug.contains("[REDACTED]"), "{debug}");
+    }
+
+    #[test]
+    fn lease_changed_event_roundtrips_and_defaults_optional_ops() {
+        let frame = ServerFrame::Event {
+            v: IPC_PROTO_VERSION,
+            seq: 7,
+            event: ServerEvent::LeaseChanged {
+                lease: dto::LeaseStatusDto {
+                    dut_id: "dut-1".into(),
+                    phase: "protected".into(),
+                    holder: None,
+                    session_name: None,
+                    manual_control: false,
+                    occupied_secs: None,
+                    remaining_secs: None,
+                    generation: 3,
+                    queue_len: 0,
+                    protected_op: Some("flash_update image/update.img".into()),
+                    temporary: false,
+                },
+            },
+        };
+        let wire = encode_server_frame(&frame).expect("encode lease_changed");
+        assert!(wire.contains("\"lease_changed\""), "{wire}");
+        assert_eq!(decode_server_frame(&wire).expect("decode"), frame);
+
+        let legacy_json =
+            r#"{"dutId":"dut-1","phase":"free","manualControl":false,"generation":1,"queueLen":0}"#;
+        let legacy: dto::LeaseStatusDto = serde_json::from_str(legacy_json).expect("legacy dto");
+        assert_eq!(legacy.protected_op, None);
+        assert!(!legacy.temporary);
     }
 }

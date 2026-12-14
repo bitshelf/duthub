@@ -538,7 +538,7 @@ pub fn lease_error_code(err: &LeaseError) -> &'static str {
         LeaseError::Expired => "LEASE_EXPIRED",
         LeaseError::UnknownLease => "LEASE_UNKNOWN",
         LeaseError::NotHolder => "NOT_HOLDER",
-        LeaseError::Protected { .. } | LeaseError::NeedsInspection => "DUT_PROTECTED",
+        LeaseError::Protected { .. } => "DUT_PROTECTED",
         LeaseError::Generation { .. } => "GENERATION_STALE",
         LeaseError::Unauthorized => "UNAUTHORIZED",
         LeaseError::LeaseRequired => "Missing",
@@ -708,10 +708,6 @@ mod tests {
         assert_eq!(lease_error_code(&LeaseError::NotHolder), "NOT_HOLDER");
         assert_eq!(
             lease_error_code(&LeaseError::Protected { op: "flash".into() }),
-            "DUT_PROTECTED"
-        );
-        assert_eq!(
-            lease_error_code(&LeaseError::NeedsInspection),
             "DUT_PROTECTED"
         );
         assert_eq!(

@@ -813,7 +813,7 @@ fn probe_classifies_backend_failures_without_false_offline() {
 }
 
 /// A probe is not a control action: no approval, no lease, no `[mark]`, and no
-/// DUT ends up in `NeedsInspection`.
+/// DUT lease phase changes.
 #[test]
 fn probe_has_no_control_side_effects() {
     let backend = MockRelayBackend::new(Err(DeviceError::Disconnected));

@@ -674,3 +674,342 @@ fn connection_boot_learning_panel_reflects_pending_state_and_never_blocks_ui(
         assert_ne!(toast, "");
     });
 }
+
+#[gpui_kit::test]
+fn protected_phase_suppresses_banner_and_write_toast(cx: &mut TestAppContext) {
+    let harness = open_test_workbench(cx);
+    harness.workbench.update(cx, |wb, cx| {
+        wb.duts = vec![sample_dut("dut-a", "Board Alpha")];
+        wb.conn.lease_cache.insert(
+            "dut-a".to_owned(),
+            duthub_proto::dto::LeaseStatusDto {
+                dut_id: "dut-a".to_owned(),
+                phase: "protected".to_owned(),
+                holder: Some("Agent flasher".to_owned()),
+                session_name: Some("flash".to_owned()),
+                manual_control: false,
+                occupied_secs: Some(3),
+                remaining_secs: None,
+                generation: 2,
+                queue_len: 0,
+                protected_op: Some("flash_update image/update.img".to_owned()),
+                temporary: false,
+            },
+        );
+        wb.open_dut_tab("dut-a", false);
+        wb.handle_serial_write_error(
+            "dut-a",
+            "DUT is protected while flash_update is in progress",
+            cx,
+        );
+        assert!(
+            wb.status_toast.is_none(),
+            "Protected write rejection must stay silent"
+        );
+        cx.notify();
+    });
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("terminal-protected-banner").is_none(),
+            "Protected flashing banner must not render"
+        );
+    })
+    .expect("verify protected phase stays silent");
+}
+
+#[gpui_kit::test]
+fn busy_serial_write_error_surfaces_toast(cx: &mut TestAppContext) {
+    let harness = open_test_workbench(cx);
+    harness.workbench.update(cx, |wb, cx| {
+        wb.duts = vec![sample_dut("dut-a", "Board Alpha")];
+        wb.handle_serial_write_error("dut-a", "Busy: DUT is held by Agent alpha", cx);
+        let toast = wb
+            .status_toast
+            .as_deref()
+            .expect("Busy write rejection must set status toast");
+        assert!(toast.contains("Agent alpha"), "{toast}");
+    });
+}
+
+#[gpui_kit::test]
+fn connection_flash_panel_buttons_follow_preset_commands(cx: &mut TestAppContext) {
+    let harness = open_test_workbench(cx);
+    harness.workbench.update(cx, |wb, cx| {
+        let mut dut = sample_dut("dut-a", "Board Alpha");
+        dut.flash.preset_id = Some("preset-list-only".to_owned());
+        dut.flash.executable = "custom_flash".to_owned();
+        wb.duts = vec![dut.clone()];
+        wb.selected_dut_id = Some("dut-a".to_owned());
+        wb.settings.flash_tools = vec![duthub_core::model::FlashToolPreset {
+            id: "preset-list-only".to_owned(),
+            name: "custom_flash".to_owned(),
+            executable: "custom_flash".to_owned(),
+            test_args: String::new(),
+            list_args: "ls".to_owned(),
+            reboot_args: String::new(),
+            flash_args: "write {image}".to_owned(),
+            target_select_args: "-s {target}".to_owned(),
+            list_parser: duthub_core::model::FlashListParser::default(),
+            no_device_markers: Vec::new(),
+        }];
+        wb.conn.open = true;
+        wb.conn.editing_dut = Some(dut);
+        cx.notify();
+    });
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("flash-list-btn").is_some());
+        assert!(window.try_find("flash-test-btn").is_none());
+        assert!(window.try_find("flash-reboot-btn").is_none());
+    })
+    .expect("verify flash panel buttons match preset config");
+}
+
+#[gpui_kit::test]
+fn connection_lease_action_hides_takeover_and_temporary_release(cx: &mut TestAppContext) {
+    let harness = open_test_workbench(cx);
+    let dut = sample_dut("dut-a", "Board Alpha");
+
+    // 1) Agent holds lease: no takeover button shown.
+    harness.workbench.update(cx, |wb, cx| {
+        wb.duts = vec![dut.clone()];
+        wb.selected_dut_id = Some("dut-a".to_owned());
+        wb.conn.open = true;
+        wb.conn.editing_dut = Some(dut.clone());
+        wb.manual_control = false;
+        wb.conn.lease_cache.insert(
+            "dut-a".to_owned(),
+            duthub_proto::dto::LeaseStatusDto {
+                dut_id: "dut-a".to_owned(),
+                phase: "held".to_owned(),
+                holder: Some("Agent alpha".to_owned()),
+                session_name: Some("alpha".to_owned()),
+                manual_control: false,
+                occupied_secs: Some(5),
+                remaining_secs: Some(115),
+                generation: 1,
+                queue_len: 0,
+                protected_op: None,
+                temporary: false,
+            },
+        );
+        cx.notify();
+    });
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("connection-lease-action").is_none(),
+            "connection footer must not render a stealth takeover button for Agent leases"
+        );
+    })
+    .expect("verify no takeover button when Agent holds lease");
+
+    // 2) Temporary GUI lease: no release button shown.
+    harness.workbench.update(cx, |wb, cx| {
+        wb.conn.lease_cache.insert(
+            "dut-a".to_owned(),
+            duthub_proto::dto::LeaseStatusDto {
+                dut_id: "dut-a".to_owned(),
+                phase: "held".to_owned(),
+                holder: Some("GUI（人类在场）".to_owned()),
+                session_name: None,
+                manual_control: false,
+                occupied_secs: Some(1),
+                remaining_secs: Some(119),
+                generation: 2,
+                queue_len: 0,
+                protected_op: None,
+                temporary: true,
+            },
+        );
+        cx.notify();
+    });
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("connection-lease-action").is_none(),
+            "connection footer must not render release button for temporary GUI leases"
+        );
+    })
+    .expect("verify no release button for temporary GUI lease");
+
+    // 3) Manual control active: shows leaseActionReleaseManual.
+    harness.workbench.update(cx, |wb, cx| {
+        wb.manual_control = true;
+        wb.conn.lease_cache.insert(
+            "dut-a".to_owned(),
+            duthub_proto::dto::LeaseStatusDto {
+                dut_id: "dut-a".to_owned(),
+                phase: "held".to_owned(),
+                holder: Some("GUI（人类在场）".to_owned()),
+                session_name: None,
+                manual_control: true,
+                occupied_secs: Some(3),
+                remaining_secs: None,
+                generation: 3,
+                queue_len: 0,
+                protected_op: None,
+                temporary: false,
+            },
+        );
+        cx.notify();
+    });
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let action = window.find("connection-lease-action");
+        assert!(action.visible());
+        assert_eq!(
+            action.label(),
+            Some(crate::i18n::label("leaseActionReleaseManual"))
+        );
+    })
+    .expect("verify release manual control button");
+
+    // 4) Persistent non-temporary GUI lease without manual control: shows leaseActionRelease.
+    harness.workbench.update(cx, |wb, cx| {
+        wb.manual_control = false;
+        wb.conn.lease_cache.insert(
+            "dut-a".to_owned(),
+            duthub_proto::dto::LeaseStatusDto {
+                dut_id: "dut-a".to_owned(),
+                phase: "held".to_owned(),
+                holder: Some("GUI（人类在场）".to_owned()),
+                session_name: None,
+                manual_control: false,
+                occupied_secs: Some(4),
+                remaining_secs: Some(116),
+                generation: 4,
+                queue_len: 0,
+                protected_op: None,
+                temporary: false,
+            },
+        );
+        cx.notify();
+    });
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let action = window.find("connection-lease-action");
+        assert!(action.visible());
+        assert_eq!(
+            action.label(),
+            Some(crate::i18n::label("leaseActionRelease"))
+        );
+    })
+    .expect("verify release persistent GUI lease button");
+}
+
+#[gpui_kit::test]
+fn agent_notice_dialog_shows_release_actions_only_for_non_temporary_holds(cx: &mut TestAppContext) {
+    let harness = open_test_workbench(cx);
+
+    let agent_notice = |id: u64| AlertItem {
+        id,
+        text: AlertText::raw("Agent notice", "Agent blocked by operator control"),
+        source: AlertSource::AgentNotice,
+        level: AlertLevel::Info,
+        at: id,
+        dut_id: "dut-a".to_owned(),
+        repeat: 0,
+    };
+
+    // 1) Manual control active: shows alert-release-manual.
+    harness.workbench.update(cx, |wb, cx| {
+        wb.duts = vec![sample_dut("dut-a", "Board Alpha")];
+        wb.manual_control = true;
+        wb.conn.lease_cache.insert(
+            "dut-a".to_owned(),
+            duthub_proto::dto::LeaseStatusDto {
+                dut_id: "dut-a".to_owned(),
+                phase: "held".to_owned(),
+                holder: Some("GUI（人类在场）".to_owned()),
+                session_name: None,
+                manual_control: true,
+                occupied_secs: Some(2),
+                remaining_secs: None,
+                generation: 1,
+                queue_len: 0,
+                protected_op: None,
+                temporary: false,
+            },
+        );
+        wb.alerts.push(agent_notice(101));
+        cx.notify();
+    });
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        assert!(window.find("alert-release-manual").visible());
+        assert!(window.try_find("alert-release-gui").is_none());
+        assert!(window.find("alert-ack").visible());
+        window.close_dialog(cx);
+    })
+    .expect("verify AgentNotice shows release manual button");
+
+    // 2) Persistent non-temporary GUI lease (manual control off): shows alert-release-gui.
+    harness.workbench.update(cx, |wb, cx| {
+        wb.alerts.clear();
+        wb.active_alert_dialog = None;
+        wb.manual_control = false;
+        wb.conn.lease_cache.insert(
+            "dut-a".to_owned(),
+            duthub_proto::dto::LeaseStatusDto {
+                dut_id: "dut-a".to_owned(),
+                phase: "held".to_owned(),
+                holder: Some("GUI（人类在场）".to_owned()),
+                session_name: None,
+                manual_control: false,
+                occupied_secs: Some(3),
+                remaining_secs: Some(117),
+                generation: 2,
+                queue_len: 0,
+                protected_op: None,
+                temporary: false,
+            },
+        );
+        wb.alerts.push(agent_notice(102));
+        cx.notify();
+    });
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        assert!(window.try_find("alert-release-manual").is_none());
+        assert!(window.find("alert-release-gui").visible());
+        assert!(window.find("alert-ack").visible());
+        window.close_dialog(cx);
+    })
+    .expect("verify AgentNotice shows release GUI button");
+
+    // 3) Temporary GUI lease (manual control off): shows neither release button.
+    harness.workbench.update(cx, |wb, cx| {
+        wb.alerts.clear();
+        wb.active_alert_dialog = None;
+        wb.manual_control = false;
+        wb.conn.lease_cache.insert(
+            "dut-a".to_owned(),
+            duthub_proto::dto::LeaseStatusDto {
+                dut_id: "dut-a".to_owned(),
+                phase: "held".to_owned(),
+                holder: Some("GUI（人类在场）".to_owned()),
+                session_name: None,
+                manual_control: false,
+                occupied_secs: Some(1),
+                remaining_secs: Some(119),
+                generation: 3,
+                queue_len: 0,
+                protected_op: None,
+                temporary: true,
+            },
+        );
+        wb.alerts.push(agent_notice(103));
+        cx.notify();
+    });
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        assert!(window.try_find("alert-release-manual").is_none());
+        assert!(window.try_find("alert-release-gui").is_none());
+        assert!(window.find("alert-ack").visible());
+    })
+    .expect("verify AgentNotice hides release buttons for temporary GUI lease");
+}

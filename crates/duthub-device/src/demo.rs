@@ -503,7 +503,12 @@ impl SessionCtx {
         match authority.validate_ctx(&self.dut_id, ctx) {
             Ok(()) => true,
             Err(err) => {
-                let note = format!("[lease] 过期写入已拦截：{}", err.message());
+                // Keep active Protected operations (e.g. firmware flashing) silent on the terminal
+                // and skip write.deny audit noise while preserving fault-recovery diagnostics.
+                if matches!(err, duthub_core::lease::LeaseError::Protected { .. }) {
+                    return false;
+                }
+                let note = format!("[lease] stale write intercepted: {}", err.message());
                 self.emit_text(&note, ChunkStyle::Error);
                 if let Some(audit) = &self.audit {
                     audit.record(
@@ -513,7 +518,7 @@ impl SessionCtx {
                         Some(&self.dut_id),
                         AuditOutcome::Denied,
                         Some(&format!(
-                            "actor 复核拒绝 lease={} gen={}：{}",
+                            "actor recheck rejected lease={} gen={}: {}",
                             ctx.lease_id,
                             ctx.generation,
                             err.message()
@@ -1050,7 +1055,7 @@ mod tests {
             })
             .collect();
         assert!(
-            lines.iter().any(|l| l.contains("过期写入已拦截")),
+            lines.iter().any(|l| l.contains("stale write intercepted")),
             "expected stale-write interception note: {lines:?}"
         );
         assert!(

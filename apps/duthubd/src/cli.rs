@@ -174,7 +174,12 @@ async fn run_action(action: CliAction) -> ExitCode {
     match action {
         CliAction::Help => {
             println!(
-                "duthubd {}\nUsage:\n  duthubd [--daemon] [--workdir <dir>] [--idle-secs <n>] [--parent-pid <pid>]\n  duthubd --status [--workdir <dir>]\n  duthubd --stop [--workdir <dir>]\n  duthubd bridge [--workdir <dir>] [--no-autostart]",
+                "duthubd {}
+Usage:
+  duthubd [--daemon] [--workdir <dir>] [--idle-secs <n>] [--parent-pid <pid>]
+  duthubd --status [--workdir <dir>]
+  duthubd --stop [--workdir <dir>]
+  duthubd bridge [--workdir <dir>] [--no-autostart]",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
@@ -488,4 +493,10 @@ async fn wait_for_termination_signal() {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
 }

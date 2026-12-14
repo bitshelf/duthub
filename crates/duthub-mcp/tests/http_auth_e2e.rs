@@ -247,7 +247,6 @@ impl McpState for RecordingState {
             duthub_core::lease::LeasePhase::Free => "free",
             duthub_core::lease::LeasePhase::Held => "held",
             duthub_core::lease::LeasePhase::Protected => "protected",
-            duthub_core::lease::LeasePhase::NeedsInspection => "needs_inspection",
         };
         Ok(ControlStatusDto {
             dut_id: s.dut_id,
@@ -261,6 +260,7 @@ impl McpState for RecordingState {
             queue_len: s.queue_len,
             protected_op: s.protected_op,
             protected_file: s.protected_file,
+            temporary: s.temporary,
         })
     }
 

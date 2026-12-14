@@ -205,6 +205,8 @@ pub enum DaemonEvent {
         bytes_received: u64,
         bytes_total: Option<u64>,
     },
+    /// Control lease or manual-takeover state changed.
+    LeaseChanged { lease: crate::ops::LeaseView },
     /// Daemon is entering graceful shutdown.
     DaemonStopping,
 }
@@ -486,6 +488,15 @@ impl DaemonCore {
 
         // Created before the services that raise alerts so they share one stream.
         let (events_tx, _) = broadcast::channel(DAEMON_EVENT_CAPACITY);
+        {
+            let tx_for_lease = events_tx.clone();
+            leases.set_change_callback(Arc::new(move |event| {
+                let lease_view =
+                    crate::ops::LeaseView::from_status(&event.status, event.manual_control);
+                let _ = tx_for_lease.send(DaemonEvent::LeaseChanged { lease: lease_view });
+                }
+            }));
+        }
         let holds = Arc::new(HoldLeaseManager::new(
             control.clone(),
             Some((alerts.clone(), events_tx.clone())),
@@ -2942,6 +2953,68 @@ mod tests {
             .start_boot_learning("dut-learn", Some(95))
             .expect_err("subsequent attempt must not be stuck in Busy");
         assert!(matches!(err2, BootLearnError::Failed(_)), "{err2:?}");
+
+        core.shutdown();
+    }
+
+    #[test]
+    fn lease_protected_emits_lease_changed_on_enter_and_exit() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_dir = tmp.path().join(".duthub");
+        std::fs::create_dir_all(&cfg_dir).expect("create config dir");
+        std::fs::write(
+            cfg_dir.join("duts.json"),
+            serde_json::to_string(&serde_json::json!({
+                "version": 1,
+                "duts": [{
+                    "id": "dut-prot",
+                    "name": "Board Protected",
+                    "serial": { "host": "local", "port": "DEMO" }
+                }]
+            }))
+            .expect("duts json"),
+        )
+        .expect("write duts");
+
+        let core = DaemonCore::start(test_options(tmp.path())).expect("start core");
+        let mut rx = core.subscribe();
+
+        let holder = duthub_core::lease::LeaseHolder::Agent {
+            agent_name: "flasher".into(),
+            credential_id: "cred-flash".into(),
+        };
+        let _grant = core.leases().acquire("dut-prot", &holder, None).unwrap();
+        core.leases()
+            .enter_protected("dut-prot", "flash_update image/update.img")
+            .unwrap();
+
+        let mut saw_protected_lease = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let DaemonEvent::LeaseChanged { lease } = ev
+                && lease.dut_id == "dut-prot"
+                && lease.phase == "protected"
+            {
+                assert_eq!(
+                    lease.protected_op.as_deref(),
+                    Some("flash_update image/update.img")
+                );
+                saw_protected_lease = true;
+            }
+        }
+        assert!(saw_protected_lease, "expected LeaseChanged(protected)");
+
+        core.leases().exit_protected("dut-prot").unwrap();
+        let mut saw_free_lease = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let DaemonEvent::LeaseChanged { lease } = ev
+                && lease.dut_id == "dut-prot"
+                && lease.phase == "free"
+            {
+                assert!(lease.protected_op.is_none());
+                saw_free_lease = true;
+            }
+        }
+        assert!(saw_free_lease, "expected LeaseChanged(free)");
 
         core.shutdown();
     }

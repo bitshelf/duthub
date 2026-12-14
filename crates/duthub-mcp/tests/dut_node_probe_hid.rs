@@ -124,6 +124,7 @@ impl McpState for NodeMockState {
             queue_len: 0,
             protected_op: None,
             protected_file: None,
+            temporary: false,
         })
     }
 

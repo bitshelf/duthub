@@ -379,20 +379,164 @@ pub struct QuickCommand {
     pub icon: String,
 }
 
-/// Settings-level flash tool preset; `testArgs` is stored as a single CLI argument string.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Tool-agnostic device list output parser and filtering rules stored per [`FlashToolPreset`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlashListParser {
+    /// Regular expression matching a single device line with optional named capture groups:
+    /// `dev_no`, `vid`, `pid`, `target` (or `location_id`), `mode`, and `serial` (or `serial_no`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub line_regex: String,
+    /// Case-insensitive mode labels treated as `Loader` mode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loader_modes: Vec<String>,
+    /// Case-insensitive mode labels treated as `Maskrom` mode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub maskrom_modes: Vec<String>,
+    /// USB `VID:PID` pairs (hex, with or without `0x`) excluded from flashing targets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_vid_pids: Vec<String>,
+    /// When `true`, `Maskrom` devices must have an empty serial number to be considered flashable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub maskrom_requires_empty_serial: bool,
+}
+
+impl FlashListParser {
+    /// Returns `true` when no parser pattern, mode keywords, or filter rules are configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.line_regex.trim().is_empty()
+            && self.loader_modes.is_empty()
+            && self.maskrom_modes.is_empty()
+            && self.exclude_vid_pids.is_empty()
+            && !self.maskrom_requires_empty_serial
+    }
+}
+
+/// Settings-level tool-agnostic flash tool preset.
+///
+/// Leaving any command argument string empty hides its corresponding action button in
+/// Connection Management and disables that action for this preset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FlashToolPreset {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
     pub name: String,
     pub executable: String,
-    #[serde(default = "default_test_args")]
+    /// Read-only probe arguments (e.g. `--help`). Empty disables/hides the Test button.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub test_args: String,
+    /// Device enumeration arguments (e.g. `ld`). Empty disables/hides the List button.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub list_args: String,
+    /// Device reboot arguments (e.g. `rd`). Empty disables/hides the Reboot button.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reboot_args: String,
+    /// Firmware upgrade template (e.g. `uf {image}`). Supports `{image}`, `{target}`, `{targetArgs}`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub flash_args: String,
+    /// Device selection flag template (e.g. `-s {target}`). Applied when a target ID is resolved.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target_select_args: String,
+    /// Output parser and gadget exclusion rules for this tool's `list_args` output.
+    #[serde(default, skip_serializing_if = "FlashListParser::is_empty")]
+    pub list_parser: FlashListParser,
+    /// Case-insensitive output markers indicating a non-destructive "no device" failure.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no_device_markers: Vec<String>,
 }
 
-fn default_test_args() -> String {
-    "--help".into()
+impl FlashToolPreset {
+    /// Built-in default preset for Rockchip `upgrade_tool` (extensionless across Windows and Linux).
+    #[must_use]
+    pub fn builtin_upgrade_tool() -> Self {
+        Self {
+            id: "preset-upgrade_tool".into(),
+            name: "upgrade_tool".into(),
+            executable: "upgrade_tool".into(),
+            test_args: "--help".into(),
+            list_args: "ld".into(),
+            reboot_args: "rd".into(),
+            flash_args: "uf {image}".into(),
+            target_select_args: "-s {target}".into(),
+            list_parser: FlashListParser {
+                line_regex: r"(?i)DevNo=(?P<dev_no>\d+)\s+Vid=0x(?P<vid>[0-9a-f]+),Pid=0x(?P<pid>[0-9a-f]+),LocationID=(?P<target>[0-9a-f]+)\s+Mode=(?P<mode>\S+)(?:\s+SerialNo=(?P<serial>\S*))?".into(),
+                loader_modes: vec!["loader".into()],
+                maskrom_modes: vec!["maskrom".into()],
+                exclude_vid_pids: vec!["2207:5000".into()],
+                maskrom_requires_empty_serial: true,
+            },
+            no_device_markers: vec![
+                "no found any rockusb device".into(),
+                "not found any rockusb device".into(),
+                "did not find any rockusb device".into(),
+                "no found specific rockusb device".into(),
+                "no rockusb device".into(),
+                "list of rockusb connected(0)".into(),
+                "cannot find any rockusb".into(),
+            ],
+        }
+    }
+
+    #[must_use]
+    pub fn has_test(&self) -> bool {
+        !self.test_args.trim().is_empty()
+    }
+
+    #[must_use]
+    pub fn has_list(&self) -> bool {
+        !self.list_args.trim().is_empty()
+    }
+
+    #[must_use]
+    pub fn has_reboot(&self) -> bool {
+        !self.reboot_args.trim().is_empty()
+    }
+
+    #[must_use]
+    pub fn has_flash(&self) -> bool {
+        !self.flash_args.trim().is_empty()
+    }
+
+    #[must_use]
+    pub fn has_extended_fields(&self) -> bool {
+        self.has_list()
+            || self.has_reboot()
+            || self.has_flash()
+            || !self.target_select_args.trim().is_empty()
+            || !self.list_parser.is_empty()
+            || !self.no_device_markers.is_empty()
+    }
+
+    /// Returns `true` when this preset names or executes `upgrade_tool`.
+    #[must_use]
+    pub fn is_upgrade_tool_like(&self) -> bool {
+        let exe_stem = std::path::Path::new(self.executable.trim())
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let name = self.name.trim().to_ascii_lowercase();
+        exe_stem == "upgrade_tool"
+            || exe_stem.contains("upgrade_tool")
+            || name.contains("upgrade_tool")
+    }
+
+    /// Populate extended `upgrade_tool` command and parser defaults on legacy presets that
+    /// predate those fields, without touching any preset that already has extended config.
+    pub fn hydrate_legacy_upgrade_tool_defaults(&mut self) {
+        if !self.is_upgrade_tool_like() || self.has_extended_fields() {
+            return;
+        }
+        let defaults = Self::builtin_upgrade_tool();
+        self.list_args = defaults.list_args;
+        self.reboot_args = defaults.reboot_args;
+        self.flash_args = defaults.flash_args;
+        self.target_select_args = defaults.target_select_args;
+        self.list_parser = defaults.list_parser;
+        self.no_device_markers = defaults.no_device_markers;
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1293,6 +1437,70 @@ mod tests {
         let preset: FlashToolPreset = serde_json::from_str(raw).unwrap();
         assert_eq!(preset.id, "");
         assert_eq!(preset.test_args, "--help");
+        assert!(!preset.has_extended_fields());
+
+        // Intentionally empty `testArgs` stays empty after round-trip.
+        let custom = FlashToolPreset {
+            id: "preset-custom".into(),
+            name: "custom".into(),
+            executable: "custom_flash".into(),
+            test_args: String::new(),
+            list_args: "ls".into(),
+            reboot_args: String::new(),
+            flash_args: "write {image}".into(),
+            target_select_args: "-d {target}".into(),
+            list_parser: FlashListParser::default(),
+            no_device_markers: Vec::new(),
+        };
+        let encoded = serde_json::to_value(&custom).unwrap();
+        assert!(encoded.get("testArgs").is_none());
+        assert!(encoded.get("rebootArgs").is_none());
+        let decoded: FlashToolPreset = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, custom);
+        assert!(!decoded.has_test());
+        assert!(decoded.has_list());
+        assert!(!decoded.has_reboot());
+        assert!(decoded.has_flash());
+    }
+
+    #[test]
+    fn legacy_upgrade_tool_hydration_preserves_custom_presets() {
+        let mut legacy = FlashToolPreset {
+            id: "preset-upgrade_tool".into(),
+            name: "upgrade_tool".into(),
+            executable: "upgrade_tool".into(),
+            test_args: "--version".into(),
+            list_args: String::new(),
+            reboot_args: String::new(),
+            flash_args: String::new(),
+            target_select_args: String::new(),
+            list_parser: FlashListParser::default(),
+            no_device_markers: Vec::new(),
+        };
+        legacy.hydrate_legacy_upgrade_tool_defaults();
+        assert_eq!(legacy.test_args, "--version");
+        assert_eq!(legacy.list_args, "ld");
+        assert_eq!(legacy.reboot_args, "rd");
+        assert_eq!(legacy.flash_args, "uf {image}");
+        assert_eq!(legacy.target_select_args, "-s {target}");
+        assert!(!legacy.list_parser.is_empty());
+
+        // Preset that already specifies `list_args` is left untouched (even with empty `reboot_args`).
+        let mut customized = FlashToolPreset {
+            id: "preset-ut-custom".into(),
+            name: "upgrade_tool custom".into(),
+            executable: "upgrade_tool".into(),
+            test_args: String::new(),
+            list_args: "ld".into(),
+            reboot_args: String::new(),
+            flash_args: "uf {image}".into(),
+            target_select_args: String::new(),
+            list_parser: FlashListParser::default(),
+            no_device_markers: Vec::new(),
+        };
+        customized.hydrate_legacy_upgrade_tool_defaults();
+        assert_eq!(customized.reboot_args, "");
+        assert_eq!(customized.target_select_args, "");
     }
 
     #[test]

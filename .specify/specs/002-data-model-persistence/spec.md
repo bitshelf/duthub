@@ -78,6 +78,7 @@ Verified in `crates/duthub-core/src/store.rs:18-169`:
 - **FR-002**: Directory creation inside `.duthub/` and agent directories MUST reject symlinks and junctions via `cap_std` (`ensure_plain_child_dir`) `[crates/duthub-core/src/store.rs:177-197]`.
 - **FR-003**: Relay board `driver` IDs MUST resolve through `RelayDriverKind::from_id` (`""`, `"ch340"`, `"usb-serial-relay"` -> `Ch340`; unknown IDs rejected) `[crates/duthub-core/src/model.rs:789-822]`.
 - **FR-004**: Persisted JSON keys MUST stay `camelCase` with `skip_serializing_if` omitting default optional sections to keep v1 example roundtrips lossless.
+- **FR-005**: `FlashToolPreset` stores tool-agnostic command templates (`testArgs`, `listArgs`, `rebootArgs`, `flashArgs`, `targetSelectArgs`), `listParser` (`lineRegex`, `loaderModes`, `maskromModes`, `excludeVidPids`, `maskromRequiresEmptySerial`), and `noDeviceMarkers`. Leaving any command string empty hides its button in Connection Management and disables that action. `load_settings` hydrates legacy `upgrade_tool` presets lacking extended fields without altering custom presets.
 
 ## Error & Failure Semantics
 

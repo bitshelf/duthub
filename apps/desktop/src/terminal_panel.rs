@@ -583,6 +583,8 @@ impl Workbench {
             )
     }
 
+    }
+
     pub(crate) fn render_garble_banner(
         dut_id: &str,
         stats: &GarbledStats,
@@ -862,6 +864,8 @@ impl Workbench {
             .min_h(px(0.0))
             .w_full()
             .bg(p.term);
+            root = root.child(bar);
+        }
         if let Some(bar) = garble_bar {
             root = root.child(bar);
         }
@@ -1065,7 +1069,13 @@ impl Workbench {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(ref dut_id) = target_dut {
                                     this.scroll_terminal_on_input();
-                                    let _ = this.core.session_write_line(dut_id, &value);
+                                    if let Err(err) = this.core.session_write_line(dut_id, &value) {
+                                        this.handle_serial_write_error(
+                                            dut_id,
+                                            &err.to_string(),
+                                            cx,
+                                        );
+                                    }
                                 }
                                 cx.notify();
                             }))

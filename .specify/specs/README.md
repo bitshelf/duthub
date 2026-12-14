@@ -12,7 +12,7 @@ Migrated from the legacy `docs/` Markdown files and verified against HEAD source
 | `002` | [`002-data-model-persistence/`](./002-data-model-persistence/spec.md) | `docs/DATA_MODEL.md` + `docs/examples/*.json` | `.duthub/` workspace layout, config file ownership & `baseRevision`, `tools.capture`, `DutNode` aggregation/recipes, camelCase persistence schema |
 | `003` | [`003-ipc-mcp-contract/`](./003-ipc-mcp-contract/spec.md) | `docs/API_CONTRACT.md` (+ open items from local `MCP_TEST_REPORT.md`) | `IPC_PROTO_VERSION = 1` NDJSON protocol (`MAX_FRAME_BYTES = 8 MiB`), all `Method` families, MCP Streamable HTTP tools, HTTP transfer/workspace routes, `.mcp.json` LAN IP resolution |
 | `004` | [`004-security-sandbox/`](./004-security-sandbox/spec.md) | `docs/SECURITY.md` | Zero-TCP daemon IPC, named pipe/UDS auth, SSH TOFU & `zeroize` secrets, MCP Bearer/grants/leases/manual takeover, `#![forbid(unsafe_code)]`, `mxc-sdk` OS sandboxing |
-| `005` | [`005-flash-preflight-inspection-recovery/`](./005-flash-preflight-inspection-recovery/spec.md) | Bug feedback RCA | `flash_update` RockUSB preflight, non-destructive failure classification, real-time `lease_changed` + `AlertCode::NeedsInspection`, UI/TUI/CLI recovery, non-silent serial write denials |
+| `005` | [`005-flash-preflight-inspection-recovery/`](./005-flash-preflight-inspection-recovery/spec.md) | Bug feedback RCA (superseded) | `flash_list` preflight, `Protected` flash mutual exclusion with clean `Protected -> Free` exit (`NeedsInspection` and heuristic flash failure classification removed), real-time `lease_changed` push, and non-silent serial write denials |
 
 ## Governance & Tooling Roles
 

@@ -7,7 +7,7 @@
 //! - the only traffic it generates is a read-only single-channel STATUS probe
 //!   ([`RelayBoardProbe`]);
 //! - it never takes a control lease, never writes `[mark]` lines and never
-//!   moves a DUT serial session into `NeedsInspection` (AGENTS.md pit #40);
+//!   acquires or modifies a DUT serial session lease;
 //! - the probe implementation ([`crate::control::ControlRelayProbe`]) reuses
 //!   the existing relay write gate, so a press-and-hold test is simply skipped
 //!   (`Gated`) instead of queueing behind it. That gate is one

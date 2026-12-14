@@ -2405,6 +2405,8 @@ name = "duthub-flash"
 version = "0.2.0"
 dependencies = [
  "duthub-core",
+ "fancy-regex",
+ "serde",
 ]
 
 [[package]]
@@ -2470,6 +2472,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "duthub-core",
+ "duthub-flash",
  "fancy-regex",
  "flate2",
  "futures",

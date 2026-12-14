@@ -258,7 +258,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 
 fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
     let w = area.width.min(62);
-    let h = area.height.min(13);
+    let h = area.height.min(12);
     let popup = Rect {
         x: area.x + (area.width.saturating_sub(w)) / 2,
         y: area.y + (area.height.saturating_sub(h)) / 2,

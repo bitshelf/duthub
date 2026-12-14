@@ -748,7 +748,7 @@ pub fn alerts_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Wor
     header.render(w, Some(rows), p, cx)
 }
 
-/// Optional lease takeover / release / inspection recovery button in the connection footer.
+/// Optional lease release button in the connection footer.
 pub fn connection_lease_action(
     w: &Workbench,
     p: &'static Palette,
@@ -756,30 +756,33 @@ pub fn connection_lease_action(
 ) -> Option<Button> {
     let dut_id = w.selected_dut_view()?.id.clone();
     let lease = w.conn.lease_cache.get(&dut_id)?;
-    let held_by_gui = lease
-        .holder
-        .as_deref()
-        .is_some_and(|holder| holder.starts_with("GUI"));
+    let held_by_gui = !lease.temporary
+        && lease
+            .holder
+            .as_deref()
+            .is_some_and(|holder| holder.starts_with("GUI"));
     let label = match lease.phase.as_str() {
-        "needs_inspection" => i18n::label("leaseActionRecover"),
+        _ if lease.manual_control => i18n::label("leaseActionReleaseManual"),
         "held" if held_by_gui => i18n::label("leaseActionRelease"),
-        "held" => i18n::label("leaseActionTakeover"),
         _ => return None,
     };
-    let phase = lease.phase.clone();
+    let manual_control = lease.manual_control;
     Some(
         btn("connection-lease-action", label, BtnVariant::Tiny, p).on_click(cx.listener(
             move |this, _, _, cx| {
-                match phase.as_str() {
-                    "needs_inspection" => {
-                        let _ = this.core.lease_resolve_inspection(&dut_id, true);
+                if manual_control {
+                    match this.core.lease_set_manual_control(false) {
+                        Ok(()) => {
+                            this.manual_control = false;
+                            this.status_toast =
+                                Some(i18n::label("manualControlReleased").to_owned());
+                        }
+                        Err(err) => {
+                            this.status_toast = Some(err.to_string());
+                        }
                     }
-                    "held" if held_by_gui => {
-                        let _ = this.core.lease_release_gui(&dut_id);
-                    }
-                    _ => {
-                        let _ = this.core.lease_force_takeover(&dut_id);
-                    }
+                } else {
+                    let _ = this.core.lease_release_gui(&dut_id);
                 }
                 this.refresh_connection_runtime_info(&dut_id, cx);
                 cx.notify();

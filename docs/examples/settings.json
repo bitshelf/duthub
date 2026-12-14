@@ -31,9 +31,30 @@
   ],
   "flashTools": [
     {
+      "id": "preset-upgrade_tool",
       "name": "upgrade_tool",
       "executable": "upgrade_tool",
-      "testArgs": "--help"
+      "testArgs": "--help",
+      "listArgs": "ld",
+      "rebootArgs": "rd",
+      "flashArgs": "uf {image}",
+      "targetSelectArgs": "-s {target}",
+      "listParser": {
+        "lineRegex": "(?i)DevNo=(?P<dev_no>\\d+)\\s+Vid=0x(?P<vid>[0-9a-f]+),Pid=0x(?P<pid>[0-9a-f]+),LocationID=(?P<target>[0-9a-f]+)\\s+Mode=(?P<mode>\\S+)(?:\\s+SerialNo=(?P<serial>\\S*))?",
+        "loaderModes": ["loader"],
+        "maskromModes": ["maskrom"],
+        "excludeVidPids": ["2207:5000"],
+        "maskromRequiresEmptySerial": true
+      },
+      "noDeviceMarkers": [
+        "no found any rockusb device",
+        "not found any rockusb device",
+        "did not find any rockusb device",
+        "no found specific rockusb device",
+        "no rockusb device",
+        "list of rockusb connected(0)",
+        "cannot find any rockusb"
+      ]
     }
   ],
   "agent": {},

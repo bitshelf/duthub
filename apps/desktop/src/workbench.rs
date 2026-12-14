@@ -118,6 +118,8 @@ pub struct Workbench {
     pub(crate) active_relay_holds: BTreeMap<(String, String), u8>,
     pub(crate) manual_control: bool,
     pub(crate) status_toast: Option<String>,
+    last_write_error_toast_at: Option<Instant>,
+    last_write_error_refresh: HashMap<String, Instant>,
     // Full-window Settings overlay
     pub(crate) settings_overlay: Option<SettingsPage>,
     pub(crate) settings_ui: SettingsUiState,
@@ -223,6 +225,8 @@ impl Workbench {
             active_relay_holds: BTreeMap::new(),
             manual_control: false,
             status_toast: None,
+            last_write_error_toast_at: None,
+            last_write_error_refresh: HashMap::new(),
             settings_overlay: None,
             settings_ui: SettingsUiState::default(),
             settings_search: String::new(),
@@ -448,9 +452,50 @@ impl Workbench {
                 .unwrap_or("global");
             if let Ok(lease) = self.core.lease_status(query_dut) {
                 self.manual_control = lease.manual_control;
+                if !lease.dut_id.is_empty() && lease.dut_id != "global" {
+                    self.conn.lease_cache.insert(lease.dut_id.clone(), lease);
+                }
             }
         } else {
             self.manual_control = false;
+        }
+    }
+
+    /// Surface an async or sync `session.write` rejection without blocking keystrokes.
+    pub(crate) fn handle_serial_write_error(
+        &mut self,
+        dut_id: &str,
+        err_msg: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let should_refresh = self
+            .last_write_error_refresh
+            .get(dut_id)
+            .is_none_or(|ts| ts.elapsed() >= Duration::from_secs(2));
+        if should_refresh {
+            self.last_write_error_refresh
+                .insert(dut_id.to_owned(), Instant::now());
+            self.refresh_connection_runtime_info(dut_id, cx);
+        }
+        let cached_phase = self.conn.lease_cache.get(dut_id).map(|l| l.phase.as_str());
+        // Suppress write-blocked popups during normal protected operations such as flashing.
+        if err_msg.contains("protected")
+            || err_msg.contains("Protected")
+            || cached_phase == Some("protected")
+        {
+            return;
+        }
+        let should_toast = self
+            .last_write_error_toast_at
+            .is_none_or(|ts| ts.elapsed() >= Duration::from_secs(2));
+        if should_toast {
+            self.last_write_error_toast_at = Some(Instant::now());
+            let msg = if err_msg.contains("held by") || err_msg.contains("Busy") {
+                i18n::message("serialWriteBlockedBusy", &[("detail", err_msg)])
+            } else {
+                err_msg.to_owned()
+            };
+            self.status_toast = Some(msg);
         }
     }
 
@@ -461,6 +506,7 @@ impl Workbench {
         let core = self.core.clone();
         let generation = self.target_generation;
         let selected_dut = self.selected_dut_id.clone();
+        let dut_ids: Vec<String> = self.duts.iter().map(|d| d.id.clone()).collect();
         cx.spawn(async move |weak, cx| {
             let loaded = cx
                 .background_executor()
@@ -473,6 +519,10 @@ impl Workbench {
                         .as_deref()
                         .and_then(|dut| core.agent_transcript(dut).ok());
                     let tools_status = core.tools_status().ok();
+                    let leases: Vec<_> = dut_ids
+                        .into_iter()
+                        .filter_map(|id| core.lease_status(&id).ok())
+                        .collect();
                     (
                         ports,
                         mcp_status,
@@ -480,51 +530,56 @@ impl Workbench {
                         agent_sessions,
                         agent_transcript,
                         tools_status,
+                        leases,
                     )
                 })
                 .await;
-            let _ =
-                weak.update(cx, |this, cx| {
-                    if this.quitting || this.target_generation != generation {
-                        return;
-                    }
-                    let (
-                        ports,
-                        mcp_status,
-                        mcp_export,
-                        agent_sessions,
-                        agent_transcript,
-                        tools_status,
-                    ) = loaded;
-                    if let Some(ports) = ports {
-                        this.ports = ports;
-                    }
-                    if mcp_status.is_some() {
-                        this.mcp_status = mcp_status;
-                    }
-                    if mcp_export.is_some() {
-                        this.mcp_export = mcp_export;
-                    }
-                    if !this
-                        .settings
-                        .agent_access
-                        .agents
-                        .iter()
-                        .any(|cred| this.settings.agent_access.is_generic_credential(cred))
-                    {
-                        this.refresh_config();
-                    }
-                    if let Some(list) = agent_sessions {
-                        this.agent_sessions = list;
-                    }
-                    if let Some(entries) = agent_transcript {
-                        this.agent_transcript = entries;
-                    }
-                    if let Some(tools) = tools_status {
-                        this.tools_status = tools;
-                    }
-                    cx.notify();
-                });
+            let _ = weak.update(cx, |this, cx| {
+                if this.quitting || this.target_generation != generation {
+                    return;
+                }
+                let (
+                    ports,
+                    mcp_status,
+                    mcp_export,
+                    agent_sessions,
+                    agent_transcript,
+                    tools_status,
+                    leases,
+                ) = loaded;
+                if let Some(ports) = ports {
+                    this.ports = ports;
+                }
+                if mcp_status.is_some() {
+                    this.mcp_status = mcp_status;
+                }
+                if mcp_export.is_some() {
+                    this.mcp_export = mcp_export;
+                }
+                if !this
+                    .settings
+                    .agent_access
+                    .agents
+                    .iter()
+                    .any(|cred| this.settings.agent_access.is_generic_credential(cred))
+                {
+                    this.refresh_config();
+                }
+                if let Some(list) = agent_sessions {
+                    this.agent_sessions = list;
+                }
+                if let Some(entries) = agent_transcript {
+                    this.agent_transcript = entries;
+                }
+                if let Some(tools) = tools_status {
+                    this.tools_status = tools;
+                }
+                for lease in leases {
+                    this.manual_control = lease.manual_control;
+                    this.conn.lease_cache.insert(lease.dut_id.clone(), lease);
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -865,6 +920,13 @@ impl Workbench {
                         changed = true;
                         pending_usb_shell = Some((dut_id, screen));
                     }
+                    Ok(ServerEvent::LeaseChanged { lease }) => {
+                        changed = true;
+                        self.manual_control = lease.manual_control;
+                        if !lease.dut_id.is_empty() {
+                            self.conn.lease_cache.insert(lease.dut_id.clone(), lease);
+                        }
+                    }
                     Ok(ServerEvent::DaemonStopping) => {
                         changed = true;
                         self.core.mark_stale("daemon stopping");
@@ -897,6 +959,11 @@ impl Workbench {
             && self.side_panel.dut_id.as_deref() == Some(dut_id.as_str())
         {
             self.apply_usb_shell_screen(screen, false);
+        }
+
+        if let Some((dut_id, err_msg)) = self.core.take_serial_write_error() {
+            self.handle_serial_write_error(&dut_id, &err_msg, cx);
+            changed = true;
         }
 
         // Trigger taskbar flash, tray icon shake, and balloon notifications for new alerts.
@@ -1407,6 +1474,12 @@ impl Workbench {
             self.refresh_screen_for(dut_id);
         }
         self.refresh_node_summary();
+        if self.is_live()
+            && let Ok(lease) = self.core.lease_status(dut_id)
+        {
+            self.manual_control = lease.manual_control;
+            self.conn.lease_cache.insert(lease.dut_id.clone(), lease);
+        }
     }
 
     fn close_dut_tab(&mut self, dut_id: &str) {
@@ -3247,7 +3320,20 @@ impl Workbench {
         window.open_dialog(cx, move |dialog, _window, cx| {
             let body = view.update(cx, |this, cx| {
                 let p = this.palette();
-                Self::render_alert_dialog_body(&item, this.lang, p, cx)
+                let manual_control_active = this.manual_control;
+                let dut_gui_held = this.conn.lease_cache.get(&item.dut_id).is_some_and(|l| {
+                    l.phase == "held"
+                        && !l.temporary
+                        && l.holder.as_deref().is_some_and(|h| h.starts_with("GUI"))
+                });
+                Self::render_alert_dialog_body(
+                    &item,
+                    manual_control_active,
+                    dut_gui_held,
+                    this.lang,
+                    p,
+                    cx,
+                )
             });
             dialog
                 .w(px(440.))
@@ -3260,6 +3346,8 @@ impl Workbench {
 
     fn render_alert_dialog_body(
         item: &AlertItem,
+        manual_control_active: bool,
+        dut_gui_held: bool,
         lang: Lang,
         p: &'static Palette,
         cx: &mut Context<Self>,
@@ -3276,6 +3364,7 @@ impl Workbench {
                     AlertSource::Media => "eye",
                     AlertSource::UsbDebug => "usb",
                     AlertSource::DutDirectory => "folder",
+                    AlertSource::Flash => "shield",
                     _ => "alert",
                 };
                 let tone = match item.level {
@@ -3383,15 +3472,20 @@ impl Workbench {
                 cx.notify();
             }));
 
-        // A folder-ownership alert waits for a decision, so it offers the
-        // takeover in place of the plain acknowledgement.
+        // A folder-ownership alert waits for an explicit decision.
         let needs_decision = source == AlertSource::DutDirectory;
+        let show_release_manual = source == AlertSource::AgentNotice && manual_control_active;
+        let show_release_gui =
+            source == AlertSource::AgentNotice && !manual_control_active && dut_gui_held;
+        let dismiss_primary = !needs_decision && !show_release_manual && !show_release_gui;
         let takeover_dut = dut_id.clone();
-        let dismiss_btn = button("alert-ack", !needs_decision)
-            .when(!needs_decision, |btn| {
+        let release_manual_dut = dut_id.clone();
+        let release_gui_dut = dut_id.clone();
+        let dismiss_btn = button("alert-ack", dismiss_primary)
+            .when(dismiss_primary, |btn| {
                 btn.child(icon("check").size(px(15.)).text_color(p.accent_contrast))
             })
-            .child(i18n::label(if needs_decision {
+            .child(i18n::label(if source == AlertSource::DutDirectory {
                 "dutDirDecideLater"
             } else {
                 "acknowledgeAlert"
@@ -3401,6 +3495,44 @@ impl Workbench {
                 this.ack_alert(&dut_id, source);
                 this.active_alert_dialog = None;
                 window.close_dialog(cx);
+                cx.notify();
+            }));
+
+        let release_manual_btn = button("alert-release-manual", true)
+            .child(i18n::label("leaseActionReleaseManual"))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                match this.core.lease_set_manual_control(false) {
+                    Ok(()) => {
+                        this.manual_control = false;
+                        this.status_toast = Some(i18n::label("manualControlReleased").to_owned());
+                        let _ = this.core.alert_ack_id(alert_id);
+                        this.ack_alert(&release_manual_dut, source);
+                        this.active_alert_dialog = None;
+                        window.close_dialog(cx);
+                        this.refresh_connection_runtime_info(&release_manual_dut, cx);
+                    }
+                    Err(err) => {
+                        this.status_toast = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            }));
+
+        let release_gui_btn = button("alert-release-gui", true)
+            .child(i18n::label("leaseActionRelease"))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                match this.core.lease_release_gui(&release_gui_dut) {
+                    Ok(()) => {
+                        this.refresh_connection_runtime_info(&release_gui_dut, cx);
+                        let _ = this.core.alert_ack_id(alert_id);
+                        this.ack_alert(&release_gui_dut, source);
+                        this.active_alert_dialog = None;
+                        window.close_dialog(cx);
+                    }
+                    Err(err) => {
+                        this.status_toast = Some(err.to_string());
+                    }
+                }
                 cx.notify();
             }));
 
@@ -3450,7 +3582,13 @@ impl Workbench {
             .border_color(p.line)
             .child(mute_btn)
             .child(dismiss_btn)
-            .when(needs_decision, |footer| footer.child(takeover_btn));
+            .when(source == AlertSource::DutDirectory, |footer| {
+                footer.child(takeover_btn)
+            })
+            .when(show_release_manual, |footer| {
+                footer.child(release_manual_btn)
+            })
+            .when(show_release_gui, |footer| footer.child(release_gui_btn));
 
         let detail_block = show_detail.then(|| {
             div()

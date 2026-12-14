@@ -205,6 +205,50 @@ impl Drop for HoldLeaseGuard<'_> {
     }
 }
 
+struct TempControlLeaseGuard<'a> {
+    service: &'a ControlService,
+    dut_id: &'a str,
+    admission: Option<ControlAdmission>,
+    action_name: &'static str,
+    ok: bool,
+}
+
+impl<'a> TempControlLeaseGuard<'a> {
+    fn new(
+        service: &'a ControlService,
+        dut_id: &'a str,
+        admission: ControlAdmission,
+        action_name: &'static str,
+    ) -> Self {
+        Self {
+            service,
+            dut_id,
+            admission: Some(admission),
+            action_name,
+            ok: false,
+        }
+    }
+
+    fn set_ok(&mut self, ok: bool) {
+        self.ok = ok;
+    }
+
+    fn into_admission(mut self) -> ControlAdmission {
+        self.admission
+            .take()
+            .expect("temporary control lease guard still owns admission")
+    }
+}
+
+impl Drop for TempControlLeaseGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(admission) = self.admission.take() {
+            self.service
+                .finish_control(self.dut_id, &admission, self.action_name, self.ok);
+        }
+    }
+}
+
 /// Shared device-control entry point.
 /// Registered DUT configurations keep address resolution independent of the UI.
 pub struct ControlService {
@@ -533,6 +577,10 @@ impl ControlService {
     ) -> Result<(), ControlEntryError> {
         // Resolve the physical target and capability before touching the token.
         let target = resolve_target(dut, &action)?;
+        let boot_trigger = match action {
+            ControlAction::EnterDownload { .. } => Some(resolve_boot_trigger(dut)?),
+            _ => None,
+        };
         // Check backend readiness before touching the token.
         let backend = self
             .backend
@@ -551,19 +599,18 @@ impl ControlService {
         let admission = self
             .admit_control(&dut.id, writer)
             .map_err(ControlEntryError::from)?;
+        let action_name = action.name();
+        let mut lease_guard = TempControlLeaseGuard::new(self, &dut.id, admission, action_name);
         // Consume the token once after matching the DUT, action, and parameters.
         let authorized =
             self.approval
-                .validate(approval_token, &dut.id, action.name(), &action.args_json());
+                .validate(approval_token, &dut.id, action_name, &action.args_json());
         if let Err(err) = authorized {
-            // Release the temporary lease if approval validation fails.
-            self.finish_control(&dut.id, &admission, action.name(), false);
             return Err(ControlEntryError::Approval(err));
         }
         // Dispatch only the resolved target and action.
         // Record both outcomes with segment markers.
         let label = action.mark_label();
-        let action_name = action.name();
         let is_power = matches!(
             action,
             ControlAction::Power { .. } | ControlAction::PowerCycle { .. }
@@ -572,19 +619,13 @@ impl ControlService {
             // If pre-power logging fails, block dispatch, release the lease, and audit the failure.
             // Approval was already consumed, so a retry requires a fresh token.
             if let Err(err) = self.begin_power_boundary(&dut.id, on) {
-                self.finish_control(&dut.id, &admission, action_name, false);
                 return Err(ControlEntryError::Device(err));
             }
         } else if matches!(action, ControlAction::PowerCycle { .. })
             && let Err(err) = self.begin_power_boundary(&dut.id, false)
         {
-            self.finish_control(&dut.id, &admission, action_name, false);
             return Err(ControlEntryError::Device(err));
         }
-        let boot_trigger = match action {
-            ControlAction::EnterDownload { .. } => Some(resolve_boot_trigger(dut)?),
-            _ => None,
-        };
         let outcome = self.runtime.block_on(async move {
             match action {
                 ControlAction::Power { on } => backend.power(&target, on).await,
@@ -654,7 +695,7 @@ impl ControlService {
         } else {
             self.emit_action_mark(&dut.id, label, outcome.as_ref());
         }
-        self.finish_control(&dut.id, &admission, action_name, outcome.is_ok());
+        lease_guard.set_ok(outcome.is_ok());
         outcome.map_err(ControlEntryError::from)
     }
 
@@ -689,10 +730,12 @@ impl ControlService {
     /// as a fault.
     pub fn probe_board_status(&self, node: &str, channel: u8) -> RelayProbeSample {
         if node.trim().is_empty() {
-            return RelayProbeSample::Unsupported("继电器节点（串口）未配置".into());
+            return RelayProbeSample::Unsupported(
+                "Relay serial node is not configured on this DUT".into(),
+            );
         }
         let Some(backend) = self.backend.clone() else {
-            return RelayProbeSample::Unsupported("控制后端未接线".into());
+            return RelayProbeSample::Unsupported("Control backend is not wired".into());
         };
         let Ok(_read_gate) = self.relay_gate.try_read() else {
             return RelayProbeSample::Gated("relay test in progress".into());
@@ -833,11 +876,12 @@ impl ControlService {
         let admission = self
             .admit_control(&dut.id, writer)
             .map_err(ControlEntryError::from)?;
+        let mut lease_guard =
+            TempControlLeaseGuard::new(self, &dut.id, admission, ACTION_CHANNEL_TEST);
         let authorized =
             self.approval
                 .validate(approval_token, &dut.id, ACTION_CHANNEL_TEST, &args_json);
         if let Err(err) = authorized {
-            self.finish_control(&dut.id, &admission, ACTION_CHANNEL_TEST, false);
             return Err(ControlEntryError::Approval(err));
         }
         let outcome = self
@@ -846,7 +890,7 @@ impl ControlService {
         // Record the result of the ON, status, and OFF sequence as a segment marker.
         let label = format!("继电器 relay_test CH{channel}");
         self.emit_action_mark(&dut.id, &label, outcome.as_ref());
-        self.finish_control(&dut.id, &admission, ACTION_CHANNEL_TEST, outcome.is_ok());
+        lease_guard.set_ok(outcome.is_ok());
         outcome.map_err(ControlEntryError::from)
     }
 }
@@ -916,12 +960,14 @@ impl RelayBoardProbe for ControlRelayProbe {
 /// An SNMP PDU has no equivalent per-channel status operation.
 fn relay_node(dut: &DutConfig) -> DeviceResult<String> {
     match &dut.relay {
-        RelayConfig::Disabled | RelayConfig::UsbBoard { .. } => {
-            Err(DeviceError::Invalid("DUT 未配置可用的控制单元绑定".into()))
-        }
+        RelayConfig::Disabled | RelayConfig::UsbBoard { .. } => Err(DeviceError::Invalid(
+            "No usable control unit is bound on this DUT".into(),
+        )),
         RelayConfig::UsbSerial { node, .. } => {
             if node.trim().is_empty() {
-                return Err(DeviceError::Invalid("继电器节点（串口）未配置".into()));
+                return Err(DeviceError::Invalid(
+                    "Relay serial node is not configured on this DUT".into(),
+                ));
             }
             Ok(node.clone())
         }
@@ -1004,9 +1050,9 @@ fn resolve_boot_trigger(dut: &DutConfig) -> DeviceResult<BootTrigger> {
 /// Validate the binding and capability, then resolve the physical target.
 pub fn resolve_target(dut: &DutConfig, action: &ControlAction) -> DeviceResult<ControlTarget> {
     match &dut.relay {
-        RelayConfig::Disabled | RelayConfig::UsbBoard { .. } => {
-            Err(DeviceError::Invalid("DUT 未配置可用的控制单元绑定".into()))
-        }
+        RelayConfig::Disabled | RelayConfig::UsbBoard { .. } => Err(DeviceError::Invalid(
+            "No usable control unit is bound on this DUT".into(),
+        )),
         RelayConfig::UsbSerial {
             node,
             driver,
@@ -1014,18 +1060,31 @@ pub fn resolve_target(dut: &DutConfig, action: &ControlAction) -> DeviceResult<C
             ..
         } => {
             if node.trim().is_empty() {
-                return Err(DeviceError::Invalid("继电器节点（串口）未配置".into()));
+                return Err(DeviceError::Invalid(
+                    "Relay serial node is not configured on this DUT".into(),
+                ));
             }
             let channel = match action {
-                ControlAction::Power { .. } | ControlAction::PowerCycle { .. } => channels
-                    .power
-                    .ok_or_else(|| DeviceError::Invalid("未配置电源通道".into()))?,
-                ControlAction::Reset => channels
-                    .reset
-                    .ok_or_else(|| DeviceError::Invalid("未配置复位通道".into()))?,
-                ControlAction::PowerKey { .. } => channels
-                    .power_key
-                    .ok_or_else(|| DeviceError::Invalid("未配置电源按键通道".into()))?,
+                ControlAction::Power { .. } | ControlAction::PowerCycle { .. } => {
+                    channels.power.ok_or_else(|| {
+                        DeviceError::Invalid(format!(
+                            "Power relay channel is not configured on this DUT (configured: {})",
+                            configured_channel_names(channels)
+                        ))
+                    })?
+                }
+                ControlAction::Reset => channels.reset.ok_or_else(|| {
+                    DeviceError::Invalid(format!(
+                        "Reset relay channel is not configured on this DUT (configured: {})",
+                        configured_channel_names(channels)
+                    ))
+                })?,
+                ControlAction::PowerKey { .. } => channels.power_key.ok_or_else(|| {
+                    DeviceError::Invalid(format!(
+                        "Power-key relay channel is not configured on this DUT (configured: {})",
+                        configured_channel_names(channels)
+                    ))
+                })?,
                 ControlAction::EnterDownload { .. } => {
                     let _ = resolve_boot_trigger(dut)?;
                     channels.download.ok_or_else(|| {
@@ -1058,7 +1117,9 @@ pub fn resolve_target(dut: &DutConfig, action: &ControlAction) -> DeviceResult<C
         RelayConfig::SnmpPdu { snmp, outlets } => match action {
             ControlAction::Power { .. } | ControlAction::PowerCycle { .. } => {
                 if snmp.address.trim().is_empty() {
-                    return Err(DeviceError::Invalid("SNMP PDU 地址未配置".into()));
+                    return Err(DeviceError::Invalid(
+                        "SNMP PDU address is not configured on this DUT".into(),
+                    ));
                 }
                 Ok(ControlTarget {
                     address: snmp.address.clone(),
@@ -2008,6 +2069,68 @@ mod tests {
         w2.join().unwrap().unwrap();
         assert_eq!(
             lease.status(&dut.id).phase,
+            duthub_core::lease::LeasePhase::Free
+        );
+    }
+    #[test]
+    fn temporary_gui_lease_is_released_on_approval_boundary_and_backend_errors() {
+        // 1) Approval error releases temporary GUI lease.
+        let backend = MockBackend::new();
+        let (svc, approval) = service(Some(backend.clone()));
+        let lease = Arc::new(ControlLeaseManager::new(None));
+        let svc = svc.with_lease_authority(lease.clone());
+        svc.register_dut(dut_with_relay("dut-err"));
+
+        let err = svc
+            .execute_by_id("dut-err", ControlAction::Power { on: true }, "")
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ControlEntryError::Approval(ApprovalError::Missing)
+        ));
+        assert_eq!(
+            lease.status("dut-err").phase,
+            duthub_core::lease::LeasePhase::Free
+        );
+
+        // 2) Power boundary error releases temporary GUI lease.
+        assert!(svc.set_power_boundary_sink(Arc::new(|_, _| {
+            Err(DeviceError::Invalid("boundary write failed".into()))
+        })));
+        let tok = approval.issue("dut-err", "control.power", r#"{"on":true}"#);
+        let err = svc
+            .execute_by_id("dut-err", ControlAction::Power { on: true }, &tok.token)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ControlEntryError::Device(DeviceError::Invalid(_))
+        ));
+        assert_eq!(
+            lease.status("dut-err").phase,
+            duthub_core::lease::LeasePhase::Free
+        );
+
+        // 3) Backend error releases temporary GUI lease (both execute and channel_test_as).
+        let (fail_svc, fail_approval) = service(Some(Arc::new(FailingBackend)));
+        let fail_lease = Arc::new(ControlLeaseManager::new(None));
+        let fail_svc = fail_svc.with_lease_authority(fail_lease.clone());
+        fail_svc.register_dut(dut_with_relay("dut-fail"));
+
+        let tok = fail_approval.issue("dut-fail", "control.power", r#"{"on":true}"#);
+        assert!(
+            fail_svc
+                .execute_by_id("dut-fail", ControlAction::Power { on: true }, &tok.token)
+                .is_err()
+        );
+        assert_eq!(
+            fail_lease.status("dut-fail").phase,
+            duthub_core::lease::LeasePhase::Free
+        );
+
+        let tok = fail_approval.issue("dut-fail", ACTION_CHANNEL_TEST, r#"{"channel":1}"#);
+        assert!(fail_svc.channel_test("dut-fail", 1, &tok.token).is_err());
+        assert_eq!(
+            fail_lease.status("dut-fail").phase,
             duthub_core::lease::LeasePhase::Free
         );
     }

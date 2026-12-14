@@ -589,3 +589,83 @@ async fn evidence_scope_rejects_notify_user() {
     client.cancel().await.ok();
     server_task.abort();
 }
+
+struct UiTrackedNotifier {
+    connected: bool,
+    outcome: NotifyOutcome,
+}
+
+impl UserNotifier for UiTrackedNotifier {
+    fn notify(&self, _request: &NotifyRequest) -> NotifyOutcome {
+        self.outcome
+    }
+
+    fn ui_connected(&self) -> Option<bool> {
+        Some(self.connected)
+    }
+}
+
+#[tokio::test]
+async fn notify_user_reports_ui_connected_and_actionable_hints() {
+    let token = duthub_core::agent_access::generate_token();
+    let access = access_context(
+        vec![credential(
+            "cred-a",
+            None,
+            &token,
+            vec![read_grant("dut-a")],
+        )],
+        Vec::new(),
+    );
+
+    let disconnected_router = http_router_on_dut_with_notifier(
+        Arc::new(SnapshotState::empty()),
+        Some(access.clone()),
+        None,
+        None,
+        Some(Arc::new(UiTrackedNotifier {
+            connected: false,
+            outcome: NotifyOutcome::Queued,
+        })),
+    );
+    let (client, task) = connect(disconnected_router, &token).await;
+    let data = call(&client, NOTIFY, json!({"message": "please inspect board"}))
+        .await
+        .expect("notify succeeds");
+    assert_eq!(data["outcome"], "queued", "{data}");
+    assert_eq!(data["uiConnected"], false, "{data}");
+    assert!(
+        data["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("no desktop UI client")),
+        "{data}"
+    );
+    client.cancel().await.ok();
+    task.abort();
+
+    let dedup_router = http_router_on_dut_with_notifier(
+        Arc::new(SnapshotState::empty()),
+        Some(access),
+        None,
+        None,
+        Some(Arc::new(UiTrackedNotifier {
+            connected: true,
+            outcome: NotifyOutcome::Throttled(ThrottleReason::Dedup),
+        })),
+    );
+    let (client, task) = connect(dedup_router, &token).await;
+    let data = call(&client, NOTIFY, json!({"message": "please inspect board"}))
+        .await
+        .expect("dedup returns structured outcome");
+    assert_eq!(data["outcome"], "throttled", "{data}");
+    assert_eq!(data["reason"], "dedup", "{data}");
+    assert_eq!(data["uiConnected"], true, "{data}");
+    assert!(
+        data["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("Do not retry notify_user")),
+        "{data}"
+    );
+    client.cancel().await.ok();
+    task.abort();
+}

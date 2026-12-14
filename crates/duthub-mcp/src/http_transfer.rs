@@ -473,15 +473,6 @@ impl HttpTransferState {
                     }),
                 )))
             }
-            LeasePhase::NeedsInspection => Err(Box::new(json_error(
-                StatusCode::CONFLICT,
-                serde_json::json!({
-                    "error": "needs_inspection",
-                    "code": "NEEDS_INSPECTION",
-                    "dutId": dut_id,
-                    "hint": "DUT is locked for human inspection after a hardware fault; call notify_user and wait for operator clearance."
-                }),
-            ))),
             LeasePhase::Free | LeasePhase::Held => Ok(()),
         }
     }

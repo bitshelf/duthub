@@ -38,7 +38,11 @@
   - At most one active lease per DUT (`DEFAULT_LEASE_TTL = 120s`, `QUEUE_CAP = 8`, `WAIT_POLL = 200ms`).
   - Acquiring/taking over increments fencing generation; renewal preserves it; restarts invalidate all leases.
   - Device boundary re-verifies lease ownership and generation before dispatch.
-  - `NeedsInspection` locks all writes while keeping read-only serial output/prompts visible; `LeaseStatus.inspection_op` records the triggering operation while `protected_op` stays `None`. Transitions invoke `ControlLeaseManager::set_change_callback` strictly after dropping the `states` mutex, raising/withdrawing `AlertCode::NeedsInspection` under `AlertSource::Flash` (separate from `AlertSource::AgentNotice` dedup). Operators clear the lock via desktop UI ("Mark safe & recover" in terminal banner, alert dialog, home card, or connection footer), TUI (`Ctrl+B s`), IPC `lease.resolve_inspection`, or CLI `duthubd --resolve-inspection <dut-id>`.
+  - Lease phases are `LeasePhase::{Free, Held, Protected}` (`free` | `held` | `protected`). Exiting `Protected` (via `exit_protected(dut_id)`) always transitions cleanly back to `Free`, clears `protected_op`, `protected_file`, and any prior lease, and wakes the next eligible queued waiter.
+  - Typing or writing from the GUI on a `Free` DUT does **not** auto-acquire a `LeaseHolder::Gui` lease; Agents retain default control until the operator explicitly activates Manual Control (`set_manual_control`). The desktop UI removes the stealth per-DUT takeover button from the Connection footer, leaving only the bottom-right Manual Control toggle for taking control. Unleased queued GUI writes carry an internal fence (`GUI_UNLEASED_FENCE`) that allows writes under manual control while rejecting writes if an Agent later acquires control or enters `Protected`.
+  - Transient GUI hardware control actions acquire a short-lived `LeaseHolder::Gui` mutual-exclusion lease flagged `temporary: true` and release it automatically via an RAII guard on completion or failure, waking FIFO-queued Agent waiters without leaving a lingering GUI hold or extending the lease on GUI serial writes. Both the Connection footer and the `AgentNotice` alert dialog hide release actions for `temporary: true` leases, exposing `Release manual control` when manual control is active and `Release control` only for persistent non-temporary GUI leases.
+  - Disabling Manual Control via `set_manual_control(false)` clears any residual persistent non-temporary GUI leases while leaving active `temporary: true` hardware-action leases intact.
+  - Lease transitions invoke `ControlLeaseManager::set_change_callback` strictly after dropping the `states` mutex so connected clients receive real-time `ServerEvent::LeaseChanged` updates without deadlock.
 - **Single-use approvals** `[crates/duthub-core/src/approval.rs:1-25]`: `APPROVAL_TTL_SECS = 300`, CSPRNG `apr-` tokens bound to `(dut_id, action, args_json)` SHA-256 hash; audit stores fingerprints only.
 - **Manual takeover**: revokes agent leases and blocks every write path (relay, power, reset, serial input, ADB, flash, upload) while keeping read/capture active.
 - **Audit trail** `[crates/duthub-core/src/audit.rs:1-30]`: in-memory ring (`RING_CAP = 1000`) plus daily rotated JSONL (`MAX_AUDIT_FILE_BYTES = 8 MiB`) at `.duthub/logs/audit/agent-access-YYYYMMDD.jsonl`; raw tokens and `Authorization` headers are scrubbed before writing.
@@ -47,7 +51,7 @@
 ### 4. Process Execution & Path Confinement
 
 - `ProcessRunner` `[crates/duthub-core/src/process.rs:1-25]` executes `Command::new(resolved).args(argv)` directly (never via shell strings), blocks `.bat`/`.cmd` implicit shell execution on Windows, caps stdout/stderr (`MAX_OUTPUT = 65_536`), kills the full process tree on timeout, and bounds pipe draining (`DRAIN_TIMEOUT = 5s`).
-- `duthub-flash::SAFE_ARGS` allowlists read-only probe flags (`["--help", "-h", "--version", "-V", "-?"]`) `[crates/duthub-flash/src/lib.rs:23]`.
+- `duthub-flash::SAFE_ARGS` allowlists read-only probe flags (`["--help", "-h", "--version", "-V", "-v", "-?"]`) `[crates/duthub-flash/src/lib.rs:30]`. Target device selectors (`LocationID` / serial) pass strict ASCII validation (no leading `-`, no whitespace or shell metacharacters) and command templates expand strictly into argv arrays with zero shell interpolation.
 - `workspace_fs` `[crates/duthub-core/src/workspace_fs.rs:1-80]` confines virtual `/` to `workDir` via `cap_std::fs::Dir`, rejecting dot-entries (`.duthub`, `.duthub-dut-id`, `.git`, `.env`), `..`, backslashes, `:`, control chars, symlinks/reparse points, Windows DOS reserved names, and unauthorized DUT folders.
 
 ### 5. Memory Safety & `mxc-sdk` OS Sandboxing
@@ -86,7 +90,7 @@
 | Error | Trigger | Handling |
 | --- | --- | --- |
 | `RemoteError::HostKeyMismatch` | Server key != recorded TOFU fingerprint | Fail closed; do not auto-retry |
-| `LeaseError::Busy` / `Protected` / `NeedsInspection` / `Expired` | Exclusive control conflict or fault lock | Deny write; return structured details |
+| `LeaseError::Busy` / `Protected` / `Expired` | Exclusive control conflict or active protected op | Deny write; return structured details |
 | `ApprovalError::Missing` / `Unknown` / `Mismatch` | Absent, reused, expired, or mismatched token | Deny action; never log plaintext token |
 | `SandboxError` | Invalid policy or missing MXC backend | Refuse execution; no downgrade |
 

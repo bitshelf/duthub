@@ -97,11 +97,6 @@ pub enum BlockedNoticeKind<'a> {
         action: &'a str,
         dut: &'a str,
     },
-    NeedsInspection {
-        requester: &'a str,
-        action: &'a str,
-        dut: &'a str,
-    },
     Protected {
         requester: &'a str,
         action: &'a str,
@@ -207,11 +202,6 @@ pub fn blocked_notice_texts_with(
             action,
             dut,
         } => render("mcpBlockedManualTakeover", requester, action, dut, &[]),
-        BlockedNoticeKind::NeedsInspection {
-            requester,
-            action,
-            dut,
-        } => render("mcpBlockedNeedsInspection", requester, action, dut, &[]),
         BlockedNoticeKind::Protected {
             requester,
             action,
