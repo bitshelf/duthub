@@ -102,6 +102,12 @@ impl ThrottleReason {
 /// crate never depends on the desktop crate.
 pub trait UserNotifier: Send + Sync {
     fn notify(&self, request: &NotifyRequest) -> NotifyOutcome;
+
+    /// Whether at least one desktop UI client is currently subscribed to host
+    /// alerts. Returns `None` when the notifier does not track UI clients.
+    fn ui_connected(&self) -> Option<bool> {
+        None
+    }
 }
 
 /// Maximum message length in characters (after control characters are removed).

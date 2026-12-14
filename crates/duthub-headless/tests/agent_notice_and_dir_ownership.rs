@@ -121,7 +121,15 @@ async fn next_alert(rx: &mut Receiver<DaemonEvent>, source: AlertSource) -> Aler
 fn notify_user_alert_is_pushed_to_subscribers() {
     let dir = TempDir::new().unwrap();
     let (rt, core) = start(dir.path());
+    assert_eq!(
+        UserNotifier::ui_connected(core.mcp_state().as_ref()),
+        Some(false)
+    );
     let mut events = core.subscribe();
+    assert_eq!(
+        UserNotifier::ui_connected(core.mcp_state().as_ref()),
+        Some(true)
+    );
 
     let outcome = UserNotifier::notify(
         core.mcp_state().as_ref(),

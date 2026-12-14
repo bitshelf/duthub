@@ -689,10 +689,12 @@ impl ControlService {
     /// as a fault.
     pub fn probe_board_status(&self, node: &str, channel: u8) -> RelayProbeSample {
         if node.trim().is_empty() {
-            return RelayProbeSample::Unsupported("继电器节点（串口）未配置".into());
+            return RelayProbeSample::Unsupported(
+                "Relay serial node is not configured on this DUT".into(),
+            );
         }
         let Some(backend) = self.backend.clone() else {
-            return RelayProbeSample::Unsupported("控制后端未接线".into());
+            return RelayProbeSample::Unsupported("Control backend is not wired".into());
         };
         let Ok(_read_gate) = self.relay_gate.try_read() else {
             return RelayProbeSample::Gated("relay test in progress".into());
@@ -916,12 +918,14 @@ impl RelayBoardProbe for ControlRelayProbe {
 /// An SNMP PDU has no equivalent per-channel status operation.
 fn relay_node(dut: &DutConfig) -> DeviceResult<String> {
     match &dut.relay {
-        RelayConfig::Disabled | RelayConfig::UsbBoard { .. } => {
-            Err(DeviceError::Invalid("DUT 未配置可用的控制单元绑定".into()))
-        }
+        RelayConfig::Disabled | RelayConfig::UsbBoard { .. } => Err(DeviceError::Invalid(
+            "No usable control unit is bound on this DUT".into(),
+        )),
         RelayConfig::UsbSerial { node, .. } => {
             if node.trim().is_empty() {
-                return Err(DeviceError::Invalid("继电器节点（串口）未配置".into()));
+                return Err(DeviceError::Invalid(
+                    "Relay serial node is not configured on this DUT".into(),
+                ));
             }
             Ok(node.clone())
         }
@@ -1004,9 +1008,9 @@ fn resolve_boot_trigger(dut: &DutConfig) -> DeviceResult<BootTrigger> {
 /// Validate the binding and capability, then resolve the physical target.
 pub fn resolve_target(dut: &DutConfig, action: &ControlAction) -> DeviceResult<ControlTarget> {
     match &dut.relay {
-        RelayConfig::Disabled | RelayConfig::UsbBoard { .. } => {
-            Err(DeviceError::Invalid("DUT 未配置可用的控制单元绑定".into()))
-        }
+        RelayConfig::Disabled | RelayConfig::UsbBoard { .. } => Err(DeviceError::Invalid(
+            "No usable control unit is bound on this DUT".into(),
+        )),
         RelayConfig::UsbSerial {
             node,
             driver,
@@ -1014,18 +1018,31 @@ pub fn resolve_target(dut: &DutConfig, action: &ControlAction) -> DeviceResult<C
             ..
         } => {
             if node.trim().is_empty() {
-                return Err(DeviceError::Invalid("继电器节点（串口）未配置".into()));
+                return Err(DeviceError::Invalid(
+                    "Relay serial node is not configured on this DUT".into(),
+                ));
             }
             let channel = match action {
-                ControlAction::Power { .. } | ControlAction::PowerCycle { .. } => channels
-                    .power
-                    .ok_or_else(|| DeviceError::Invalid("未配置电源通道".into()))?,
-                ControlAction::Reset => channels
-                    .reset
-                    .ok_or_else(|| DeviceError::Invalid("未配置复位通道".into()))?,
-                ControlAction::PowerKey { .. } => channels
-                    .power_key
-                    .ok_or_else(|| DeviceError::Invalid("未配置电源按键通道".into()))?,
+                ControlAction::Power { .. } | ControlAction::PowerCycle { .. } => {
+                    channels.power.ok_or_else(|| {
+                        DeviceError::Invalid(format!(
+                            "Power relay channel is not configured on this DUT (configured: {})",
+                            configured_channel_names(channels)
+                        ))
+                    })?
+                }
+                ControlAction::Reset => channels.reset.ok_or_else(|| {
+                    DeviceError::Invalid(format!(
+                        "Reset relay channel is not configured on this DUT (configured: {})",
+                        configured_channel_names(channels)
+                    ))
+                })?,
+                ControlAction::PowerKey { .. } => channels.power_key.ok_or_else(|| {
+                    DeviceError::Invalid(format!(
+                        "Power-key relay channel is not configured on this DUT (configured: {})",
+                        configured_channel_names(channels)
+                    ))
+                })?,
                 ControlAction::EnterDownload { .. } => {
                     let _ = resolve_boot_trigger(dut)?;
                     channels.download.ok_or_else(|| {
@@ -1058,7 +1075,9 @@ pub fn resolve_target(dut: &DutConfig, action: &ControlAction) -> DeviceResult<C
         RelayConfig::SnmpPdu { snmp, outlets } => match action {
             ControlAction::Power { .. } | ControlAction::PowerCycle { .. } => {
                 if snmp.address.trim().is_empty() {
-                    return Err(DeviceError::Invalid("SNMP PDU 地址未配置".into()));
+                    return Err(DeviceError::Invalid(
+                        "SNMP PDU address is not configured on this DUT".into(),
+                    ));
                 }
                 Ok(ControlTarget {
                     address: snmp.address.clone(),

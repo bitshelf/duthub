@@ -811,10 +811,31 @@ impl McpState for RuntimeMcpState {
         let devices = duthub_adb::AdbClient::real()
             .devices_l(&adb_spec)
             .map_err(|err| format!("ADB discovery failed: {err}"))?;
-        let target = devices
-            .iter()
-            .find(|d| d.serial == serial)
-            .ok_or_else(|| format!("bound ADB device {serial} is not connected"))?;
+        let Some(target) = devices.iter().find(|d| d.serial == serial) else {
+            let bound_serials: std::collections::HashSet<String> = {
+                let guard = lock_unpoisoned(&self.snapshot);
+                guard
+                    .duts
+                    .iter()
+                    .filter_map(|d| {
+                        d.adb_serial
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            };
+            let has_unbound = devices
+                .iter()
+                .any(|d| !bound_serials.contains(d.serial.trim()));
+            if has_unbound {
+                return Err(format!(
+                    "bound ADB device {serial} is not connected (host has unbound ADB device(s))"
+                ));
+            }
+            return Err(format!("bound ADB device {serial} is not connected"));
+        };
         if !matches!(target.state.as_str(), "device" | "recovery") {
             return Err(format!(
                 "bound ADB device {serial} is not ready (state: {})",
@@ -1414,6 +1435,10 @@ impl UserNotifier for RuntimeMcpState {
             Err(ReportRejection::Duplicate) => NotifyOutcome::Throttled(ThrottleReason::Dedup),
             Err(ReportRejection::Capacity) => NotifyOutcome::Throttled(ThrottleReason::Capacity),
         }
+    }
+
+    fn ui_connected(&self) -> Option<bool> {
+        Some(self.events_tx.receiver_count() > 0)
     }
 }
 

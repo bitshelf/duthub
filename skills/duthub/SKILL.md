@@ -29,8 +29,8 @@ metadata:
 ## Mandatory 3-Step Preflight (Never Skip)
 
 1. Call `dut_list` (`{}`) to discover authorized DUTs and inspect each item's **`dutState`**, **`nextActionHint`**, and **`controlStatus`** (`sessionName`, `occupiedSecs`).
-2. Call `dut_status` (`{"dutId": "<id>"}`) before any write, upload, reset, ADB, or flash action to verify **`dutState`**, **`capabilities`** (`read`/`serialWrite`/`adb`/`relay`/`power`/`reset`/`flash`/`capture`/`upload`), **`flashPresets`**, **`transfer`**, **`logsExport`**, `relay.channels`, `adbSerial`, and `bootModes`.
-3. Branch strictly by **`dutState`** and **`capabilities`** — never retry-loop when blocked or unauthorized.
+2. Call `dut_status` (`{"dutId": "<id>"}`) before any write, upload, reset, ADB, or flash action to verify **`dutState`**, **`capabilities`** (effective runnable actions = `grant && hardware` wired on the DUT, including `powerKey`), **`grants`** (raw token permissions), **`hardware`** (`hasRelay`, `hasPowerChannel`, `hasResetChannel`, `hasDownloadChannel`, `adbBound`, `boundAdbSerial`), **`flashPresets`**, **`transfer`**, **`logsExport`**, `relay.channels`, `adbSerial`, and `bootModes`.
+3. Branch strictly by **`dutState`** and **`capabilities`** — never retry-loop when blocked, missing a wired relay channel (`RELAY_CHANNEL_NOT_CONFIGURED`), or hitting `ADB_DEVICE_OFFLINE` (check `hostHasUnboundAdbDevices`, send one `notify_user`, and fall back to `serial_exec`).
 
 ### `dutState` Decision Table
 
@@ -90,7 +90,7 @@ Always execute the full 8-step flash flow (exact copy-paste commands in [`refere
 | `log_segments` / `log_segment_read` | `read` | List and paginate individual persisted serial log segments. |
 | `dut_files` / `dut_file_read` | `read` | Browse and Base64-read DUT folder files; `category`: `image` (includes `image/`, `images/data/`, and root `.img`/`.bin`/`.iso`), `TEST`, `压力&老化`, `串口日志`, `misc`, `feedback`. Each listing entry carries `sha256` once known (upload or first download) plus `mtimeUnixMs`; large files download via `GET /dut/<dutId>/files/<fileId>` (Bearer, Range-capable streaming). |
 | `workspace_list` / `workspace_read_text` | `read` | Browse and UTF-8 read files under the confined virtual workspace root `/` (hides `.duthub` internals, symlinks/junctions, and unauthorized DUT folders; DUT-dedicated endpoints restrict `/` to that DUT's own folder); download files via `GET /workspace/files/<path>` (Bearer, Range-capable streaming). |
-| `adb_list_devices` | `read` | List online ADB devices bound to authorized DUTs. |
+| `adb_list_devices` | `read` | List online ADB devices bound to authorized DUTs; when empty, returns `boundSerials`, `hostHasUnboundAdbDevices`, and `hint`. |
 | `media_streams` | `read` / `capture` | Query HDMI/camera/custom capture streams (including descriptions); `op`: `snapshot` (PNG), `recordStart`, `recordStop`. |
 | `skill_export` | `read` | Return this `SKILL.md` text with live endpoint and actual credential permissions. |
 | `serial_exec` | `serialWrite` (+`reset`) | Send `text` and/or `keys`, write `[mark]`, or run millisecond boot triggers (`triggerReset` + `waitFor` + `send` + `thenSend`). |
@@ -99,7 +99,7 @@ Always execute the full 8-step flash flow (exact copy-paste commands in [`refere
 | `openocd` | `read` (`status`) / `probe` | Control the DUT's bound OpenOCD SWD/JTAG debug probe (`status`, `halt`, `resume`, `reset`, `reset_halt`, `flash_write`, `mdw`, `mww`, `regs`). |
 | `hid` | `hid` | Inject USB HID keyboard/mouse input into the DUT (`key_tap`, `key_chord`, `type_text`, `mouse_move`, `mouse_click`). |
 | `adb_exec` | `adb` | Board-scoped ADB (`shell`, `reboot`, `reboot_loader`, `logcat`, `push`, `pull`); host files strictly inside the DUT directory. |
-| `notify_user` | auth | Send desktop notification (`title` ≤48, `message` ≤200, `level`: `info`/`warning`/`error`; returns truthful `queued`/`throttled`/`suppressed`/`disabled`; `queued` means the notice was pushed to every connected desktop, not that the user read it; 仅用户配置的 MCP 监听器提供). |
+| `notify_user` | auth | Send desktop notification (`title` ≤48, `message` ≤200, `level`: `info`/`warning`/`error`; returns truthful `queued`/`throttled`/`suppressed`/`disabled`, `uiConnected`, and `hint`; `queued` means the notice was pushed to AlertCenter, and `throttled` with `reason: "dedup"` means an identical notice is already pending so do not retry; 仅用户配置的 MCP 监听器提供). |
 | `agent_feedback` | `read` | Record structured usage feedback into `feedback/` (user-configured listeners only; follow guidelines below). If the DUT folder cannot be written, the entry goes to the workspace `feedback/` folder instead and the response says so with `stored: "workspace"` and a `warning`; `dut_files` does not list that folder. |
 | `duthub://dut/{dutId}/serial/screen` | Resource | Clean ANSI-free VT100 terminal screen text. |
 | `duthub://dut/{dutId}/serial/tail` | Resource | Latest 150 ANSI-free chunks of live serial output. |
