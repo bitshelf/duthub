@@ -604,9 +604,29 @@ pub trait McpState: Send + Sync + 'static {
     /// Run the allowlisted read-only probe for the specified flash preset ID.
     fn flash_test(&self, preset_id: &str) -> Result<ProcessResultDto, String>;
 
-    /// List connected Rockusb/MaskROM/Loader devices using a host-configured flash preset.
+    /// Return the full tool-agnostic configuration for a flash preset (falling back to the
+    /// built-in `upgrade_tool` preset for mocks/older state sources that do not override this).
+    fn flash_preset_config(
+        &self,
+        _dut_id: Option<&str>,
+        _preset_id: Option<&str>,
+    ) -> Option<duthub_core::model::FlashToolPreset> {
+        Some(duthub_core::model::FlashToolPreset::builtin_upgrade_tool())
+    }
+
+    /// List connected flashing devices using a host-configured flash preset.
     fn flash_list(&self, _preset_id: Option<&str>) -> Result<ProcessResultDto, String> {
         Err("flash_list is unavailable on this state source".into())
+    }
+
+    /// List connected flashing devices scoped to `dut_id`'s configured flash preset when
+    /// `preset_id` is omitted.
+    fn flash_list_for_dut(
+        &self,
+        _dut_id: &str,
+        preset_id: Option<&str>,
+    ) -> Result<ProcessResultDto, String> {
+        self.flash_list(preset_id)
     }
 
     /// Flash a firmware image strictly inside the DUT's owned directory using a
@@ -621,6 +641,18 @@ pub trait McpState: Send + Sync + 'static {
         Err("flash_update is unavailable on this state source".into())
     }
 
+    /// Flash a firmware image targeting a specific tool-native device selector (e.g. `LocationID`).
+    fn flash_update_target(
+        &self,
+        dut_id: &str,
+        file_id: &str,
+        preset_id: Option<&str>,
+        _target_id: Option<&str>,
+        writer: duthub_core::lease::WriteIdentity,
+    ) -> Result<ProcessResultDto, String> {
+        self.flash_update(dut_id, file_id, preset_id, writer)
+    }
+
     /// Reboot a connected Rockusb/Loader device back to normal boot (`upgrade_tool rd`).
     fn flash_reboot(
         &self,
@@ -629,6 +661,17 @@ pub trait McpState: Send + Sync + 'static {
         _writer: duthub_core::lease::WriteIdentity,
     ) -> Result<ProcessResultDto, String> {
         Err("flash_reboot is unavailable on this state source".into())
+    }
+
+    /// Reboot a connected flashing device targeting a specific tool-native device selector.
+    fn flash_reboot_target(
+        &self,
+        dut_id: &str,
+        preset_id: Option<&str>,
+        _target_id: Option<&str>,
+        writer: duthub_core::lease::WriteIdentity,
+    ) -> Result<ProcessResultDto, String> {
+        self.flash_reboot(dut_id, preset_id, writer)
     }
 
     /// Bound-DUT ADB debugging action (`shell` | `reboot` | `reboot_loader` | `logcat` | `push` | `pull`).

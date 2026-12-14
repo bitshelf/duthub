@@ -36,6 +36,7 @@ fn is_daemon_invocation(args: &[String]) -> bool {
                 | "--parent-pid"
                 | "--no-protocol-servers"
                 | "--no-autostart"
+                | "--resolve-inspection"
         )
     })
 }

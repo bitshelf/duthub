@@ -98,7 +98,8 @@
 - **FR-003**: `ControlLeaseManager` change callbacks MUST execute outside the `states` mutex lock.
 - **FR-004**: `AlertCode::NeedsInspection` MUST use `AlertSource::Flash` so it never consumes `AlertSource::AgentNotice` dedup windows.
 - **FR-005**: Recovery messages and UI banners MUST state that serial output/prompts may remain visible (read-only) while writes are intercepted, and point exclusively to real recovery controls.
-- **FR-006**: Desktop UI MUST surface async `SessionWrite` denials instead of dropping them with only a log line.
+- **FR-006**: Desktop UI MUST surface async `SessionWrite` denials instead of dropping them with only a log line, **except** during normal `Protected` operations (such as active firmware flashing), where `terminal-protected-banner`, `serialWriteBlockedProtected` toasts, actor `[lease]` error notes, and background heartbeat probes are silently suppressed/deferred while `NeedsInspection` recovery indicators remain fully active.
+- **FR-007**: `dut_control(action="flash_list"|"flash_update"|"flash_reboot")` MUST use the active preset's `FlashListParser` and `targetSelectArgs`, exclude configured non-BootROM gadgets, lock newly entered devices via directed multiset diff (`current_flashable \ baseline`) from automatic pre-entry baselines, pass `targetSelectArgs` whenever a target ID is resolved, and fail closed with `FLASH_DEVICE_NOT_IN_LOADER`, `FLASH_AMBIGUOUS_DEVICE`, or `FLASH_TARGET_NOT_FOUND` before entering `Protected`.
 
 ## Error & Failure Semantics
 

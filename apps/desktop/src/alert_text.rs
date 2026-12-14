@@ -51,6 +51,9 @@ const fn code_keys(code: AlertCode) -> Option<(&'static str, &'static str)> {
         AlertCode::DutDirectoryOrphaned => {
             Some(("alertDutDirectoryTitle", "alertDutDirectoryDetail"))
         }
+        AlertCode::NeedsInspection => {
+            Some(("alertNeedsInspectionTitle", "alertNeedsInspectionDetail"))
+        }
         _ => None,
     }
 }
@@ -101,6 +104,37 @@ mod tests {
             let (title, detail) = localize_alert(&item, lang);
             assert!(title.contains("RK3576"), "{name} title: {title}");
             assert!(detail.contains("dut-dead"), "{name} detail: {detail}");
+            assert!(
+                !title.contains("i18n missing") && !detail.contains("i18n missing"),
+                "{name}: {title} / {detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn needs_inspection_alert_renders_in_both_locales() {
+        let item = AlertItem {
+            id: 3,
+            dut_id: "dut-insp".into(),
+            source: AlertSource::Flash,
+            level: AlertLevel::Error,
+            text: AlertText::templated(
+                AlertCode::NeedsInspection,
+                vec![
+                    ("dut".into(), "DUT-0001".into()),
+                    ("op".into(), "flash_update image/update.img".into()),
+                ],
+            ),
+            at: 0,
+            repeat: 0,
+        };
+        for (name, lang) in [("zh-CN", Lang::ZH_CN), ("en-US", Lang::EN_US)] {
+            let (title, detail) = localize_alert(&item, lang);
+            assert!(title.contains("DUT-0001"), "{name} title: {title}");
+            assert!(
+                detail.contains("flash_update image/update.img"),
+                "{name} detail: {detail}"
+            );
             assert!(
                 !title.contains("i18n missing") && !detail.contains("i18n missing"),
                 "{name}: {title} / {detail}"

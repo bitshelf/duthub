@@ -130,17 +130,27 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             .duts
             .iter()
             .map(|dut| {
-                let dot = if dut.open { "● " } else { "○ " };
-                let dot_style = if dut.open {
+                let locked = state.dut_needs_inspection(&dut.id);
+                let dot = if locked {
+                    "! "
+                } else if dut.open {
+                    "● "
+                } else {
+                    "○ "
+                };
+                let dot_style = if locked {
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                } else if dut.open {
                     Style::default().fg(Color::Green)
                 } else {
                     Style::default().fg(Color::DarkGray)
                 };
+                let suffix = if locked { " [LOCKED]" } else { "" };
                 ListItem::new(vec![
                     Line::from(vec![
                         Span::styled(dot, dot_style),
                         Span::styled(
-                            dut.name.clone(),
+                            format!("{}{suffix}", dut.name),
                             Style::default().add_modifier(Modifier::BOLD),
                         ),
                     ]),
@@ -175,20 +185,32 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 }
 
 fn render_terminal(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let locked = state.selected_needs_inspection();
     let title = state.selected_dut().map_or_else(
         || " Serial Console ".to_owned(),
         |dut| {
-            format!(
-                " {} ({} @ {}, seq {}) ",
-                dut.name, dut.port, dut.baud, state.screen_seq
-            )
+            if locked {
+                format!(
+                    " {} ({} @ {}, seq {}) [NEEDS INSPECTION - WRITES BLOCKED · Ctrl+B s recover] ",
+                    dut.name, dut.port, dut.baud, state.screen_seq
+                )
+            } else {
+                format!(
+                    " {} ({} @ {}, seq {}) ",
+                    dut.name, dut.port, dut.baud, state.screen_seq
+                )
+            }
         },
     );
 
-    let border_color = match &state.connection {
-        ConnectionState::Live { .. } => Color::Green,
-        ConnectionState::Stale { .. } | ConnectionState::HostKeyRejected { .. } => Color::Red,
-        _ => Color::Yellow,
+    let border_color = if locked {
+        Color::Red
+    } else {
+        match &state.connection {
+            ConnectionState::Live { .. } => Color::Green,
+            ConnectionState::Stale { .. } | ConnectionState::HostKeyRejected { .. } => Color::Red,
+            _ => Color::Yellow,
+        }
     };
 
     let block = Block::default()
@@ -246,7 +268,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         format!(" [PREFIX] {}", state.status_line)
     } else {
         format!(
-            " {}  |  Ctrl+B: [n/p] DUT  [o/c] open/close  [r] reboot  [a] ack  [q] detach  [?] help",
+            " {}  |  Ctrl+B: [n/p] DUT  [o/c] open/close  [r] reboot  [s] recover  [a] ack  [q] detach  [?] help",
             state.status_line
         )
     };
@@ -275,6 +297,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
         Line::raw("  Ctrl+B n / p      Switch to next / previous DUT"),
         Line::raw("  Ctrl+B o / c      Open / close selected DUT session"),
         Line::raw("  Ctrl+B r          Run DutNode reboot recipe"),
+        Line::raw("  Ctrl+B s          Mark safe & recover inspection lock"),
         Line::raw("  Ctrl+B a          Acknowledge latest pending alert"),
         Line::raw("  Ctrl+B q          Detach (daemon stays running)"),
         Line::raw("  Ctrl+B Ctrl+B     Send literal 0x02 to DUT"),
@@ -355,5 +378,55 @@ mod tests {
             all_text.contains("root@board:~#"),
             "missing screen text:\n{all_text}"
         );
+    }
+
+    #[test]
+    fn renders_needs_inspection_lock_indicator_in_title_and_sidebar() {
+        let mut state = TuiState::new("local");
+        state.connection = ConnectionState::Live {
+            epoch: 1,
+            host: None,
+        };
+        state.duts = vec![DutRow {
+            id: "board-lock".into(),
+            name: "RK3588".into(),
+            port: "COM3".into(),
+            baud: 1_500_000,
+            open: true,
+            source: "device".into(),
+        }];
+        state.leases.insert(
+            "board-lock".into(),
+            duthub_proto::dto::LeaseStatusDto {
+                dut_id: "board-lock".into(),
+                phase: "needs_inspection".into(),
+                holder: None,
+                session_name: None,
+                manual_control: false,
+                occupied_secs: None,
+                remaining_secs: None,
+                generation: 4,
+                queue_len: 0,
+                protected_op: None,
+                inspection_op: Some("flash_update".into()),
+            },
+        );
+        state.screen_text = Some("root@debian:/#".into());
+
+        let backend = TestBackend::new(120, 20);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|f| render(f, &state)).expect("draw");
+        let buf = terminal.backend().buffer();
+        let all_text: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all_text.contains("[LOCKED]"), "{all_text}");
+        assert!(all_text.contains("NEEDS INSPECTION"), "{all_text}");
+        assert!(all_text.contains("Ctrl+B s recover"), "{all_text}");
     }
 }

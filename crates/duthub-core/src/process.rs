@@ -284,11 +284,17 @@ pub fn resolve_executable(spec: &str) -> DeviceResult<PathBuf> {
         .parent()
         .is_some_and(|p| !p.as_os_str().is_empty());
     if has_dir_part {
-        return if candidate.is_file() {
-            Ok(candidate)
-        } else {
-            Err(DeviceError::NotFound)
-        };
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        #[cfg(windows)]
+        if candidate.extension().is_none() {
+            let with_exe = candidate.with_extension("exe");
+            if with_exe.is_file() {
+                return Ok(with_exe);
+            }
+        }
+        return Err(DeviceError::NotFound);
     }
     let path_env = std::env::var_os("PATH").unwrap_or_default();
     let exts: &[&str] = if cfg!(windows) { &["", ".exe"] } else { &[""] };
@@ -330,6 +336,19 @@ mod tests {
         let cmd_file = dir.join("tool.cmd");
         std::fs::write(&cmd_file, "@echo off\r\n").unwrap();
         assert!(resolve_executable(cmd_file.to_str().unwrap()).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_finds_exe_for_extensionless_path() {
+        let dir = std::env::temp_dir().join(format!("duthub-resolve-exe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("upgrade_tool.exe");
+        std::fs::write(&exe, b"stub").unwrap();
+        let extensionless = dir.join("upgrade_tool");
+        let resolved = resolve_executable(extensionless.to_str().unwrap()).unwrap();
+        assert_eq!(resolved, exe);
         std::fs::remove_dir_all(&dir).ok();
     }
 

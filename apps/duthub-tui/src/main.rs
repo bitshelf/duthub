@@ -86,6 +86,7 @@ async fn main() -> Result<()> {
     );
 
     refresh_duts_and_sessions(&conn, &mut state, args.dut.as_deref()).await;
+    refresh_lease_status(&conn, &mut state).await;
     refresh_screen(&conn, &mut state).await;
 
     let mut events = conn.client().subscribe();
@@ -123,6 +124,11 @@ async fn main() -> Result<()> {
                 Ok(ServerEvent::AlertResolved { dut_id, source }) => {
                     state.resolve_alert(&dut_id, source);
                 }
+                Ok(ServerEvent::LeaseChanged { lease }) => {
+                    if !lease.dut_id.is_empty() {
+                        state.leases.insert(lease.dut_id.clone(), lease);
+                    }
+                }
                 Ok(ServerEvent::DaemonStopping) => {
                     state.connection = ConnectionState::Stale {
                         last_error: "daemon stopping".to_owned(),
@@ -154,6 +160,7 @@ async fn main() -> Result<()> {
                     TuiAction::None => {}
                     TuiAction::Detach => break,
                     TuiAction::SelectChanged(_) => {
+                        refresh_lease_status(&conn, &mut state).await;
                         refresh_screen(&conn, &mut state).await;
                     }
                     TuiAction::WriteBytes { dut_id, bytes } => {
@@ -232,6 +239,30 @@ async fn main() -> Result<()> {
                         } else {
                             state.resolve_alert(&dut_id, source);
                             state.status_line = format!("Acknowledged alert for {dut_id}");
+                        }
+                    }
+                    TuiAction::ResolveInspection(dut_id) => {
+                        match conn
+                            .client()
+                            .call(
+                                Method::LeaseResolveInspection,
+                                json!({ "dutId": dut_id, "safe": true }),
+                            )
+                            .await
+                        {
+                            Ok(reply) => {
+                                if let Some(lease) = reply.get("lease").cloned().and_then(|v| {
+                                    serde_json::from_value::<duthub_proto::dto::LeaseStatusDto>(v)
+                                        .ok()
+                                }) {
+                                    state.leases.insert(dut_id.clone(), lease);
+                                }
+                                state.status_line =
+                                    format!("Resolved safety inspection lock for {dut_id}");
+                            }
+                            Err(err) => {
+                                state.status_line = format!("Resolve inspection failed: {err}");
+                            }
                         }
                     }
                 },
@@ -411,6 +442,20 @@ async fn refresh_duts_and_sessions(
         .unwrap_or_default();
 
     state.sync_duts(&config_duts, &sessions, preferred_dut);
+}
+
+async fn refresh_lease_status(conn: &Connection, state: &mut TuiState) {
+    let Some(dut_id) = state.selected_dut_id().map(str::to_owned) else {
+        return;
+    };
+    if let Ok(val) = conn
+        .client()
+        .call(Method::LeaseStatus, json!({ "dutId": dut_id }))
+        .await
+        && let Ok(lease) = serde_json::from_value::<duthub_proto::dto::LeaseStatusDto>(val)
+    {
+        state.leases.insert(dut_id, lease);
+    }
 }
 
 async fn refresh_screen(conn: &Connection, state: &mut TuiState) {

@@ -26,6 +26,7 @@ use duthub_core::model::{
 use duthub_core::util::lock_unpoisoned;
 use duthub_device::relay_watch::{RelayProbeSample, explicit_probe_channel};
 use duthub_media::{MediaStreamStatus, Source as MediaSource, parse_source};
+use serde::{Deserialize, Serialize};
 
 use crate::config::{ConfigError, ConfigKind, ConfigRevisions};
 use crate::core::DaemonCore;
@@ -52,10 +53,11 @@ pub struct HeartbeatView {
 }
 
 /// Snapshot of a DUT control lease status.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LeaseView {
     pub dut_id: String,
-    pub phase: &'static str,
+    pub phase: String,
     pub holder: Option<String>,
     pub session_name: Option<String>,
     pub manual_control: bool,
@@ -63,6 +65,36 @@ pub struct LeaseView {
     pub remaining_secs: Option<u64>,
     pub generation: u64,
     pub queue_len: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_op: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspection_op: Option<String>,
+}
+
+impl LeaseView {
+    /// Convert a core [`duthub_core::lease::LeaseStatus`] snapshot into a transport-neutral view.
+    #[must_use]
+    pub fn from_status(s: &duthub_core::lease::LeaseStatus, manual_control: bool) -> Self {
+        let phase = match s.phase {
+            LeasePhase::Free => "free",
+            LeasePhase::Held => "held",
+            LeasePhase::Protected => "protected",
+            LeasePhase::NeedsInspection => "needs_inspection",
+        };
+        Self {
+            dut_id: s.dut_id.clone(),
+            phase: phase.to_owned(),
+            holder: s.holder.clone(),
+            session_name: s.session_name.clone(),
+            manual_control,
+            occupied_secs: s.occupied_secs,
+            remaining_secs: s.remaining_secs,
+            generation: s.generation,
+            queue_len: s.queue_len,
+            protected_op: s.protected_op.clone(),
+            inspection_op: s.inspection_op.clone(),
+        }
+    }
 }
 
 /// Outcome of probing a configured relay board.
@@ -92,32 +124,59 @@ impl DaemonCore {
             .ok_or_else(|| format!("DUT not found: {dut_id}"))
     }
 
-    fn resolve_flash_exe(&self, preset_id: Option<&str>) -> Result<String, String> {
+    fn resolve_flash_preset(
+        &self,
+        dut_id: Option<&str>,
+        preset_id: Option<&str>,
+    ) -> Result<duthub_core::model::FlashToolPreset, String> {
         let settings = self.config().settings();
         if let Some(id) = preset_id {
             let trimmed = id.trim();
             if !trimmed.is_empty()
-                && let Some(preset) = settings.flash_tools.iter().find(|p| p.id == trimmed)
+                && let Some(preset) = settings
+                    .flash_tools
+                    .iter()
+                    .find(|p| p.id == trimmed || p.name.eq_ignore_ascii_case(trimmed))
                 && !preset.executable.trim().is_empty()
             {
-                return Ok(preset.executable.clone());
+                return Ok(preset.clone());
+            }
+        }
+        if let Some(dut_id) = dut_id
+            && let Ok(dut) = self.find_dut(dut_id)
+        {
+            if let Some(pid) = dut
+                .flash
+                .preset_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Some(preset) = settings.flash_tools.iter().find(|p| p.id == pid)
+                && !preset.executable.trim().is_empty()
+            {
+                return Ok(preset.clone());
+            }
+            let exe = dut.flash.executable.trim();
+            if !exe.is_empty()
+                && let Some(preset) = settings
+                    .flash_tools
+                    .iter()
+                    .find(|p| p.executable.trim().eq_ignore_ascii_case(exe))
+            {
+                return Ok(preset.clone());
             }
         }
         settings
             .flash_tools
             .iter()
-            .find(|p| {
-                !p.executable.trim().is_empty()
-                    && (p.executable.to_ascii_lowercase().contains("upgrade_tool")
-                        || p.name.to_ascii_lowercase().contains("upgrade_tool"))
-            })
+            .find(|p| !p.executable.trim().is_empty() && p.is_upgrade_tool_like())
             .or_else(|| {
                 settings
                     .flash_tools
                     .iter()
                     .find(|p| !p.executable.trim().is_empty())
             })
-            .map(|p| p.executable.clone())
+            .cloned()
             .ok_or_else(|| "no configured flash tool preset".to_owned())
     }
 
@@ -428,10 +487,52 @@ impl DaemonCore {
 
     /// List flashable devices via the selected (or default) flash preset.
     pub fn flash_list(&self, preset_id: Option<&str>) -> Result<ProcessResult, String> {
-        let exe = self.resolve_flash_exe(preset_id)?;
+        let preset = self.resolve_flash_preset(None, preset_id)?;
         duthub_flash::FlashTester::real()
-            .list_devices(&exe)
+            .list_devices_preset(&preset)
             .map_err(|err| err.to_string())
+    }
+
+    fn resolve_unique_flash_target(
+        preset: &duthub_core::model::FlashToolPreset,
+    ) -> Result<Option<String>, String> {
+        if !preset.has_list() {
+            return Ok(None);
+        }
+        let preflight = duthub_flash::FlashTester::real()
+            .list_devices_preset(preset)
+            .map_err(|err| err.to_string())?;
+        let resolution = duthub_flash::resolve_flash_target(
+            &preset.list_parser,
+            &preflight.stdout,
+            &preflight.stderr,
+            None,
+            None,
+            None,
+        );
+        if resolution.ambiguous {
+            let candidates: Vec<String> = resolution
+                .candidates
+                .iter()
+                .map(|d| {
+                    d.target_id
+                        .as_deref()
+                        .unwrap_or(d.raw_line.as_str())
+                        .to_owned()
+                })
+                .collect();
+            return Err(format!(
+                "FLASH_AMBIGUOUS_DEVICE: multiple flashable devices detected ({}). Specify a target ID or disconnect extra devices.",
+                candidates.join(", ")
+            ));
+        }
+        if resolution.selected.is_none() {
+            return Err(
+                "FLASH_DEVICE_NOT_IN_LOADER: no flashable device detected in Loader or MaskROM mode"
+                    .to_owned(),
+            );
+        }
+        Ok(resolution.target_id)
     }
 
     /// Flash a firmware image (path inside DUT artifact directory or filename) to `dut_id`.
@@ -467,12 +568,13 @@ impl DaemonCore {
             )
             .map_err(|err| err.to_string())?
         };
-        let exe = self.resolve_flash_exe(preset_id)?;
+        let preset = self.resolve_flash_preset(Some(dut_id), preset_id)?;
+        let target_id = Self::resolve_unique_flash_target(&preset)?;
         let _ = self
             .device()
             .log_mark(dut_id, &format!("flash start {}", verified.display()));
         let res = duthub_flash::FlashTester::real()
-            .upgrade_firmware(&exe, &verified)
+            .upgrade_firmware_preset(&preset, &verified, target_id.as_deref())
             .map_err(|err| err.to_string())?;
         let status = if res.exit_code == Some(0) {
             "done"
@@ -483,7 +585,7 @@ impl DaemonCore {
         Ok(res)
     }
 
-    /// Reboot a connected Rockusb/Loader device via the flash tool.
+    /// Reboot a connected flashing device via the configured flash preset.
     pub fn flash_reboot(
         &self,
         dut_id: &str,
@@ -493,10 +595,11 @@ impl DaemonCore {
             .leases()
             .admit_queued_write(dut_id, &WriteIdentity::gui())
             .map_err(|err| err.message())?;
-        let exe = self.resolve_flash_exe(preset_id)?;
+        let preset = self.resolve_flash_preset(Some(dut_id), preset_id)?;
+        let target_id = Self::resolve_unique_flash_target(&preset)?;
         let _ = self.device().log_mark(dut_id, "flash reboot");
         duthub_flash::FlashTester::real()
-            .reboot_device(&exe)
+            .reboot_device_preset(&preset, target_id.as_deref())
             .map_err(|err| err.to_string())
     }
 
@@ -525,23 +628,7 @@ impl DaemonCore {
     #[must_use]
     pub fn lease_status(&self, dut_id: &str) -> LeaseView {
         let s = self.leases().status(dut_id);
-        let phase = match s.phase {
-            LeasePhase::Free => "free",
-            LeasePhase::Held => "held",
-            LeasePhase::Protected => "protected",
-            LeasePhase::NeedsInspection => "needs_inspection",
-        };
-        LeaseView {
-            dut_id: s.dut_id,
-            phase,
-            holder: s.holder,
-            session_name: s.session_name,
-            manual_control: self.leases().manual_control(),
-            occupied_secs: s.occupied_secs,
-            remaining_secs: s.remaining_secs,
-            generation: s.generation,
-            queue_len: s.queue_len,
-        }
+        LeaseView::from_status(&s, self.leases().manual_control())
     }
 
     /// Toggle global GUI Manual Control lock.

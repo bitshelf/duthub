@@ -38,6 +38,7 @@
   - At most one active lease per DUT (`DEFAULT_LEASE_TTL = 120s`, `QUEUE_CAP = 8`, `WAIT_POLL = 200ms`).
   - Acquiring/taking over increments fencing generation; renewal preserves it; restarts invalidate all leases.
   - Device boundary re-verifies lease ownership and generation before dispatch.
+  - Typing or writing from the GUI on a `Free` DUT does **not** auto-acquire a `LeaseHolder::Gui` lease; Agents retain default control until the operator explicitly activates Manual Takeover (`set_manual_control`) or per-DUT takeover (`force_takeover`). Unleased queued GUI writes carry an internal fence (`GUI_UNLEASED_FENCE`) that allows writes under manual takeover while rejecting writes if an Agent later acquires control or enters `Protected`/`NeedsInspection`.
   - `NeedsInspection` locks all writes while keeping read-only serial output/prompts visible; `LeaseStatus.inspection_op` records the triggering operation while `protected_op` stays `None`. Transitions invoke `ControlLeaseManager::set_change_callback` strictly after dropping the `states` mutex, raising/withdrawing `AlertCode::NeedsInspection` under `AlertSource::Flash` (separate from `AlertSource::AgentNotice` dedup). Operators clear the lock via desktop UI ("Mark safe & recover" in terminal banner, alert dialog, home card, or connection footer), TUI (`Ctrl+B s`), IPC `lease.resolve_inspection`, or CLI `duthubd --resolve-inspection <dut-id>`.
 - **Single-use approvals** `[crates/duthub-core/src/approval.rs:1-25]`: `APPROVAL_TTL_SECS = 300`, CSPRNG `apr-` tokens bound to `(dut_id, action, args_json)` SHA-256 hash; audit stores fingerprints only.
 - **Manual takeover**: revokes agent leases and blocks every write path (relay, power, reset, serial input, ADB, flash, upload) while keeping read/capture active.
@@ -47,7 +48,7 @@
 ### 4. Process Execution & Path Confinement
 
 - `ProcessRunner` `[crates/duthub-core/src/process.rs:1-25]` executes `Command::new(resolved).args(argv)` directly (never via shell strings), blocks `.bat`/`.cmd` implicit shell execution on Windows, caps stdout/stderr (`MAX_OUTPUT = 65_536`), kills the full process tree on timeout, and bounds pipe draining (`DRAIN_TIMEOUT = 5s`).
-- `duthub-flash::SAFE_ARGS` allowlists read-only probe flags (`["--help", "-h", "--version", "-V", "-?"]`) `[crates/duthub-flash/src/lib.rs:23]`.
+- `duthub-flash::SAFE_ARGS` allowlists read-only probe flags (`["--help", "-h", "--version", "-V", "-v", "-?"]`) `[crates/duthub-flash/src/lib.rs:30]`. Target device selectors (`LocationID` / serial) pass strict ASCII validation (no leading `-`, no whitespace or shell metacharacters) and command templates expand strictly into argv arrays with zero shell interpolation.
 - `workspace_fs` `[crates/duthub-core/src/workspace_fs.rs:1-80]` confines virtual `/` to `workDir` via `cap_std::fs::Dir`, rejecting dot-entries (`.duthub`, `.duthub-dut-id`, `.git`, `.env`), `..`, backslashes, `:`, control chars, symlinks/reparse points, Windows DOS reserved names, and unauthorized DUT folders.
 
 ### 5. Memory Safety & `mxc-sdk` OS Sandboxing

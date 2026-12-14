@@ -207,7 +207,7 @@ impl RuntimeMcpState {
         clippy::too_many_arguments,
         reason = "runtime state constructor injects all DaemonCore services in one call"
     )]
-    pub fn new(
+    pub(crate) fn new(
         config: Arc<ConfigStore>,
         device: Arc<DeviceService>,
         snapshot: Arc<std::sync::Mutex<duthub_mcp::snapshot::StateSnapshot>>,
@@ -251,34 +251,61 @@ impl RuntimeMcpState {
         }
     }
 
-    fn resolve_flash_executable(&self, preset_id: Option<&str>) -> Result<String, String> {
+    fn resolve_flash_preset(
+        &self,
+        dut_id: Option<&str>,
+        preset_id: Option<&str>,
+    ) -> Result<duthub_core::model::FlashToolPreset, String> {
         let cfg = self
             .tools_config
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dut_flash = dut_id.and_then(|id| {
+            self.config
+                .duts()
+                .duts
+                .into_iter()
+                .find(|d| d.id == id)
+                .map(|d| d.flash)
+        });
         let preset = if let Some(wanted) = preset_id.map(str::trim).filter(|s| !s.is_empty()) {
             cfg.flash_tools
                 .iter()
                 .find(|p| p.id == wanted || p.name.eq_ignore_ascii_case(wanted))
                 .ok_or_else(|| format!("flash preset not found: {wanted}"))?
+        } else if let Some(df) = dut_flash.as_ref() {
+            df.preset_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|pid| cfg.flash_tools.iter().find(|p| p.id == pid))
+                .or_else(|| {
+                    let exe = df.executable.trim();
+                    (!exe.is_empty())
+                        .then(|| {
+                            cfg.flash_tools
+                                .iter()
+                                .find(|p| p.executable.trim().eq_ignore_ascii_case(exe))
+                        })
+                        .flatten()
+                })
+                .or_else(|| cfg.flash_tools.iter().find(|p| p.is_upgrade_tool_like()))
+                .or_else(|| cfg.flash_tools.first())
+                .ok_or_else(|| "no flash tool preset is configured in settings.json".to_string())?
         } else {
             cfg.flash_tools
                 .iter()
-                .find(|p| {
-                    p.executable.to_ascii_lowercase().contains("upgrade_tool")
-                        || p.name.to_ascii_lowercase().contains("upgrade_tool")
-                })
+                .find(|p| p.is_upgrade_tool_like())
                 .or_else(|| cfg.flash_tools.first())
                 .ok_or_else(|| "no flash tool preset is configured in settings.json".to_string())?
         };
-        let exe = preset.executable.trim();
-        if exe.is_empty() {
+        if preset.executable.trim().is_empty() {
             return Err(format!(
                 "flash preset {} has no executable configured",
                 preset.id
             ));
         }
-        Ok(exe.to_owned())
+        Ok(preset.clone())
     }
 
     fn resolve_adb_executable(&self) -> String {
@@ -811,10 +838,31 @@ impl McpState for RuntimeMcpState {
         let devices = duthub_adb::AdbClient::real()
             .devices_l(&adb_spec)
             .map_err(|err| format!("ADB discovery failed: {err}"))?;
-        let target = devices
-            .iter()
-            .find(|d| d.serial == serial)
-            .ok_or_else(|| format!("bound ADB device {serial} is not connected"))?;
+        let Some(target) = devices.iter().find(|d| d.serial == serial) else {
+            let bound_serials: std::collections::HashSet<String> = {
+                let guard = lock_unpoisoned(&self.snapshot);
+                guard
+                    .duts
+                    .iter()
+                    .filter_map(|d| {
+                        d.adb_serial
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            };
+            let has_unbound = devices
+                .iter()
+                .any(|d| !bound_serials.contains(d.serial.trim()));
+            if has_unbound {
+                return Err(format!(
+                    "bound ADB device {serial} is not connected (host has unbound ADB device(s))"
+                ));
+            }
+            return Err(format!("bound ADB device {serial} is not connected"));
+        };
         if !matches!(target.state.as_str(), "device" | "recovery") {
             return Err(format!(
                 "bound ADB device {serial} is not ready (state: {})",
@@ -1124,10 +1172,35 @@ impl McpState for RuntimeMcpState {
         Err("flash_test is deprecated; use dut_control(action=\"flash_list\")".into())
     }
 
+    fn flash_preset_config(
+        &self,
+        dut_id: Option<&str>,
+        preset_id: Option<&str>,
+    ) -> Option<duthub_core::model::FlashToolPreset> {
+        self.resolve_flash_preset(dut_id, preset_id).ok()
+    }
+
     fn flash_list(&self, preset_id: Option<&str>) -> Result<ProcessResultDto, String> {
-        let exe = self.resolve_flash_executable(preset_id)?;
+        let preset = self.resolve_flash_preset(None, preset_id)?;
         let out = duthub_flash::FlashTester::real()
-            .list_devices(&exe)
+            .list_devices_preset(&preset)
+            .map_err(|err| err.to_string())?;
+        Ok(ProcessResultDto {
+            exit_code: out.exit_code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+            elapsed_ms: out.elapsed_ms,
+        })
+    }
+
+    fn flash_list_for_dut(
+        &self,
+        dut_id: &str,
+        preset_id: Option<&str>,
+    ) -> Result<ProcessResultDto, String> {
+        let preset = self.resolve_flash_preset(Some(dut_id), preset_id)?;
+        let out = duthub_flash::FlashTester::real()
+            .list_devices_preset(&preset)
             .map_err(|err| err.to_string())?;
         Ok(ProcessResultDto {
             exit_code: out.exit_code,
@@ -1142,6 +1215,17 @@ impl McpState for RuntimeMcpState {
         dut_id: &str,
         file_id: &str,
         preset_id: Option<&str>,
+        writer: WriteIdentity,
+    ) -> Result<ProcessResultDto, String> {
+        self.flash_update_target(dut_id, file_id, preset_id, None, writer)
+    }
+
+    fn flash_update_target(
+        &self,
+        dut_id: &str,
+        file_id: &str,
+        preset_id: Option<&str>,
+        target_id: Option<&str>,
         _writer: WriteIdentity,
     ) -> Result<ProcessResultDto, String> {
         let lease = self.device.lease_manager();
@@ -1155,12 +1239,20 @@ impl McpState for RuntimeMcpState {
         let verified_image =
             duthub_core::dut_artifacts::resolve_owned_file(&root, &dut.dut_id, &dut.name, file_id)
                 .map_err(|err| format!("file fence rejected firmware image: {err}"))?;
-        let exe = self.resolve_flash_executable(preset_id)?;
+        let preset = self.resolve_flash_preset(Some(dut_id), preset_id)?;
+        let mark_suffix = target_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(String::new, |tid| format!(" [target={tid}]"));
         let _ = self
             .device
-            .log_mark(dut_id, &format!("flash start {file_id}"));
+            .log_mark(dut_id, &format!("flash start {file_id}{mark_suffix}"));
         let dut_dir = root.join(&dut.name);
-        match duthub_flash::FlashTester::real().upgrade_firmware(&exe, &verified_image) {
+        match duthub_flash::FlashTester::real().upgrade_firmware_preset(
+            &preset,
+            &verified_image,
+            target_id,
+        ) {
             Ok(out) => {
                 let status = if out.exit_code == Some(0) {
                     "done"
@@ -1169,7 +1261,7 @@ impl McpState for RuntimeMcpState {
                 };
                 let _ = self
                     .device
-                    .log_mark(dut_id, &format!("flash {status} {file_id}"));
+                    .log_mark(dut_id, &format!("flash {status} {file_id}{mark_suffix}"));
                 Ok(ProcessResultDto {
                     exit_code: out.exit_code,
                     stdout: redact_host_dir(&out.stdout, &dut_dir),
@@ -1181,7 +1273,7 @@ impl McpState for RuntimeMcpState {
                 let msg = err.to_string();
                 let _ = self
                     .device
-                    .log_mark(dut_id, &format!("flash failed {file_id}"));
+                    .log_mark(dut_id, &format!("flash failed {file_id}{mark_suffix}"));
                 self.report_control_failure(dut_id, "flash_update", &msg);
                 Err(msg)
             }
@@ -1192,14 +1284,31 @@ impl McpState for RuntimeMcpState {
         &self,
         dut_id: &str,
         preset_id: Option<&str>,
+        writer: WriteIdentity,
+    ) -> Result<ProcessResultDto, String> {
+        self.flash_reboot_target(dut_id, preset_id, None, writer)
+    }
+
+    fn flash_reboot_target(
+        &self,
+        dut_id: &str,
+        preset_id: Option<&str>,
+        target_id: Option<&str>,
         _writer: WriteIdentity,
     ) -> Result<ProcessResultDto, String> {
         let lease = self.device.lease_manager();
         let _agent_action = Self::begin_agent_action(lease.as_ref())?;
-        let exe = self.resolve_flash_executable(preset_id)?;
-        let _ = self.device.log_mark(dut_id, "flash reboot");
+        let preset = self.resolve_flash_preset(Some(dut_id), preset_id)?;
+        let mark_label = target_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || "flash reboot".to_owned(),
+                |tid| format!("flash reboot [target={tid}]"),
+            );
+        let _ = self.device.log_mark(dut_id, &mark_label);
         let out = duthub_flash::FlashTester::real()
-            .reboot_device(&exe)
+            .reboot_device_preset(&preset, target_id)
             .map_err(|err| err.to_string())?;
         Ok(ProcessResultDto {
             exit_code: out.exit_code,
@@ -1414,6 +1523,10 @@ impl UserNotifier for RuntimeMcpState {
             Err(ReportRejection::Duplicate) => NotifyOutcome::Throttled(ThrottleReason::Dedup),
             Err(ReportRejection::Capacity) => NotifyOutcome::Throttled(ThrottleReason::Capacity),
         }
+    }
+
+    fn ui_connected(&self) -> Option<bool> {
+        Some(self.events_tx.receiver_count() > 0)
     }
 }
 

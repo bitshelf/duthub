@@ -125,6 +125,9 @@ pub enum AlertCode {
     /// A DUT folder still carries the owner marker of a removed DUT; the
     /// operator decides whether the configured DUT takes it over.
     DutDirectoryOrphaned,
+    /// A protected operation ended with an unknown outcome and locked the DUT
+    /// until the operator inspects hardware and marks it safe to recover.
+    NeedsInspection,
 }
 
 /// Structured alert message carried over IPC so remote clients render in their
@@ -233,6 +236,13 @@ impl AlertText {
                             lookup("directory"),
                             lookup("owner"),
                             lookup("dut")
+                        ),
+                    ),
+                    AlertCode::NeedsInspection => (
+                        format!("{} requires manual safety inspection", lookup("dut")),
+                        format!(
+                            "Previous protected operation ({}) ended with an unknown outcome. Serial output/prompt may remain visible (read-only), but all serial, ADB, and hardware writes are intercepted until you inspect the hardware and click 'Mark safe & recover'.",
+                            lookup("op")
                         ),
                     ),
                 }
@@ -710,5 +720,32 @@ mod tests {
         assert_eq!(title, "RK3576 folder ownership needs a decision");
         assert!(detail.contains("'RK3576' belongs to a removed DUT (dut-dead)"));
         assert!(detail.contains("Take it over"));
+    }
+
+    #[test]
+    fn needs_inspection_alert_roundtrips_and_explains_read_only_serial() {
+        let item = AlertItem {
+            id: 9,
+            text: AlertText::templated(
+                AlertCode::NeedsInspection,
+                vec![
+                    ("dut".into(), "DUT-0001".into()),
+                    ("op".into(), "flash_update image/update.img".into()),
+                ],
+            ),
+            source: AlertSource::Flash,
+            level: AlertLevel::Error,
+            at: 100,
+            dut_id: "dut-1".into(),
+            repeat: 0,
+        };
+        let encoded = serde_json::to_string(&item).unwrap();
+        let decoded: AlertItem = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(item, decoded);
+        let (title, detail) = decoded.text.fallback_english();
+        assert!(title.contains("DUT-0001"), "{title}");
+        assert!(detail.contains("flash_update image/update.img"), "{detail}");
+        assert!(detail.contains("read-only"), "{detail}");
+        assert!(detail.contains("Mark safe & recover"), "{detail}");
     }
 }

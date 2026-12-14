@@ -43,6 +43,10 @@ enum CliAction {
     Stop {
         config_dir: Option<PathBuf>,
     },
+    ResolveInspection {
+        config_dir: Option<PathBuf>,
+        dut_id: String,
+    },
     Help,
 }
 
@@ -57,6 +61,7 @@ fn parse_args(iter: impl IntoIterator<Item = String>) -> Result<CliAction, Strin
     let mut allow_autostart = true;
     let mut is_status = false;
     let mut is_stop = false;
+    let mut resolve_inspection_dut: Option<String> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -95,6 +100,16 @@ fn parse_args(iter: impl IntoIterator<Item = String>) -> Result<CliAction, Strin
             "--no-protocol-servers" => no_protocol_servers = true,
             "--status" => is_status = true,
             "--stop" => is_stop = true,
+            "--resolve-inspection" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--resolve-inspection requires a DUT ID".to_owned())?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err("--resolve-inspection requires a non-empty DUT ID".to_owned());
+                }
+                resolve_inspection_dut = Some(trimmed.to_owned());
+            }
             "-h" | "--help" => return Ok(CliAction::Help),
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -112,6 +127,9 @@ fn parse_args(iter: impl IntoIterator<Item = String>) -> Result<CliAction, Strin
     }
     if is_stop {
         return Ok(CliAction::Stop { config_dir });
+    }
+    if let Some(dut_id) = resolve_inspection_dut {
+        return Ok(CliAction::ResolveInspection { config_dir, dut_id });
     }
     Ok(CliAction::Run {
         config_dir,
@@ -174,7 +192,7 @@ async fn run_action(action: CliAction) -> ExitCode {
     match action {
         CliAction::Help => {
             println!(
-                "duthubd {}\nUsage:\n  duthubd [--daemon] [--workdir <dir>] [--idle-secs <n>] [--parent-pid <pid>]\n  duthubd --status [--workdir <dir>]\n  duthubd --stop [--workdir <dir>]\n  duthubd bridge [--workdir <dir>] [--no-autostart]",
+                "duthubd {}\nUsage:\n  duthubd [--daemon] [--workdir <dir>] [--idle-secs <n>] [--parent-pid <pid>]\n  duthubd --status [--workdir <dir>]\n  duthubd --stop [--workdir <dir>]\n  duthubd --resolve-inspection <dut-id> [--config-dir <dir>]\n  duthubd bridge [--workdir <dir>] [--no-autostart]",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
@@ -217,6 +235,19 @@ async fn run_action(action: CliAction) -> ExitCode {
                 }
                 Err(err) => {
                     eprintln!("duthubd --stop failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        CliAction::ResolveInspection { config_dir, dut_id } => {
+            let (cfg, _, _) = resolve_paths(config_dir.as_deref(), None);
+            match resolve_inspection_on_daemon(&cfg, &dut_id).await {
+                Ok(phase) => {
+                    println!("duthubd resolved inspection lock for dut={dut_id} (phase={phase})");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("duthubd --resolve-inspection failed: {err}");
                     ExitCode::from(1)
                 }
             }
@@ -274,6 +305,32 @@ async fn stop_running_daemon(config_dir: &Path) -> anyhow::Result<()> {
         .await
         .map_err(|err| anyhow::anyhow!("shutdown request failed: {err}"))?;
     Ok(())
+}
+
+async fn resolve_inspection_on_daemon(config_dir: &Path, dut_id: &str) -> anyhow::Result<String> {
+    let record = read_daemon_record(config_dir)
+        .map_err(anyhow::Error::msg)?
+        .ok_or_else(|| anyhow::anyhow!("daemon.json not found"))?;
+    let stream = connect_local(&record.endpoint)
+        .await
+        .with_context(|| format!("failed to connect to {}", record.endpoint))?;
+    let client = IpcClient::connect_stream(stream, "duthubd-recover", &record.token, "en-US")
+        .await
+        .map_err(|err| anyhow::anyhow!("handshake failed: {err}"))?;
+    let reply = client
+        .call(
+            Method::LeaseResolveInspection,
+            serde_json::json!({ "dutId": dut_id, "safe": true }),
+        )
+        .await
+        .map_err(|err| anyhow::anyhow!("lease.resolve_inspection failed: {err}"))?;
+    let phase = reply
+        .get("lease")
+        .and_then(|l| l.get("phase"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    Ok(phase)
 }
 
 async fn run_daemon(
@@ -487,5 +544,30 @@ async fn wait_for_termination_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_supports_resolve_inspection_and_rejects_missing_id() {
+        let action = parse_args(["--resolve-inspection".to_owned(), "dut-42".to_owned()])
+            .expect("parse resolve-inspection");
+        assert!(matches!(
+            action,
+            CliAction::ResolveInspection { config_dir: None, ref dut_id } if dut_id == "dut-42"
+        ));
+
+        let err = parse_args(["--resolve-inspection".to_owned()])
+            .err()
+            .expect("missing dut id must fail");
+        assert!(err.contains("requires a DUT ID"), "{err}");
+
+        let empty = parse_args(["--resolve-inspection".to_owned(), "   ".to_owned()])
+            .err()
+            .expect("blank dut id must fail");
+        assert!(empty.contains("non-empty"), "{empty}");
     }
 }

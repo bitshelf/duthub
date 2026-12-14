@@ -33,6 +33,9 @@ struct FlashTransferFixture {
     approval: duthub_core::ApprovalManager,
     flashed: Mutex<Vec<String>>,
     locale: Mutex<duthub_mcp::i18n::McpLocale>,
+    flash_list_result: Mutex<Result<ProcessResultDto, String>>,
+    flash_update_override: Mutex<Option<Result<ProcessResultDto, String>>>,
+    flash_targets: Mutex<Vec<Option<String>>>,
 }
 
 impl FlashTransferFixture {
@@ -66,6 +69,14 @@ impl FlashTransferFixture {
             approval: duthub_core::ApprovalManager::new(),
             flashed: Mutex::new(Vec::new()),
             locale: Mutex::new(duthub_mcp::i18n::McpLocale::ZhCn),
+            flash_list_result: Mutex::new(Ok(ProcessResultDto {
+                exit_code: Some(0),
+                stdout: "DevNo=1\tVid=0x2207,Pid=0x350e,LocationID=101\tMode=Loader\n".into(),
+                stderr: String::new(),
+                elapsed_ms: 10,
+            })),
+            flash_update_override: Mutex::new(None),
+            flash_targets: Mutex::new(Vec::new()),
         })
     }
 
@@ -298,13 +309,32 @@ impl McpState for FlashTransferFixture {
         Err("deprecated".into())
     }
 
+    fn flash_list(&self, _preset_id: Option<&str>) -> Result<ProcessResultDto, String> {
+        self.flash_list_result.lock().unwrap().clone()
+    }
+
     fn flash_update(
         &self,
         dut_id: &str,
         file_id: &str,
+        preset_id: Option<&str>,
+        writer: WriteIdentity,
+    ) -> Result<ProcessResultDto, String> {
+        self.flash_update_target(dut_id, file_id, preset_id, None, writer)
+    }
+
+    fn flash_update_target(
+        &self,
+        dut_id: &str,
+        file_id: &str,
         _preset_id: Option<&str>,
+        target_id: Option<&str>,
         _writer: WriteIdentity,
     ) -> Result<ProcessResultDto, String> {
+        self.flash_targets
+            .lock()
+            .unwrap()
+            .push(target_id.map(str::to_owned));
         let verified = duthub_core::dut_artifacts::resolve_owned_file(
             &self.artifact_root,
             dut_id,
@@ -316,6 +346,9 @@ impl McpState for FlashTransferFixture {
             .lock()
             .unwrap()
             .push(verified.file_name().unwrap().to_string_lossy().into_owned());
+        if let Some(custom) = self.flash_update_override.lock().unwrap().take() {
+            return custom;
+        }
         Ok(ProcessResultDto {
             exit_code: Some(0),
             stdout: "Upgrade firmware ok.".into(),
@@ -1009,6 +1042,365 @@ async fn streaming_put_tus_h2c_flash_and_log_export_enforce_least_privilege() {
     mcp_client.cancel().await.ok();
     drop(http);
     drop(h2c);
+    let stopped = tokio::task::spawn_blocking(move || {
+        handle.shutdown_and_join_with_timeout(Duration::from_secs(3))
+    })
+    .await
+    .unwrap();
+    assert!(stopped);
+}
+
+#[tokio::test]
+async fn flash_update_preflight_and_non_destructive_failure_avoid_false_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = AuditSink::at_dir(tmp.path().join("audit"));
+    let lease = Arc::new(ControlLeaseManager::new(Some(audit.clone())));
+    let state = FlashTransferFixture::new(tmp.path(), lease.clone());
+    std::fs::write(
+        tmp.path().join("DUT-2").join("image").join("update.img"),
+        b"FAKE-IMG",
+    )
+    .ok()
+    .unwrap_or_else(|| {
+        std::fs::create_dir_all(tmp.path().join("DUT-2").join("image")).unwrap();
+        std::fs::write(
+            tmp.path().join("DUT-2").join("image").join("update.img"),
+            b"FAKE-IMG",
+        )
+        .unwrap();
+    });
+
+    let mut settings = AgentAccessSettings {
+        enabled: true,
+        ..AgentAccessSettings::default()
+    };
+    let flash_token = duthub_core::agent_access::generate_token();
+    let cred = duthub_core::agent_access::AgentCredential {
+        id: "cred-flash".into(),
+        agent_name: "Flasher".into(),
+        token: flash_token.clone(),
+        enabled: true,
+        grants: vec![DutGrant {
+            dut_id: "dut-2".into(),
+            actions: vec![DutAction::Read, DutAction::Flash, DutAction::Adb],
+        }],
+        listener_id: Some("dut-2-preflight".into()),
+    };
+    settings.agents.push(cred);
+    settings
+        .listeners
+        .push(duthub_core::agent_access::AgentListener {
+            id: "dut-2-preflight".into(),
+            port: 0,
+            dut_id: Some("dut-2".into()),
+        });
+    let auth = AgentAccessRuntime::from_settings(settings);
+    let ctx = Arc::new(AccessContext::new(auth, lease.clone(), audit));
+
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = std_listener.local_addr().unwrap().port();
+    let handle = duthub_mcp::transport::spawn_http_listener_on(
+        std_listener,
+        state.clone(),
+        Some(ctx),
+        Some(Arc::from("dut-2-preflight")),
+        Some(Arc::from("dut-2")),
+        Some(Arc::new(RecordingNotifier::default())),
+    )
+    .expect("spawn listener");
+
+    let client = serve_client(
+        ClientConfig::default(),
+        StreamableHttpClientTransport::with_client(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            StreamableHttpClientTransportConfig::with_uri(format!("http://127.0.0.1:{port}/mcp"))
+                .auth_header(flash_token),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // Case 1: Board not in Loader/MaskROM -> FLASH_DEVICE_NOT_IN_LOADER without calling flash_update or locking DUT.
+    *state.flash_list_result.lock().unwrap() = Ok(ProcessResultDto {
+        exit_code: Some(0),
+        stdout: "List of rockusb connected(0)\r\n".into(),
+        stderr: String::new(),
+        elapsed_ms: 8,
+    });
+    let lease_resp = call_tool_json(
+        &client,
+        "dut_control",
+        json!({"dutId": "dut-2", "action": "acquire_lease", "sessionName": "preflight-e2e"}),
+    )
+    .await
+    .unwrap();
+    let lease_id = lease_resp["leaseId"].as_str().unwrap().to_owned();
+
+    let err = call_tool_json(
+        &client,
+        "dut_control",
+        json!({
+            "dutId": "dut-2",
+            "action": "flash_update",
+            "fileId": "image/update.img",
+            "leaseId": lease_id
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("FLASH_DEVICE_NOT_IN_LOADER"), "{err}");
+    assert!(err.contains("reboot_loader"), "{err}");
+    assert!(state.flashed.lock().unwrap().is_empty());
+    assert_eq!(
+        lease.status("dut-2").phase,
+        duthub_core::lease::LeasePhase::Held,
+        "explicit lease must stay Held after preflight rejection"
+    );
+
+    // Case 2: TOCTOU — flash_list saw Loader, but upgrade_tool exited 255 with no rockusb device.
+    *state.flash_list_result.lock().unwrap() = Ok(ProcessResultDto {
+        exit_code: Some(0),
+        stdout: "DevNo=1\tMode=Loader\n".into(),
+        stderr: String::new(),
+        elapsed_ms: 8,
+    });
+    *state.flash_update_override.lock().unwrap() = Some(Ok(ProcessResultDto {
+        exit_code: Some(255),
+        stdout: "Using D:\\soft\\PlatformTools\\config.ini\r\r\nNo found any rockusb device,please plug device in!\r\r\n".into(),
+        stderr: String::new(),
+        elapsed_ms: 402,
+    }));
+    let toctou = call_tool_json(
+        &client,
+        "dut_control",
+        json!({
+            "dutId": "dut-2",
+            "action": "flash_update",
+            "fileId": "image/update.img",
+            "leaseId": lease_id
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(toctou["ok"], false);
+    assert_eq!(toctou["needsInspection"], false);
+    assert_eq!(
+        lease.status("dut-2").phase,
+        duthub_core::lease::LeasePhase::Free,
+        "non-destructive no-device exit must not enter NeedsInspection"
+    );
+
+    // Case 3: Genuine mid-flash fault -> enters NeedsInspection with read-only serial & recovery hint.
+    *state.flash_update_override.lock().unwrap() = Some(Ok(ProcessResultDto {
+        exit_code: Some(1),
+        stdout: "Downloading firmware...\nUSB transfer failed\n".into(),
+        stderr: String::new(),
+        elapsed_ms: 5000,
+    }));
+    let fault = call_tool_json(
+        &client,
+        "dut_control",
+        json!({
+            "dutId": "dut-2",
+            "action": "flash_update",
+            "fileId": "image/update.img"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fault["ok"], false);
+    assert_eq!(fault["needsInspection"], true);
+    assert_eq!(
+        lease.status("dut-2").phase,
+        duthub_core::lease::LeasePhase::NeedsInspection
+    );
+    let hint = fault["nextActionHint"].as_str().unwrap_or_default();
+    assert!(hint.contains("read-only"), "{hint}");
+    assert!(hint.contains("Mark safe & recover"), "{hint}");
+
+    let status = call_tool_json(&client, "dut_status", json!({"dutId": "dut-2"}))
+        .await
+        .unwrap();
+    assert_eq!(status["dutState"], "needs_inspection");
+    let status_hint = status["nextActionHint"].as_str().unwrap_or_default();
+    assert!(status_hint.contains("read-only"), "{status_hint}");
+    assert!(
+        status_hint.contains("--resolve-inspection"),
+        "{status_hint}"
+    );
+
+    let blocked = call_tool_json(
+        &client,
+        "dut_control",
+        json!({"dutId": "dut-2", "action": "flash_reboot"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(blocked.contains("operator inspection"), "{blocked}");
+    assert!(blocked.contains("安全恢复"), "{blocked}");
+    assert!(blocked.contains("--resolve-inspection"), "{blocked}");
+
+    client.cancel().await.ok();
+    let stopped = tokio::task::spawn_blocking(move || {
+        handle.shutdown_and_join_with_timeout(Duration::from_secs(3))
+    })
+    .await
+    .unwrap();
+    assert!(stopped);
+}
+
+#[tokio::test]
+async fn flash_multi_device_excludes_openharmony_gadget_and_locks_new_bootrom_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = AuditSink::at_dir(tmp.path().join("audit"));
+    let lease = Arc::new(ControlLeaseManager::new(Some(audit.clone())));
+    let state = FlashTransferFixture::new(tmp.path(), lease.clone());
+    std::fs::create_dir_all(tmp.path().join("DUT-2").join("image")).unwrap();
+    std::fs::write(
+        tmp.path().join("DUT-2").join("image").join("update.img"),
+        b"FAKE-IMG",
+    )
+    .unwrap();
+
+    let mut settings = AgentAccessSettings {
+        enabled: true,
+        ..AgentAccessSettings::default()
+    };
+    let flash_token = duthub_core::agent_access::generate_token();
+    settings
+        .agents
+        .push(duthub_core::agent_access::AgentCredential {
+            id: "cred-multi".into(),
+            agent_name: "MultiFlasher".into(),
+            token: flash_token.clone(),
+            enabled: true,
+            grants: vec![DutGrant {
+                dut_id: "dut-2".into(),
+                actions: vec![DutAction::Read, DutAction::Flash, DutAction::Relay],
+            }],
+            listener_id: Some("dut-2-multi".into()),
+        });
+    settings
+        .listeners
+        .push(duthub_core::agent_access::AgentListener {
+            id: "dut-2-multi".into(),
+            port: 0,
+            dut_id: Some("dut-2".into()),
+        });
+    let auth = AgentAccessRuntime::from_settings(settings);
+    let ctx = Arc::new(AccessContext::new(auth, lease.clone(), audit));
+
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = std_listener.local_addr().unwrap().port();
+    let handle = duthub_mcp::transport::spawn_http_listener_on(
+        std_listener,
+        state.clone(),
+        Some(ctx),
+        Some(Arc::from("dut-2-multi")),
+        Some(Arc::from("dut-2")),
+        Some(Arc::new(RecordingNotifier::default())),
+    )
+    .expect("spawn listener");
+
+    let client = serve_client(
+        ClientConfig::default(),
+        StreamableHttpClientTransport::with_client(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            StreamableHttpClientTransportConfig::with_uri(format!("http://127.0.0.1:{port}/mcp"))
+                .auth_header(flash_token),
+        ),
+    )
+    .await
+    .unwrap();
+
+    let oh_only = "List of rockusb connected(1)\r\nDevNo=1\tVid=0x2207,Pid=0x5000,LocationID=212\tMode=Maskrom\tSerialNo=ff01ffdeadbeef\r\n";
+    let both_devs = "List of rockusb connected(2)\r\nDevNo=1\tVid=0x2207,Pid=0x5000,LocationID=212\tMode=Maskrom\tSerialNo=ff01ffdeadbeef\r\nDevNo=2\tVid=0x2207,Pid=0x350b,LocationID=3133\tMode=Maskrom\tSerialNo=\r\n";
+    let two_real = "List of rockusb connected(2)\r\nDevNo=1\tVid=0x2207,Pid=0x350b,LocationID=1111\tMode=Maskrom\tSerialNo=\r\nDevNo=2\tVid=0x2207,Pid=0x350b,LocationID=2222\tMode=Maskrom\tSerialNo=\r\n";
+
+    // 1. OpenHarmony gadget alone must report `inMaskrom: false` and refuse `flash_update`.
+    *state.flash_list_result.lock().unwrap() = Ok(ProcessResultDto {
+        exit_code: Some(0),
+        stdout: oh_only.into(),
+        stderr: String::new(),
+        elapsed_ms: 5,
+    });
+    let pre = call_tool_json(
+        &client,
+        "dut_control",
+        json!({"dutId": "dut-2", "action": "flash_list", "captureBaseline": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pre["inMaskrom"], false);
+    assert_eq!(pre["inLoader"], false);
+    assert_eq!(pre["baselineCaptured"], true);
+
+    let err_oh = call_tool_json(
+        &client,
+        "dut_control",
+        json!({"dutId": "dut-2", "action": "flash_update", "fileId": "image/update.img"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err_oh.contains("FLASH_DEVICE_NOT_IN_LOADER"), "{err_oh}");
+    assert_eq!(
+        lease.status("dut-2").phase,
+        duthub_core::lease::LeasePhase::Free
+    );
+
+    // 2. Real RK3588 BootROM appears alongside OpenHarmony gadget -> diff locks LocationID=3133.
+    *state.flash_list_result.lock().unwrap() = Ok(ProcessResultDto {
+        exit_code: Some(0),
+        stdout: both_devs.into(),
+        stderr: String::new(),
+        elapsed_ms: 5,
+    });
+    let after_list = call_tool_json(
+        &client,
+        "dut_control",
+        json!({"dutId": "dut-2", "action": "flash_list"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_list["inMaskrom"], true);
+    assert_eq!(after_list["targetLocationId"], "3133");
+    assert_eq!(after_list["selectionSource"], "baseline_diff");
+
+    let flashed = call_tool_json(
+        &client,
+        "dut_control",
+        json!({"dutId": "dut-2", "action": "flash_update", "fileId": "image/update.img"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(flashed["ok"], true);
+    assert_eq!(flashed["targetLocationId"], "3133");
+    assert_eq!(
+        *state.flash_targets.lock().unwrap(),
+        vec![Some("3133".to_owned())]
+    );
+
+    // 3. Two real MaskROM devices without baseline -> fail closed with FLASH_AMBIGUOUS_DEVICE.
+    *state.flash_list_result.lock().unwrap() = Ok(ProcessResultDto {
+        exit_code: Some(0),
+        stdout: two_real.into(),
+        stderr: String::new(),
+        elapsed_ms: 5,
+    });
+    let amb = call_tool_json(
+        &client,
+        "dut_control",
+        json!({"dutId": "dut-2", "action": "flash_update", "fileId": "image/update.img"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(amb.contains("FLASH_AMBIGUOUS_DEVICE"), "{amb}");
+    assert_eq!(
+        lease.status("dut-2").phase,
+        duthub_core::lease::LeasePhase::Free
+    );
+
+    client.cancel().await.ok();
     let stopped = tokio::task::spawn_blocking(move || {
         handle.shutdown_and_join_with_timeout(Duration::from_secs(3))
     })

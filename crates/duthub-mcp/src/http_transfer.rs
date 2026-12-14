@@ -479,7 +479,7 @@ impl HttpTransferState {
                     "error": "needs_inspection",
                     "code": "NEEDS_INSPECTION",
                     "dutId": dut_id,
-                    "hint": "DUT is locked for human inspection after a hardware fault; call notify_user and wait for operator clearance."
+                    "hint": "DUT is locked for human inspection after a hardware fault. Serial output/prompt may remain visible (read-only), while writes and uploads are intercepted. Ask the operator to inspect the hardware and click 'Mark safe & recover' in duthub's terminal banner, alert dialog, or Connection panel (or run 'duthubd --resolve-inspection <dutId>')."
                 }),
             ))),
             LeasePhase::Free | LeasePhase::Held => Ok(()),

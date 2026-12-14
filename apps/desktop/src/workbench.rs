@@ -118,6 +118,8 @@ pub struct Workbench {
     pub(crate) active_relay_holds: BTreeMap<(String, String), u8>,
     pub(crate) manual_control: bool,
     pub(crate) status_toast: Option<String>,
+    last_write_error_toast_at: Option<Instant>,
+    last_write_error_refresh: HashMap<String, Instant>,
     // Full-window Settings overlay
     pub(crate) settings_overlay: Option<SettingsPage>,
     pub(crate) settings_ui: SettingsUiState,
@@ -223,6 +225,8 @@ impl Workbench {
             active_relay_holds: BTreeMap::new(),
             manual_control: false,
             status_toast: None,
+            last_write_error_toast_at: None,
+            last_write_error_refresh: HashMap::new(),
             settings_overlay: None,
             settings_ui: SettingsUiState::default(),
             settings_search: String::new(),
@@ -448,9 +452,86 @@ impl Workbench {
                 .unwrap_or("global");
             if let Ok(lease) = self.core.lease_status(query_dut) {
                 self.manual_control = lease.manual_control;
+                if !lease.dut_id.is_empty() && lease.dut_id != "global" {
+                    self.conn.lease_cache.insert(lease.dut_id.clone(), lease);
+                }
             }
         } else {
             self.manual_control = false;
+        }
+    }
+
+    /// Resolve a DUT's `needs_inspection` safety lock and update UI state immediately.
+    pub(crate) fn resolve_inspection(&mut self, dut_id: &str, cx: &mut Context<Self>) {
+        match self.core.lease_resolve_inspection(dut_id, true) {
+            Ok(()) => {
+                self.alerts
+                    .retain(|a| !(a.dut_id == dut_id && a.source == AlertSource::Flash));
+                if let Some(entry) = self.conn.lease_cache.get_mut(dut_id) {
+                    "free".clone_into(&mut entry.phase);
+                    entry.holder = None;
+                    entry.session_name = None;
+                    entry.inspection_op = None;
+                    entry.protected_op = None;
+                }
+                if self.alerts.is_empty()
+                    && let Some(tray) = self.tray.as_ref()
+                {
+                    tray.stop_taskbar_flash();
+                }
+                self.status_toast = Some(i18n::label("leaseInspectionRecovered").to_owned());
+                self.refresh_connection_runtime_info(dut_id, cx);
+            }
+            Err(err) => {
+                self.status_toast = Some(i18n::message(
+                    "leaseInspectionRecoverFailed",
+                    &[("error", &err.to_string())],
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Surface an async or sync `session.write` rejection without blocking keystrokes.
+    pub(crate) fn handle_serial_write_error(
+        &mut self,
+        dut_id: &str,
+        err_msg: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let should_refresh = self
+            .last_write_error_refresh
+            .get(dut_id)
+            .is_none_or(|ts| ts.elapsed() >= Duration::from_secs(2));
+        if should_refresh {
+            self.last_write_error_refresh
+                .insert(dut_id.to_owned(), Instant::now());
+            self.refresh_connection_runtime_info(dut_id, cx);
+        }
+        let cached_phase = self.conn.lease_cache.get(dut_id).map(|l| l.phase.as_str());
+        // Suppress write-blocked popups during normal protected operations such as flashing.
+        if err_msg.contains("protected")
+            || err_msg.contains("Protected")
+            || cached_phase == Some("protected")
+        {
+            return;
+        }
+        let should_toast = self
+            .last_write_error_toast_at
+            .is_none_or(|ts| ts.elapsed() >= Duration::from_secs(2));
+        if should_toast {
+            self.last_write_error_toast_at = Some(Instant::now());
+            let msg = if err_msg.contains("operator inspection")
+                || err_msg.contains("NeedsInspection")
+                || cached_phase == Some("needs_inspection")
+            {
+                i18n::label("serialWriteBlockedNeedsInspection").to_owned()
+            } else if err_msg.contains("held by") || err_msg.contains("Busy") {
+                i18n::message("serialWriteBlockedBusy", &[("detail", err_msg)])
+            } else {
+                err_msg.to_owned()
+            };
+            self.status_toast = Some(msg);
         }
     }
 
@@ -461,6 +542,7 @@ impl Workbench {
         let core = self.core.clone();
         let generation = self.target_generation;
         let selected_dut = self.selected_dut_id.clone();
+        let dut_ids: Vec<String> = self.duts.iter().map(|d| d.id.clone()).collect();
         cx.spawn(async move |weak, cx| {
             let loaded = cx
                 .background_executor()
@@ -473,6 +555,10 @@ impl Workbench {
                         .as_deref()
                         .and_then(|dut| core.agent_transcript(dut).ok());
                     let tools_status = core.tools_status().ok();
+                    let leases: Vec<_> = dut_ids
+                        .into_iter()
+                        .filter_map(|id| core.lease_status(&id).ok())
+                        .collect();
                     (
                         ports,
                         mcp_status,
@@ -480,51 +566,56 @@ impl Workbench {
                         agent_sessions,
                         agent_transcript,
                         tools_status,
+                        leases,
                     )
                 })
                 .await;
-            let _ =
-                weak.update(cx, |this, cx| {
-                    if this.quitting || this.target_generation != generation {
-                        return;
-                    }
-                    let (
-                        ports,
-                        mcp_status,
-                        mcp_export,
-                        agent_sessions,
-                        agent_transcript,
-                        tools_status,
-                    ) = loaded;
-                    if let Some(ports) = ports {
-                        this.ports = ports;
-                    }
-                    if mcp_status.is_some() {
-                        this.mcp_status = mcp_status;
-                    }
-                    if mcp_export.is_some() {
-                        this.mcp_export = mcp_export;
-                    }
-                    if !this
-                        .settings
-                        .agent_access
-                        .agents
-                        .iter()
-                        .any(|cred| this.settings.agent_access.is_generic_credential(cred))
-                    {
-                        this.refresh_config();
-                    }
-                    if let Some(list) = agent_sessions {
-                        this.agent_sessions = list;
-                    }
-                    if let Some(entries) = agent_transcript {
-                        this.agent_transcript = entries;
-                    }
-                    if let Some(tools) = tools_status {
-                        this.tools_status = tools;
-                    }
-                    cx.notify();
-                });
+            let _ = weak.update(cx, |this, cx| {
+                if this.quitting || this.target_generation != generation {
+                    return;
+                }
+                let (
+                    ports,
+                    mcp_status,
+                    mcp_export,
+                    agent_sessions,
+                    agent_transcript,
+                    tools_status,
+                    leases,
+                ) = loaded;
+                if let Some(ports) = ports {
+                    this.ports = ports;
+                }
+                if mcp_status.is_some() {
+                    this.mcp_status = mcp_status;
+                }
+                if mcp_export.is_some() {
+                    this.mcp_export = mcp_export;
+                }
+                if !this
+                    .settings
+                    .agent_access
+                    .agents
+                    .iter()
+                    .any(|cred| this.settings.agent_access.is_generic_credential(cred))
+                {
+                    this.refresh_config();
+                }
+                if let Some(list) = agent_sessions {
+                    this.agent_sessions = list;
+                }
+                if let Some(entries) = agent_transcript {
+                    this.agent_transcript = entries;
+                }
+                if let Some(tools) = tools_status {
+                    this.tools_status = tools;
+                }
+                for lease in leases {
+                    this.manual_control = lease.manual_control;
+                    this.conn.lease_cache.insert(lease.dut_id.clone(), lease);
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -865,6 +956,13 @@ impl Workbench {
                         changed = true;
                         pending_usb_shell = Some((dut_id, screen));
                     }
+                    Ok(ServerEvent::LeaseChanged { lease }) => {
+                        changed = true;
+                        self.manual_control = lease.manual_control;
+                        if !lease.dut_id.is_empty() {
+                            self.conn.lease_cache.insert(lease.dut_id.clone(), lease);
+                        }
+                    }
                     Ok(ServerEvent::DaemonStopping) => {
                         changed = true;
                         self.core.mark_stale("daemon stopping");
@@ -897,6 +995,11 @@ impl Workbench {
             && self.side_panel.dut_id.as_deref() == Some(dut_id.as_str())
         {
             self.apply_usb_shell_screen(screen, false);
+        }
+
+        if let Some((dut_id, err_msg)) = self.core.take_serial_write_error() {
+            self.handle_serial_write_error(&dut_id, &err_msg, cx);
+            changed = true;
         }
 
         // Trigger taskbar flash, tray icon shake, and balloon notifications for new alerts.
@@ -1407,6 +1510,12 @@ impl Workbench {
             self.refresh_screen_for(dut_id);
         }
         self.refresh_node_summary();
+        if self.is_live()
+            && let Ok(lease) = self.core.lease_status(dut_id)
+        {
+            self.manual_control = lease.manual_control;
+            self.conn.lease_cache.insert(lease.dut_id.clone(), lease);
+        }
     }
 
     fn close_dut_tab(&mut self, dut_id: &str) {
@@ -2192,10 +2301,15 @@ impl Workbench {
             let open = self.is_dut_open(dut_id);
             let buf = self.terminals.get(dut_id);
             let link_red = !open || buf.is_some_and(|b| b.disconnected_reason.is_some());
+            let needs_inspection = self
+                .conn
+                .lease_cache
+                .get(dut_id)
+                .is_some_and(|l| l.phase == "needs_inspection");
             let garbled = buf
                 .and_then(|b| b.snapshot.as_ref())
                 .is_some_and(|snap| snap.garbled.level == GarbleLevel::Garbled);
-            let dot_color = if link_red {
+            let dot_color = if link_red || needs_inspection {
                 p.red
             } else if garbled {
                 p.warn
@@ -2869,7 +2983,13 @@ impl Workbench {
 
         for dut in &self.duts {
             let open = self.is_dut_open(&dut.id);
+            let needs_inspection = self
+                .conn
+                .lease_cache
+                .get(&dut.id)
+                .is_some_and(|l| l.phase == "needs_inspection");
             let dut_open_id = dut.id.clone();
+            let dut_recover_id = dut.id.clone();
             let dut_edit = dut.clone();
             let dut_del_id = dut.id.clone();
             let dut_del_name = dut.name.clone();
@@ -2889,7 +3009,13 @@ impl Workbench {
                     .rounded(px(10.0))
                     .bg(p.surface)
                     .border_1()
-                    .border_color(if open { p.accent } else { p.border })
+                    .border_color(if needs_inspection {
+                        p.red
+                    } else if open {
+                        p.accent
+                    } else {
+                        p.border
+                    })
                     .cursor_pointer()
                     .hover(|s| s.border_color(p.accent).bg(p.raised))
                     .flex()
@@ -3030,6 +3156,46 @@ impl Workbench {
                                 )
                             }),
                     )
+                    .when(needs_inspection, |card| {
+                        card.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .pt(px(4.0))
+                                .border_t_1()
+                                .border_color(p.line)
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(p.red)
+                                        .child(i18n::label("mcpLeaseNeedsInspection")),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("home-recover-{}", dut.id)))
+                                        .test_support()
+                                        .px(px(7.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(p.red)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.accent_contrast)
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.9))
+                                        .child(i18n::label("leaseActionRecover"))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
+                                                cx.stop_propagation();
+                                                this.resolve_inspection(&dut_recover_id, cx);
+                                            }),
+                                        ),
+                                ),
+                        )
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
@@ -3247,7 +3413,12 @@ impl Workbench {
         window.open_dialog(cx, move |dialog, _window, cx| {
             let body = view.update(cx, |this, cx| {
                 let p = this.palette();
-                Self::render_alert_dialog_body(&item, this.lang, p, cx)
+                let dut_needs_inspection = this
+                    .conn
+                    .lease_cache
+                    .get(&item.dut_id)
+                    .is_some_and(|l| l.phase == "needs_inspection");
+                Self::render_alert_dialog_body(&item, dut_needs_inspection, this.lang, p, cx)
             });
             dialog
                 .w(px(440.))
@@ -3260,6 +3431,7 @@ impl Workbench {
 
     fn render_alert_dialog_body(
         item: &AlertItem,
+        dut_needs_inspection: bool,
         lang: Lang,
         p: &'static Palette,
         cx: &mut Context<Self>,
@@ -3268,22 +3440,36 @@ impl Workbench {
         let source = item.source;
         let dut_id = item.dut_id.clone();
         let alert_id = item.id;
-        let (glyph, tone) = match source {
-            AlertSource::Relay | AlertSource::Control => ("bolt", p.warn),
-            _ => {
-                let glyph = match source {
-                    AlertSource::Agent | AlertSource::AgentNotice => "spark",
-                    AlertSource::Media => "eye",
-                    AlertSource::UsbDebug => "usb",
-                    AlertSource::DutDirectory => "folder",
-                    _ => "alert",
-                };
-                let tone = match item.level {
-                    AlertLevel::Error => p.red,
-                    AlertLevel::Warning => p.warn,
-                    AlertLevel::Info => p.accent,
-                };
-                (glyph, tone)
+        let is_inspection_code = matches!(
+            &item.text,
+            duthub_core::alerts::AlertText::Templated {
+                code: duthub_core::alerts::AlertCode::NeedsInspection,
+                ..
+            }
+        );
+        let needs_inspection_action =
+            is_inspection_code || (source == AlertSource::AgentNotice && dut_needs_inspection);
+        let (glyph, tone) = if is_inspection_code {
+            ("shield", p.red)
+        } else {
+            match source {
+                AlertSource::Relay | AlertSource::Control => ("bolt", p.warn),
+                _ => {
+                    let glyph = match source {
+                        AlertSource::Agent | AlertSource::AgentNotice => "spark",
+                        AlertSource::Media => "eye",
+                        AlertSource::UsbDebug => "usb",
+                        AlertSource::DutDirectory => "folder",
+                        AlertSource::Flash => "shield",
+                        _ => "alert",
+                    };
+                    let tone = match item.level {
+                        AlertLevel::Error => p.red,
+                        AlertLevel::Warning => p.warn,
+                        AlertLevel::Info => p.accent,
+                    };
+                    (glyph, tone)
+                }
             }
         };
         let detail_trimmed = detail_text.trim();
@@ -3383,15 +3569,17 @@ impl Workbench {
                 cx.notify();
             }));
 
-        // A folder-ownership alert waits for a decision, so it offers the
-        // takeover in place of the plain acknowledgement.
-        let needs_decision = source == AlertSource::DutDirectory;
+        // A folder-ownership or safety-inspection alert waits for an explicit decision.
+        let needs_decision = source == AlertSource::DutDirectory || needs_inspection_action;
         let takeover_dut = dut_id.clone();
+        let recover_dut = dut_id.clone();
         let dismiss_btn = button("alert-ack", !needs_decision)
             .when(!needs_decision, |btn| {
                 btn.child(icon("check").size(px(15.)).text_color(p.accent_contrast))
             })
-            .child(i18n::label(if needs_decision {
+            .child(i18n::label(if is_inspection_code {
+                "inspectionDecideLater"
+            } else if source == AlertSource::DutDirectory {
                 "dutDirDecideLater"
             } else {
                 "acknowledgeAlert"
@@ -3399,6 +3587,19 @@ impl Workbench {
             .on_click(cx.listener(move |this, _, window, cx| {
                 let _ = this.core.alert_ack_id(alert_id);
                 this.ack_alert(&dut_id, source);
+                this.active_alert_dialog = None;
+                window.close_dialog(cx);
+                cx.notify();
+            }));
+
+        let recover_btn = button("alert-recover-inspection", true)
+            .child(icon("shield").size(px(15.)).text_color(p.accent_contrast))
+            .child(i18n::label("leaseActionRecover"))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let _ = this.core.alert_ack_id(alert_id);
+                this.alerts
+                    .retain(|alert| !(alert.dut_id == recover_dut && alert.id == alert_id));
+                this.resolve_inspection(&recover_dut, cx);
                 this.active_alert_dialog = None;
                 window.close_dialog(cx);
                 cx.notify();
@@ -3448,9 +3649,12 @@ impl Workbench {
             .pt(px(12.))
             .border_t_1()
             .border_color(p.line)
-            .child(mute_btn)
+            .when(!is_inspection_code, |footer| footer.child(mute_btn))
             .child(dismiss_btn)
-            .when(needs_decision, |footer| footer.child(takeover_btn));
+            .when(source == AlertSource::DutDirectory, |footer| {
+                footer.child(takeover_btn)
+            })
+            .when(needs_inspection_action, |footer| footer.child(recover_btn));
 
         let detail_block = show_detail.then(|| {
             div()

@@ -1,9 +1,11 @@
 //! Pure TUI state machine, prefix keybinding decoder, and serial keystroke encoder.
 
+use std::collections::HashMap;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use duthub_core::alerts::{AlertItem, AlertSource, AlertText};
 use duthub_core::model::DutConfig;
-use duthub_proto::dto::{HostRuntimeInfoDto, SessionSummaryDto};
+use duthub_proto::dto::{HostRuntimeInfoDto, LeaseStatusDto, SessionSummaryDto};
 use duthub_remote::ConnectionState;
 
 /// Summary row shown in the left-hand DUT list.
@@ -36,6 +38,8 @@ pub enum TuiAction {
     RebootNode(String),
     /// Acknowledge the most recent pending alert.
     AckAlert { dut_id: String, source: AlertSource },
+    /// Resolve a `needs_inspection` safety lock after operator inspection.
+    ResolveInspection(String),
 }
 
 /// Complete client-side UI model rendered by [`crate::ui::render`].
@@ -49,6 +53,7 @@ pub struct TuiState {
     pub screen_text: Option<String>,
     pub screen_seq: u64,
     pub alerts: Vec<AlertItem>,
+    pub leases: HashMap<String, LeaseStatusDto>,
     pub status_line: String,
     pub prefix_armed: bool,
     pub show_help: bool,
@@ -67,6 +72,7 @@ impl TuiState {
             screen_text: None,
             screen_seq: 0,
             alerts: Vec::new(),
+            leases: HashMap::new(),
             status_line: "Connecting to duthubd...".to_owned(),
             prefix_armed: false,
             show_help: false,
@@ -148,6 +154,21 @@ impl TuiState {
         self.selected_dut().map(|d| d.id.as_str())
     }
 
+    /// Return whether `dut_id` is currently locked in `needs_inspection`.
+    #[must_use]
+    pub fn dut_needs_inspection(&self, dut_id: &str) -> bool {
+        self.leases
+            .get(dut_id)
+            .is_some_and(|lease| lease.phase == "needs_inspection")
+    }
+
+    /// Return whether the currently selected DUT is locked in `needs_inspection`.
+    #[must_use]
+    pub fn selected_needs_inspection(&self) -> bool {
+        self.selected_dut_id()
+            .is_some_and(|id| self.dut_needs_inspection(id))
+    }
+
     /// Upsert one pending alert item (deduplicated by `(dut_id, source)`).
     pub fn push_alert(&mut self, item: AlertItem) {
         if let Some(existing) = self
@@ -210,7 +231,7 @@ impl TuiState {
             && matches!(key.code, KeyCode::Char('b' | 'B'))
         {
             self.prefix_armed = true;
-            "PREFIX (Ctrl+B): n/p switch, o/c open/close, r reboot, a ack, q detach, ? help"
+            "PREFIX (Ctrl+B): n/p switch, o/c open/close, r reboot, s recover, a ack, q detach, ? help"
                 .clone_into(&mut self.status_line);
             return TuiAction::None;
         }
@@ -262,6 +283,14 @@ impl TuiState {
                 }
                 self.selected_dut_id()
                     .map_or(TuiAction::None, |id| TuiAction::RebootNode(id.to_owned()))
+            }
+            KeyCode::Char('s' | 'S') => {
+                if !self.is_live() {
+                    return TuiAction::None;
+                }
+                self.selected_dut_id().map_or(TuiAction::None, |id| {
+                    TuiAction::ResolveInspection(id.to_owned())
+                })
             }
             KeyCode::Char('a' | 'A') => {
                 if !self.is_live() {
@@ -418,6 +447,13 @@ mod tests {
         assert_eq!(
             st.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
             TuiAction::Detach
+        );
+
+        // Ctrl+B s resolves safety inspection on the selected DUT.
+        st.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert_eq!(
+            st.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)),
+            TuiAction::ResolveInspection("board-b".into())
         );
     }
 

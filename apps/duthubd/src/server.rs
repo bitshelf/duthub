@@ -365,7 +365,26 @@ fn map_daemon_event(event: DaemonEvent) -> ServerEvent {
                 })
                 .collect(),
         },
+        DaemonEvent::LeaseChanged { lease } => ServerEvent::LeaseChanged {
+            lease: lease_view_to_dto(lease),
+        },
         DaemonEvent::DaemonStopping | _ => ServerEvent::DaemonStopping,
+    }
+}
+
+fn lease_view_to_dto(view: duthub_headless::ops::LeaseView) -> LeaseStatusDto {
+    LeaseStatusDto {
+        dut_id: view.dut_id,
+        phase: view.phase,
+        holder: view.holder,
+        session_name: view.session_name,
+        manual_control: view.manual_control,
+        occupied_secs: view.occupied_secs,
+        remaining_secs: view.remaining_secs,
+        generation: view.generation,
+        queue_len: view.queue_len,
+        protected_op: view.protected_op,
+        inspection_op: view.inspection_op,
     }
 }
 
@@ -1678,18 +1697,7 @@ async fn dispatch_request(
         }
         Method::LeaseStatus => {
             let dut_id = req_str(&params, "dutId")?;
-            let view = core.lease_status(dut_id);
-            let dto = LeaseStatusDto {
-                dut_id: view.dut_id,
-                phase: view.phase.to_owned(),
-                holder: view.holder,
-                session_name: view.session_name,
-                manual_control: view.manual_control,
-                occupied_secs: view.occupied_secs,
-                remaining_secs: view.remaining_secs,
-                generation: view.generation,
-                queue_len: view.queue_len,
-            };
+            let dto = lease_view_to_dto(core.lease_status(dut_id));
             serde_json::to_value(dto).map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
         }
         Method::LeaseSetManualControl => {
@@ -1706,17 +1714,7 @@ async fn dispatch_request(
             let view = core
                 .lease_force_takeover(dut_id)
                 .map_err(|msg| IpcError::new(ErrorCode::Busy, msg))?;
-            let dto = LeaseStatusDto {
-                dut_id: view.dut_id,
-                phase: view.phase.to_owned(),
-                holder: view.holder,
-                session_name: view.session_name,
-                manual_control: view.manual_control,
-                occupied_secs: view.occupied_secs,
-                remaining_secs: view.remaining_secs,
-                generation: view.generation,
-                queue_len: view.queue_len,
-            };
+            let dto = lease_view_to_dto(view);
             serde_json::to_value(dto).map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
         }
         Method::LeaseReleaseGui => {
@@ -1729,7 +1727,8 @@ async fn dispatch_request(
             let dut_id = req_str(&params, "dutId")?;
             let safe = params.get("safe").and_then(Value::as_bool).unwrap_or(true);
             core.leases().resolve_inspection(dut_id, safe);
-            Ok(json!({ "ok": true }))
+            let lease = lease_view_to_dto(core.lease_status(dut_id));
+            Ok(json!({ "ok": true, "lease": lease }))
         }
         Method::MediaUrls => {
             let dut_id = req_str(&params, "dutId")?;

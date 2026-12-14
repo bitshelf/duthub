@@ -347,4 +347,8 @@ pub struct LeaseStatusDto {
     pub remaining_secs: Option<u64>,
     pub generation: u64,
     pub queue_len: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_op: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspection_op: Option<String>,
 }

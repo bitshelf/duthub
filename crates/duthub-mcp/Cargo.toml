@@ -15,6 +15,7 @@ axum = { workspace = true, features = ["http2"] }
 base64.workspace = true
 bytes = "1.12.2"
 duthub-core = { path = "../duthub-core" }
+duthub-flash = { path = "../duthub-flash" }
 flate2 = "1.1.11"
 futures = "0.3.34"
 http = "1.6.0"

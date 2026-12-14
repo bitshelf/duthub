@@ -135,14 +135,16 @@ fn ttl_expiry_invalidates_and_frees() {
     // Renew runs before lazy reclamation -> returns `Expired` (distinct from `UnknownLease`).
     assert_eq!(m.renew("dut-a", &g.lease_id), Err(LeaseError::Expired));
     assert_eq!(m.status("dut-a").phase, LeasePhase::Free);
-    // If a GUI lease expires, the next GUI write admit reacquires immediately with a new generation.
+    // If an explicit GUI lease expires, the next GUI write passes without auto-acquiring a lease.
     let g2 = m.acquire("dut-a", &LeaseHolder::Gui, None).unwrap();
     assert!(g2.generation > g.generation);
     std::thread::sleep(Duration::from_millis(110));
-    // GUI write automatically acquires on admit.
     let ctx = m.admit_write("dut-a", &WriteIdentity::gui()).unwrap();
-    let ctx = ctx.expect("GUI write must return a new lease context");
-    assert!(ctx.generation > g2.generation);
+    assert!(
+        ctx.is_none(),
+        "GUI write on a free DUT must not auto-acquire a lease"
+    );
+    assert_eq!(m.status("dut-a").phase, LeasePhase::Free);
 }
 
 /// INV-05: `Protected` rejects acquire, renew, release, writes, and takeover; exit follows the
@@ -274,33 +276,41 @@ fn fifo_queue_orders_cancels_and_times_out() {
     assert!(matches!(ha.join().unwrap(), Err(LeaseError::Busy { .. })));
 }
 
-/// GUI priority: GUI writes auto-acquire when `Free`, and are denied with `Busy` naming the Agent
-/// while an Agent holds the lease.
+/// Default control: GUI writes on a `Free` DUT do not auto-acquire a lease (Agents retain
+/// control until explicit takeover). While an Agent holds the lease, GUI writes are denied.
 #[test]
 fn gui_priority_write_admit_both_directions() {
     let m = manager();
-    // Free: GUI write auto-acquires.
-    let ctx = m
-        .admit_write("dut-a", &WriteIdentity::gui())
-        .unwrap()
-        .expect("GUI admit must return a lease context");
-    assert_eq!(m.status("dut-a").phase, LeasePhase::Held);
-    // Repeated GUI write returns the same lease context (idempotent).
-    let ctx2 = m
-        .admit_write("dut-a", &WriteIdentity::gui())
-        .unwrap()
-        .expect("GUI admit must be idempotent");
-    assert_eq!(ctx, ctx2);
-    // Agent holds the lease: GUI write is denied.
-    m.release("dut-a", &ctx.lease_id).unwrap();
+    // Free: GUI write succeeds without claiming a lease, leaving the DUT free for Agents.
+    assert_eq!(m.admit_write("dut-a", &WriteIdentity::gui()), Ok(None));
+    assert_eq!(m.status("dut-a").phase, LeasePhase::Free);
+    // Repeated GUI write stays unleased.
+    assert_eq!(m.admit_write("dut-a", &WriteIdentity::gui()), Ok(None));
+    // Agent can immediately acquire control without asking GUI to release.
     let ga = m.acquire("dut-a", &agent("bot"), None).unwrap();
     let err = m.admit_write("dut-a", &WriteIdentity::gui()).unwrap_err();
     match err {
         LeaseError::Busy { holder, .. } => assert!(holder.contains("bot"), "{holder}"),
         other => panic!("Expected Busy, got {other:?}"),
     }
-    // System (heartbeat): allowed while GUI holds; rejected while Agent controls the DUT.
+    // Queued unleased GUI write fence passes under both normal and manual-takeover modes,
+    // and rejects if an Agent later acquires the lease or enters Protected.
     m.release("dut-a", &ga.lease_id).unwrap();
+    let fence = m
+        .admit_queued_write("dut-a", &WriteIdentity::gui())
+        .unwrap()
+        .expect("queued GUI write carries an unleased fence");
+    assert!(m.validate_ctx("dut-a", &fence).is_ok());
+    m.set_manual_control(true).unwrap();
+    assert!(m.validate_ctx("dut-a", &fence).is_ok());
+    m.set_manual_control(false).unwrap();
+    let ga2 = m.acquire("dut-a", &agent("bot-fence"), None).unwrap();
+    assert!(matches!(
+        m.validate_ctx("dut-a", &fence),
+        Err(LeaseError::Busy { .. })
+    ));
+    m.release("dut-a", &ga2.lease_id).unwrap();
+    // System (heartbeat): allowed while explicit GUI holds; rejected while Agent controls the DUT.
     let gg = m.acquire("dut-a", &LeaseHolder::Gui, None).unwrap();
     assert_eq!(
         m.admit_write("dut-a", &WriteIdentity::system()),

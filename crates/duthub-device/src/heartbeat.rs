@@ -324,6 +324,19 @@ impl HeartbeatService {
             let interval_ms = u64::from(cfg.normalized_interval()) * 1000;
             let window_ms = capture_window_ms(interval_ms, &cfg.command);
             let session_id = format!("sess-{dut}");
+            // Silently pause probing during normal protected operations (e.g. firmware flashing)
+            // so in-flight probes do not trigger false heartbeat-loss alerts or `write.deny` noise.
+            if self.device.lease_manager().is_some_and(|mgr| {
+                mgr.status(&dut).phase == duthub_core::lease::LeasePhase::Protected
+            }) {
+                duthub_core::util::lock_unpoisoned(&self.flights).remove(&dut);
+                changed |= self.note_lease_pause(&dut, true);
+                duthub_core::util::lock_unpoisoned(&self.last_rx_seq)
+                    .insert(dut.clone(), self.device.session_last_seq(&dut));
+                duthub_core::util::lock_unpoisoned(&self.next_due)
+                    .insert(dut.clone(), now_ms.saturating_add(interval_ms));
+                continue;
+            }
             let source = self.device.session_source(&dut);
             let session_open = source.is_some();
             let flight = duthub_core::util::lock_unpoisoned(&self.flights)
@@ -970,5 +983,57 @@ mod tests {
         // Once the port stays silent for a full interval, the heartbeat command is dispatched.
         assert!(svc.tick_at(3_000));
         device.close_session("dut-live").ok();
+    }
+
+    #[test]
+    fn protected_phase_silently_pauses_inflight_and_due_heartbeats_without_loss_or_audit_noise() {
+        let audit = duthub_core::audit::AuditSink::memory();
+        let lease = Arc::new(duthub_core::lease::ControlLeaseManager::new(Some(
+            audit.clone(),
+        )));
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target/test-tmp/heartbeat")
+            .join(format!("protected-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let device = Arc::new(
+            DeviceService::custom(256, dir, 0)
+                .with_lease_authority(lease.clone())
+                .with_audit_sink(audit.clone()),
+        );
+        let svc = HeartbeatService::new(device.clone());
+        device
+            .open_session("dut-flash", "COM3", 115_200, crate::SessionKind::Demo)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        svc.register("dut-flash", cfg("uname -a", 1, 1));
+        assert!(!svc.tick_at(1_000));
+        assert!(svc.tick_at(2_000), "in-flight probe dispatched");
+
+        let holder = duthub_core::LeaseHolder::Agent {
+            agent_name: "flasher".into(),
+            credential_id: "cred-flasher".into(),
+        };
+        let _grant = lease.acquire("dut-flash", &holder, None).unwrap();
+        lease
+            .enter_protected("dut-flash", "flash_update image/update.img")
+            .unwrap();
+
+        // Advance past the in-flight probe deadline while Protected: zero losses, zero alerts, zero write.deny.
+        assert!(svc.tick_at(15_000));
+        assert!(!svc.tick_at(25_000));
+        let st = svc.state_or_default("dut-flash");
+        assert!(st.paused_by_lease);
+        assert_eq!(st.loss_count, 0);
+        assert_eq!(svc.drain_alerts(), [] as [duthub_core::HeartbeatAlert; 0]);
+        assert!(
+            !audit
+                .recent(100)
+                .iter()
+                .any(|e| e.action == "write.deny" && e.dut.as_deref() == Some("dut-flash")),
+            "Protected heartbeat pause must not emit write.deny audit records"
+        );
+        lease.exit_protected("dut-flash", true).unwrap();
+        device.close_session("dut-flash").ok();
     }
 }

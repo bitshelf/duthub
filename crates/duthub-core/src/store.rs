@@ -272,12 +272,7 @@ pub fn default_settings() -> SettingsFile {
             ..TerminalSettings::default()
         },
         commands: Vec::new(),
-        flash_tools: vec![FlashToolPreset {
-            id: "preset-upgrade_tool".into(),
-            name: "upgrade_tool".into(),
-            executable: "upgrade_tool".into(),
-            test_args: "--help".into(),
-        }],
+        flash_tools: vec![FlashToolPreset::builtin_upgrade_tool()],
         agent: crate::model::AgentSettings::default(),
         tools: ToolsSettings {
             adb_executable: "adb".into(),
@@ -310,6 +305,9 @@ pub fn load_settings(dir: &Path) -> DeviceResult<SettingsFile> {
     match serde_json::from_str::<SettingsFile>(&raw) {
         Ok(mut settings) => {
             normalize_preset_ids(&mut settings.flash_tools);
+            for preset in &mut settings.flash_tools {
+                preset.hydrate_legacy_upgrade_tool_defaults();
+            }
             seed_default_highlight_rules(&mut settings);
             Ok(settings)
         }
@@ -867,6 +865,19 @@ mod tests {
         let again = load_settings(&dir).unwrap();
         let ids2: Vec<&str> = again.flash_tools.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, ids2);
+        // Legacy `upgrade_tool` entries inherit default list/reboot/flash/parser config.
+        assert_eq!(settings.flash_tools[0].list_args, "ld");
+        assert_eq!(settings.flash_tools[0].reboot_args, "rd");
+        assert_eq!(settings.flash_tools[0].flash_args, "uf {image}");
+        assert_eq!(settings.flash_tools[0].target_select_args, "-s {target}");
+        assert!(
+            settings.flash_tools[0]
+                .list_parser
+                .maskrom_requires_empty_serial
+        );
+        // Non-upgrade_tool preset stays untouched.
+        assert_eq!(settings.flash_tools[2].list_args, "");
+        assert!(settings.flash_tools[2].list_parser.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 

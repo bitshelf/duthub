@@ -772,7 +772,8 @@ pub fn connection_lease_action(
             move |this, _, _, cx| {
                 match phase.as_str() {
                     "needs_inspection" => {
-                        let _ = this.core.lease_resolve_inspection(&dut_id, true);
+                        this.resolve_inspection(&dut_id, cx);
+                        return;
                     }
                     "held" if held_by_gui => {
                         let _ = this.core.lease_release_gui(&dut_id);

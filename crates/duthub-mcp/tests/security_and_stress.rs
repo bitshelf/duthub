@@ -1289,18 +1289,29 @@ async fn manual_takeover_leaves_a_full_grant_dut_endpoint_token_read_only() {
     .await
     .unwrap();
 
-    // The endpoint token holds every action a DUT endpoint can grant.
+    // The endpoint token holds every action a DUT endpoint can grant, while
+    // `capabilities` reflects actions usable with the DUT's wired hardware.
     let status = call_json(&client, "dut_status", json!({"dutId": TEST_DUT_ID}))
         .await
         .unwrap();
     for action in DutAction::DEDICATED_ENDPOINT_ACTIONS {
         assert_eq!(
-            status["capabilities"][action.as_str()],
+            status["grants"][action.as_str()],
             true,
             "{} must be granted to the endpoint token: {status}",
             action.as_str()
         );
     }
+    assert_eq!(status["capabilities"]["reset"], true, "{status}");
+    assert_eq!(status["capabilities"]["powerKey"], true, "{status}");
+    assert_eq!(status["capabilities"]["relay"], true, "{status}");
+    assert_eq!(status["capabilities"]["adb"], true, "{status}");
+    assert_eq!(
+        status["capabilities"]["power"], false,
+        "no power relay channel is wired on InteractiveTestState: {status}"
+    );
+    assert_eq!(status["hardware"]["hasPowerChannel"], false, "{status}");
+    assert_eq!(status["hardware"]["hasResetChannel"], true, "{status}");
 
     lease.set_manual_control(true).unwrap();
 
@@ -3074,6 +3085,378 @@ async fn dut_state_screen_wait_and_logical_keys_work_end_to_end() {
     );
     assert_eq!(bounded_repeat["rebootTriggered"], "reset");
     assert!(bounded_repeat["keysRepeated"].as_u64().unwrap() <= 4);
+
+    client.cancel().await.ok();
+    assert!(handle.shutdown_and_join_with_timeout(Duration::from_secs(5)));
+}
+
+#[tokio::test]
+async fn dut_control_power_cycle_without_power_channel_reports_structured_config_error() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let lease = Arc::new(ControlLeaseManager::new(None));
+    let state = Arc::new(InteractiveTestState::new(
+        sandbox.path().to_path_buf(),
+        sandbox.path().join(".duthub").join("data"),
+        lease.clone(),
+    ));
+    let token = generate_token();
+    let auth = AgentAccessRuntime::from_settings(AgentAccessSettings {
+        enabled: true,
+        agents: vec![AgentCredential {
+            id: "cred-ctrl".into(),
+            listener_id: None,
+            agent_name: "ctrl-agent".into(),
+            token: token.clone(),
+            enabled: true,
+            grants: vec![DutGrant {
+                dut_id: TEST_DUT_ID.into(),
+                actions: vec![DutAction::Read, DutAction::Power, DutAction::Reset],
+            }],
+        }],
+        ..Default::default()
+    });
+    let access = Arc::new(AccessContext::new(auth, lease, AuditSink::memory()));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let handle = spawn_http_listener_on(
+        listener,
+        state,
+        Some(access),
+        None,
+        None,
+        Some(Arc::new(NoopNotifier)),
+    )
+    .unwrap();
+    let client = serve_client(
+        ClientConfig::default(),
+        StreamableHttpClientTransport::with_client(
+            reqwest::Client::new(),
+            StreamableHttpClientTransportConfig::with_uri(format!(
+                "http://{}/mcp",
+                handle.endpoint
+            ))
+            .auth_header(token),
+        ),
+    )
+    .await
+    .unwrap();
+
+    let status = call_json(&client, "dut_status", json!({"dutId": TEST_DUT_ID}))
+        .await
+        .unwrap();
+    assert_eq!(status["grants"]["power"], true, "{status}");
+    assert_eq!(status["capabilities"]["power"], false, "{status}");
+    assert_eq!(status["capabilities"]["reset"], true, "{status}");
+
+    let err = call_json(
+        &client,
+        "dut_control",
+        json!({"dutId": TEST_DUT_ID, "action": "power_cycle"}),
+    )
+    .await
+    .expect_err("power_cycle without a wired power channel must fail with coded error");
+    assert!(err.contains("RELAY_CHANNEL_NOT_CONFIGURED"), "{err}");
+    assert!(err.contains("Power relay channel"), "{err}");
+    assert!(err.contains("reset"), "{err}");
+
+    client.cancel().await.ok();
+    assert!(handle.shutdown_and_join_with_timeout(Duration::from_secs(5)));
+}
+
+struct MultiDutAdbState {
+    discovered: Mutex<Vec<AdbDeviceDto>>,
+    lease: Arc<ControlLeaseManager>,
+}
+
+impl McpState for MultiDutAdbState {
+    fn list_duts(&self) -> Vec<DutSummary> {
+        vec![
+            DutSummary {
+                dut_id: "dut-a".into(),
+                name: "RK3576-A".into(),
+                source: "device".into(),
+                port: "COM8".into(),
+                baud: 1_500_000,
+            },
+            DutSummary {
+                dut_id: "dut-b".into(),
+                name: "RK3576-B".into(),
+                source: "device".into(),
+                port: "COM9".into(),
+                baud: 1_500_000,
+            },
+        ]
+    }
+
+    fn dut_info(&self, dut_id: &str) -> Option<DutInfo> {
+        let (name, port, adb_serial) = match dut_id {
+            "dut-a" => ("RK3576-A", "COM8", "OLD-SERIAL"),
+            "dut-b" => ("RK3576-B", "COM9", "DUTB-SERIAL"),
+            _ => return None,
+        };
+        Some(DutInfo {
+            dut_id: dut_id.into(),
+            name: name.into(),
+            source: "device".into(),
+            serial: SerialBindInfo {
+                host: "local".into(),
+                port: port.into(),
+                baud: 1_500_000,
+                format: "8N1".into(),
+            },
+            adb_serial: Some(adb_serial.into()),
+            relay: None,
+            captures: Vec::new(),
+            mcp_label: None,
+            session_lines: Some(0),
+        })
+    }
+
+    fn serial_read(&self, _dut_id: &str, _since_seq: u64, _limit: usize) -> Option<LogReadResult> {
+        None
+    }
+
+    fn dut_acquire_control(
+        &self,
+        dut_id: &str,
+        holder: LeaseHolder,
+        wait_ms: u64,
+    ) -> Result<LeaseGrantDto, String> {
+        let wait = (wait_ms > 0).then(|| Duration::from_millis(wait_ms));
+        let grant = self.lease.acquire(dut_id, &holder, wait).map_err(|e| {
+            format!(
+                "LeaseRequired/{}: {}",
+                duthub_mcp::auth_http::lease_error_code(&e),
+                e.message()
+            )
+        })?;
+        Ok(LeaseGrantDto {
+            lease_id: grant.lease_id,
+            dut_id: grant.dut_id,
+            generation: grant.generation,
+            expires_at_unix_ms: grant.expires_at_unix_ms,
+            holder: grant.holder,
+            session_name: grant.session_name,
+            acquired_at_unix_ms: grant.acquired_at_unix_ms,
+        })
+    }
+
+    fn dut_release_control(&self, dut_id: &str, lease_id: &str) -> Result<(), String> {
+        self.lease
+            .release(dut_id, lease_id)
+            .map_err(|e| e.message().clone())
+    }
+
+    fn serial_write(
+        &self,
+        _dut_id: &str,
+        _text: &str,
+        _writer: WriteIdentity,
+    ) -> Result<(), String> {
+        Err("unused".into())
+    }
+
+    fn adb_list(&self) -> Vec<AdbDeviceDto> {
+        self.discovered.lock().unwrap().clone()
+    }
+
+    fn adb_shell(
+        &self,
+        _dut_id: &str,
+        _argv: &[String],
+        _writer: WriteIdentity,
+    ) -> Result<ProcessResultDto, String> {
+        Err("disabled".into())
+    }
+
+    fn control_power(
+        &self,
+        _dut_id: &str,
+        _on: bool,
+        _approval_token: &str,
+        _writer: WriteIdentity,
+    ) -> Result<(), String> {
+        Err("unused".into())
+    }
+
+    fn control_reset(
+        &self,
+        _dut_id: &str,
+        _approval_token: &str,
+        _writer: WriteIdentity,
+    ) -> Result<(), String> {
+        Err("unused".into())
+    }
+
+    fn control_power_key(
+        &self,
+        _dut_id: &str,
+        _long_press: bool,
+        _approval_token: &str,
+        _writer: WriteIdentity,
+    ) -> Result<(), String> {
+        Err("unused".into())
+    }
+
+    fn flash_test(&self, _dut_id: &str) -> Result<ProcessResultDto, String> {
+        Err("unused".into())
+    }
+
+    fn approval_issue(&self, dut_id: &str, action: &str, _args_json: &str) -> ApprovalIssueResult {
+        ApprovalIssueResult {
+            token: "tok-test".into(),
+            dut_id: dut_id.into(),
+            action: action.into(),
+            expires_in_secs: 60,
+        }
+    }
+
+    fn approval_validate(
+        &self,
+        _token: &str,
+        _dut_id: &str,
+        _action: &str,
+        _args_json: &str,
+    ) -> Result<(), ApprovalErr> {
+        Ok(())
+    }
+
+    fn discover_adb_devices(&self) -> Result<Vec<AdbDeviceDto>, String> {
+        Ok(self.discovered.lock().unwrap().clone())
+    }
+
+    fn adb_exec(
+        &self,
+        dut_id: &str,
+        _op: &str,
+        _command: Option<&str>,
+        _file_id: Option<&str>,
+        _remote_path: Option<&str>,
+        _timeout_ms: u64,
+        _writer: WriteIdentity,
+    ) -> Result<ProcessResultDto, String> {
+        let info = self
+            .dut_info(dut_id)
+            .ok_or_else(|| "DUT not found".to_owned())?;
+        let serial = info.adb_serial.unwrap_or_default();
+        let all_bound: std::collections::HashSet<String> = self
+            .list_duts()
+            .into_iter()
+            .filter_map(|d| self.dut_info(&d.dut_id)?.adb_serial)
+            .collect();
+        let devices = self.discovered.lock().unwrap();
+        if devices.iter().any(|d| d.serial == serial) {
+            return Ok(ProcessResultDto {
+                exit_code: Some(0),
+                stdout: "ok".into(),
+                stderr: String::new(),
+                elapsed_ms: 1,
+            });
+        }
+        if devices.iter().any(|d| !all_bound.contains(d.serial.trim())) {
+            return Err(format!(
+                "bound ADB device {serial} is not connected (host has unbound ADB device(s))"
+            ));
+        }
+        Err(format!("bound ADB device {serial} is not connected"))
+    }
+}
+
+#[tokio::test]
+async fn adb_diagnostics_preserve_multi_dut_isolation_and_surface_unbound_hint() {
+    let lease = Arc::new(ControlLeaseManager::new(None));
+    let state = Arc::new(MultiDutAdbState {
+        discovered: Mutex::new(vec![AdbDeviceDto {
+            serial: "DUTB-SERIAL".into(),
+            state: "device".into(),
+            model: Some("board-b".into()),
+        }]),
+        lease: lease.clone(),
+    });
+    let token = generate_token();
+    let auth = AgentAccessRuntime::from_settings(AgentAccessSettings {
+        enabled: true,
+        agents: vec![AgentCredential {
+            id: "cred-a".into(),
+            listener_id: None,
+            agent_name: "dut-a-agent".into(),
+            token: token.clone(),
+            enabled: true,
+            grants: vec![DutGrant {
+                dut_id: "dut-a".into(),
+                actions: vec![DutAction::Read, DutAction::Adb],
+            }],
+        }],
+        ..Default::default()
+    });
+    let access = Arc::new(AccessContext::new(auth, lease, AuditSink::memory()));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let handle = spawn_http_listener_on(
+        listener,
+        state.clone(),
+        Some(access),
+        None,
+        None,
+        Some(Arc::new(NoopNotifier)),
+    )
+    .unwrap();
+    let client = serve_client(
+        ClientConfig::default(),
+        StreamableHttpClientTransport::with_client(
+            reqwest::Client::new(),
+            StreamableHttpClientTransportConfig::with_uri(format!(
+                "http://{}/mcp",
+                handle.endpoint
+            ))
+            .auth_header(token),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // Only DUT-B's device is attached: DUT-A's token must see an empty list and
+    // `hostHasUnboundAdbDevices == false` with zero cross-DUT disclosure.
+    let res = call_json(&client, "adb_list_devices", json!({}))
+        .await
+        .unwrap();
+    let raw = res.to_string();
+    assert_eq!(res["devices"], json!([]), "{res}");
+    assert_eq!(res["boundSerials"], json!(["OLD-SERIAL"]), "{res}");
+    assert_eq!(res["hostHasUnboundAdbDevices"], false, "{res}");
+    assert!(!raw.contains("DUTB-SERIAL"), "{res}");
+
+    // Attach an unbound device on the host (typical mismatched ADB serial scenario).
+    state.discovered.lock().unwrap().push(AdbDeviceDto {
+        serial: "NEW-SERIAL".into(),
+        state: "device".into(),
+        model: Some("board-a".into()),
+    });
+    let res = call_json(&client, "adb_list_devices", json!({}))
+        .await
+        .unwrap();
+    let raw = res.to_string();
+    assert_eq!(res["devices"], json!([]), "{res}");
+    assert_eq!(res["boundSerials"], json!(["OLD-SERIAL"]), "{res}");
+    assert_eq!(res["hostHasUnboundAdbDevices"], true, "{res}");
+    assert!(
+        res["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("unbound ADB device")),
+        "{res}"
+    );
+    assert!(!raw.contains("NEW-SERIAL"), "{res}");
+    assert!(!raw.contains("DUTB-SERIAL"), "{res}");
+
+    let err = call_json(
+        &client,
+        "adb_exec",
+        json!({"dutId": "dut-a", "op": "shell", "command": "id"}),
+    )
+    .await
+    .expect_err("offline bound serial must fail with coded error");
+    assert!(err.contains("ADB_DEVICE_OFFLINE"), "{err}");
+    assert!(err.contains("host has unbound ADB device"), "{err}");
+    assert!(!err.contains("NEW-SERIAL"), "{err}");
+    assert!(!err.contains("DUTB-SERIAL"), "{err}");
 
     client.cancel().await.ok();
     assert!(handle.shutdown_and_join_with_timeout(Duration::from_secs(5)));

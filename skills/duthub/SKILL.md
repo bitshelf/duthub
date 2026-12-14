@@ -29,8 +29,8 @@ metadata:
 ## Mandatory 3-Step Preflight (Never Skip)
 
 1. Call `dut_list` (`{}`) to discover authorized DUTs and inspect each item's **`dutState`**, **`nextActionHint`**, and **`controlStatus`** (`sessionName`, `occupiedSecs`).
-2. Call `dut_status` (`{"dutId": "<id>"}`) before any write, upload, reset, ADB, or flash action to verify **`dutState`**, **`capabilities`** (`read`/`serialWrite`/`adb`/`relay`/`power`/`reset`/`flash`/`capture`/`upload`), **`flashPresets`**, **`transfer`**, **`logsExport`**, `relay.channels`, `adbSerial`, and `bootModes`.
-3. Branch strictly by **`dutState`** and **`capabilities`** — never retry-loop when blocked or unauthorized.
+2. Call `dut_status` (`{"dutId": "<id>"}`) before any write, upload, reset, ADB, or flash action to verify **`dutState`**, **`capabilities`** (effective runnable actions = `grant && hardware` wired on the DUT, including `powerKey`), **`grants`** (raw token permissions), **`hardware`** (`hasRelay`, `hasPowerChannel`, `hasResetChannel`, `hasDownloadChannel`, `adbBound`, `boundAdbSerial`), **`flashPresets`**, **`transfer`**, **`logsExport`**, `relay.channels`, `adbSerial`, and `bootModes`.
+3. Branch strictly by **`dutState`** and **`capabilities`** — never retry-loop when blocked, missing a wired relay channel (`RELAY_CHANNEL_NOT_CONFIGURED`), or hitting `ADB_DEVICE_OFFLINE` (check `hostHasUnboundAdbDevices`, send one `notify_user`, and fall back to `serial_exec`).
 
 ### `dutState` Decision Table
 
@@ -41,7 +41,7 @@ metadata:
 | `busy_agent` | Another Agent holds lease | Inspect `controlStatus.sessionName`, `occupiedSecs`, and `queueLen`. Pass `waitMs` to queue in FIFO order, or call `notify_user` if occupied unusually long. |
 | `flashing` | Protected flash in progress (`activeFlashFile`) | Do NOT send control/serial writes. Monitor progress via `serial_read` or `dut_status` until `ready`. **Uploading a different image filename via `PUT` / `ztus` is allowed concurrently**; uploading the same `activeFlashFile` is rejected with `409 FILE_IN_USE`. |
 | `manual_takeover` | Human emergency Manual Takeover enabled | Read-only inspection only. Wait for operator to disable Manual Takeover. |
-| `needs_inspection` | Locked after hardware fault | **Stop writes immediately.** Call `notify_user` and wait for operator clearance. |
+| `needs_inspection` | Locked after hardware fault (serial prompt may remain visible read-only; all writes intercepted) | **Stop writes immediately.** Ask the operator to inspect hardware and click **Mark safe & recover** (`安全恢复`) in the duthub terminal banner, alert dialog, home card, or Connection panel (or run `duthubd --resolve-inspection <dutId>`). |
 | `disconnected` | Serial session closed | Read historical logs via `log_export` / `log_segments` / `log_segment_read`, or call `notify_user` to open the port. |
 
 ## Firmware Image Upload & 8-Step Safe Flashing
@@ -57,9 +57,9 @@ Always execute the full 8-step flash flow (exact copy-paste commands in [`refere
 1. Preflight `dut_status` (`capabilities.flash`, `bootModes`, `flashPresets`, `transfer`) + `dut_files(category="image")`.
 2. If the image is missing, upload via `curl -T` (`PUT`) with SHA-256 verification (or a tus 1.0.0 client when resumability is needed) and confirm via `dut_files(category="image")`.
 3. Acquire exclusive lease: `dut_control(action="acquire_lease", sessionName="...", waitMs=15000)`.
-4. Enter Loader/MaskROM per `bootModes`: hardware `enter_download` when `bootModes.canEnterDownload == true`; `adb_exec(op="reboot_loader")` only after `adb_list_devices` lists this DUT as `device` (the flag reflects configuration, not presence); otherwise the relay-reset + U-Boot recipe (`serial_exec` with `triggerReset`, `keys`, `waitFor`, `thenSend`) from `references/recipes.md`.
-5. Confirm device state: `dut_control(action="flash_list")` (`inLoader == true` or `inMaskrom == true`).
-6. Flash: `dut_control(action="flash_update", fileId="image/<name.img>", presetId="<optional>", leaseId="<leaseId>")` (set MCP HTTP client timeout ≥ 300s).
+4. Enter Loader/MaskROM per `bootModes` (duthub automatically snapshots the pre-entry device list baseline before `enter_download`, `adb reboot_loader`, and `serial_exec(reboot="download")`): hardware `enter_download` when `bootModes.canEnterDownload == true`; `adb_exec(op="reboot_loader")` only after `adb_list_devices` lists this DUT as `device` (the flag reflects configuration, not presence); otherwise capture a baseline first via `dut_control(action="flash_list", captureBaseline=true)` before the relay-reset + U-Boot recipe (`serial_exec` with `triggerReset`, `keys`, `waitFor`, `thenSend`) from `references/recipes.md`.
+5. Confirm device state: `dut_control(action="flash_list")` (`inLoader == true` or `inMaskrom == true`, verifying `targetLocationId`, `selectionSource`, and `addedDevices`; non-BootROM gadgets such as `2207:5000` are excluded automatically).
+6. Flash: `dut_control(action="flash_update", fileId="image/<name.img>", presetId="<optional>", locationId="<optional-targetLocationId>", leaseId="<leaseId>")` (set MCP HTTP client timeout ≥ 300s). duthub passes the preset's `targetSelectArgs` (e.g. `-s <LocationID>`) whenever a target ID is resolved.
 7. Reboot & verify: `dut_control(action="flash_reboot")` → verify boot banner with `serial_read(sinceSeq, waitRegex)` and version via `adb_exec(op="shell")`.
 8. Always call `dut_control(action="release_lease", leaseId="<leaseId>")` (on failure/lockout, stop writes and call `notify_user`).
 
@@ -90,7 +90,7 @@ Always execute the full 8-step flash flow (exact copy-paste commands in [`refere
 | `log_segments` / `log_segment_read` | `read` | List and paginate individual persisted serial log segments. |
 | `dut_files` / `dut_file_read` | `read` | Browse and Base64-read DUT folder files; `category`: `image` (includes `image/`, `images/data/`, and root `.img`/`.bin`/`.iso`), `TEST`, `压力&老化`, `串口日志`, `misc`, `feedback`. Each listing entry carries `sha256` once known (upload or first download) plus `mtimeUnixMs`; large files download via `GET /dut/<dutId>/files/<fileId>` (Bearer, Range-capable streaming). |
 | `workspace_list` / `workspace_read_text` | `read` | Browse and UTF-8 read files under the confined virtual workspace root `/` (hides `.duthub` internals, symlinks/junctions, and unauthorized DUT folders; DUT-dedicated endpoints restrict `/` to that DUT's own folder); download files via `GET /workspace/files/<path>` (Bearer, Range-capable streaming). |
-| `adb_list_devices` | `read` | List online ADB devices bound to authorized DUTs. |
+| `adb_list_devices` | `read` | List online ADB devices bound to authorized DUTs; when empty, returns `boundSerials`, `hostHasUnboundAdbDevices`, and `hint`. |
 | `media_streams` | `read` / `capture` | Query HDMI/camera/custom capture streams (including descriptions); `op`: `snapshot` (PNG), `recordStart`, `recordStop`. |
 | `skill_export` | `read` | Return this `SKILL.md` text with live endpoint and actual credential permissions. |
 | `serial_exec` | `serialWrite` (+`reset`) | Send `text` and/or `keys`, write `[mark]`, or run millisecond boot triggers (`triggerReset` + `waitFor` + `send` + `thenSend`). |
@@ -99,7 +99,7 @@ Always execute the full 8-step flash flow (exact copy-paste commands in [`refere
 | `openocd` | `read` (`status`) / `probe` | Control the DUT's bound OpenOCD SWD/JTAG debug probe (`status`, `halt`, `resume`, `reset`, `reset_halt`, `flash_write`, `mdw`, `mww`, `regs`). |
 | `hid` | `hid` | Inject USB HID keyboard/mouse input into the DUT (`key_tap`, `key_chord`, `type_text`, `mouse_move`, `mouse_click`). |
 | `adb_exec` | `adb` | Board-scoped ADB (`shell`, `reboot`, `reboot_loader`, `logcat`, `push`, `pull`); host files strictly inside the DUT directory. |
-| `notify_user` | auth | Send desktop notification (`title` ≤48, `message` ≤200, `level`: `info`/`warning`/`error`; returns truthful `queued`/`throttled`/`suppressed`/`disabled`; `queued` means the notice was pushed to every connected desktop, not that the user read it; 仅用户配置的 MCP 监听器提供). |
+| `notify_user` | auth | Send desktop notification (`title` ≤48, `message` ≤200, `level`: `info`/`warning`/`error`; returns truthful `queued`/`throttled`/`suppressed`/`disabled`, `uiConnected`, and `hint`; `queued` means the notice was pushed to AlertCenter, and `throttled` with `reason: "dedup"` means an identical notice is already pending so do not retry; 仅用户配置的 MCP 监听器提供). |
 | `agent_feedback` | `read` | Record structured usage feedback into `feedback/` (user-configured listeners only; follow guidelines below). If the DUT folder cannot be written, the entry goes to the workspace `feedback/` folder instead and the response says so with `stored: "workspace"` and a `warning`; `dut_files` does not list that folder. |
 | `duthub://dut/{dutId}/serial/screen` | Resource | Clean ANSI-free VT100 terminal screen text. |
 | `duthub://dut/{dutId}/serial/tail` | Resource | Latest 150 ANSI-free chunks of live serial output. |

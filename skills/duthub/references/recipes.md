@@ -179,17 +179,17 @@ in the duthub terminal as a `[TX] <text>` line ahead of the device's own echo.
   "waitMs": 15000
 }
 ```
-4. Enter Loader, confirm `inLoader == true`, then flash (set HTTP client timeout ≥ 300s). Pick the path from `dut_status.bootModes`:
+4. Enter Loader/MaskROM (duthub automatically snapshots the pre-entry device list baseline before `enter_download`, `adb reboot_loader`, and `serial_exec(reboot="download")`), confirm `inLoader == true` or `inMaskrom == true` and note `targetLocationId`, then flash (set HTTP client timeout ≥ 300s). Pick the path from `dut_status.bootModes`:
    - `canEnterDownload == true` → `dut_control(action="enter_download", leaseId)`.
    - `canEnterLoaderByAdb == true` → **first** call `adb_list_devices` and only use `adb_exec(op="reboot_loader", leaseId)` if this DUT's serial is listed with state `device`. The flag reflects configuration, not presence; an unlisted or `unauthorized` device makes the call fail.
-   - otherwise → the relay-reset + U-Boot recipe in section 6.
+   - otherwise → call `dut_control(action="flash_list", captureBaseline=true)` first, then run the relay-reset + U-Boot recipe in section 6.
 ```json
 // Tool: dut_control
 {"dutId": "<id>", "action": "flash_list", "leaseId": "<leaseId>"}
 ```
 ```json
-// Tool: dut_control
-{"dutId": "<id>", "action": "flash_update", "fileId": "image/update.img", "leaseId": "<leaseId>"}
+// Tool: dut_control (pass locationId to override or confirm the baseline-diffed target)
+{"dutId": "<id>", "action": "flash_update", "fileId": "image/update.img", "locationId": "<optional-targetLocationId>", "leaseId": "<leaseId>"}
 ```
 5. Reboot into the flashed image and verify boot via `serial_read(sinceSeq, waitRegex)` / `adb_exec(op="shell", command="uname -a")`:
 ```json

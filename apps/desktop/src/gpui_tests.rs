@@ -674,3 +674,146 @@ fn connection_boot_learning_panel_reflects_pending_state_and_never_blocks_ui(
         assert_ne!(toast, "");
     });
 }
+
+#[gpui_kit::test]
+fn terminal_shows_inspection_banner_and_alert_dialog_exposes_recover_button(
+    cx: &mut TestAppContext,
+) {
+    let harness = open_test_workbench(cx);
+
+    harness.workbench.update(cx, |wb, cx| {
+        wb.duts = vec![sample_dut("dut-a", "Board Alpha")];
+        wb.conn.lease_cache.insert(
+            "dut-a".to_owned(),
+            duthub_proto::dto::LeaseStatusDto {
+                dut_id: "dut-a".to_owned(),
+                phase: "needs_inspection".to_owned(),
+                holder: None,
+                session_name: None,
+                manual_control: false,
+                occupied_secs: None,
+                remaining_secs: None,
+                generation: 2,
+                queue_len: 0,
+                protected_op: None,
+                inspection_op: Some("flash_update image/update.img".to_owned()),
+            },
+        );
+        wb.open_dut_tab("dut-a", false);
+        cx.notify();
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("terminal-inspection-banner").visible());
+        assert!(window.find("terminal-lease-recover").visible());
+        assert!(window.find("terminal-viewport").visible());
+    })
+    .expect("verify terminal inspection banner renders with connection dock closed");
+
+    harness.workbench.update(cx, |wb, cx| {
+        wb.alerts.push(AlertItem {
+            id: 77,
+            text: AlertText::templated(
+                duthub_core::alerts::AlertCode::NeedsInspection,
+                vec![
+                    ("dut".into(), "Board Alpha".into()),
+                    ("op".into(), "flash_update image/update.img".into()),
+                ],
+            ),
+            source: AlertSource::Flash,
+            level: AlertLevel::Error,
+            at: 2,
+            dut_id: "dut-a".to_owned(),
+            repeat: 0,
+        });
+        cx.notify();
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        assert!(window.find("alert-recover-inspection").visible());
+        assert!(window.try_find("alert-suppress").is_none());
+        assert!(window.find("alert-ack").visible());
+    })
+    .expect("verify inspection alert dialog exposes recover button and omits mute");
+}
+
+#[gpui_kit::test]
+fn protected_phase_suppresses_banner_and_write_toast(cx: &mut TestAppContext) {
+    let harness = open_test_workbench(cx);
+    harness.workbench.update(cx, |wb, cx| {
+        wb.duts = vec![sample_dut("dut-a", "Board Alpha")];
+        wb.conn.lease_cache.insert(
+            "dut-a".to_owned(),
+            duthub_proto::dto::LeaseStatusDto {
+                dut_id: "dut-a".to_owned(),
+                phase: "protected".to_owned(),
+                holder: Some("Agent flasher".to_owned()),
+                session_name: Some("flash".to_owned()),
+                manual_control: false,
+                occupied_secs: Some(3),
+                remaining_secs: None,
+                generation: 2,
+                queue_len: 0,
+                protected_op: Some("flash_update image/update.img".to_owned()),
+                inspection_op: None,
+            },
+        );
+        wb.open_dut_tab("dut-a", false);
+        wb.handle_serial_write_error(
+            "dut-a",
+            "DUT is protected while flash_update is in progress",
+            cx,
+        );
+        assert!(
+            wb.status_toast.is_none(),
+            "Protected write rejection must stay silent"
+        );
+        cx.notify();
+    });
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("terminal-protected-banner").is_none(),
+            "Protected flashing banner must not render"
+        );
+        assert!(window.try_find("terminal-inspection-banner").is_none());
+    })
+    .expect("verify protected phase stays silent");
+}
+
+#[gpui_kit::test]
+fn connection_flash_panel_buttons_follow_preset_commands(cx: &mut TestAppContext) {
+    let harness = open_test_workbench(cx);
+    harness.workbench.update(cx, |wb, cx| {
+        let mut dut = sample_dut("dut-a", "Board Alpha");
+        dut.flash.preset_id = Some("preset-list-only".to_owned());
+        dut.flash.executable = "custom_flash".to_owned();
+        wb.duts = vec![dut.clone()];
+        wb.selected_dut_id = Some("dut-a".to_owned());
+        wb.settings.flash_tools = vec![duthub_core::model::FlashToolPreset {
+            id: "preset-list-only".to_owned(),
+            name: "custom_flash".to_owned(),
+            executable: "custom_flash".to_owned(),
+            test_args: String::new(),
+            list_args: "ls".to_owned(),
+            reboot_args: String::new(),
+            flash_args: "write {image}".to_owned(),
+            target_select_args: "-s {target}".to_owned(),
+            list_parser: duthub_core::model::FlashListParser::default(),
+            no_device_markers: Vec::new(),
+        }];
+        wb.conn.open = true;
+        wb.conn.editing_dut = Some(dut);
+        cx.notify();
+    });
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("flash-list-btn").is_some());
+        assert!(window.try_find("flash-test-btn").is_none());
+        assert!(window.try_find("flash-reboot-btn").is_none());
+    })
+    .expect("verify flash panel buttons match preset config");
+}

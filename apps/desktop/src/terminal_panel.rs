@@ -583,6 +583,86 @@ impl Workbench {
             )
     }
 
+    pub(crate) fn render_lease_banner(
+        dut_id: &str,
+        lease: &duthub_proto::dto::LeaseStatusDto,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        match lease.phase.as_str() {
+            "needs_inspection" => {
+                let msg = lease.inspection_op.as_deref().map_or_else(
+                    || i18n::label("terminalInspectionBanner").to_owned(),
+                    |op| i18n::message("terminalInspectionBannerOp", &[("op", op)]),
+                );
+                let recover_dut = dut_id.to_owned();
+                Some(
+                    div()
+                        .id("terminal-inspection-banner")
+                        .test_support()
+                        .px(px(12.))
+                        .py(px(7.))
+                        .bg(gpui_kit::Rgba { a: 0.16, ..p.red })
+                        .border_b_1()
+                        .border_color(p.red)
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(icon("shield").size(px(15.)).text_color(p.red))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(p.text)
+                                        .whitespace_normal()
+                                        .child(msg),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("terminal-lease-recover")
+                                .test_support()
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(5.))
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded(px(6.))
+                                .bg(p.red)
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.accent_contrast)
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .child(icon("shield").size(px(13.)).text_color(p.accent_contrast))
+                                .child(i18n::label("leaseActionRecover"))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _w, cx| {
+                                        cx.stop_propagation();
+                                        this.resolve_inspection(&recover_dut, cx);
+                                    }),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            // Normal protected operations (e.g. active flashing) stay silent without a write-blocked banner.
+            _ => None,
+        }
+    }
+
     pub(crate) fn render_garble_banner(
         dut_id: &str,
         stats: &GarbledStats,
@@ -849,6 +929,11 @@ impl Workbench {
             viewport = viewport.child(list);
         }
 
+        let lease_bar = self
+            .conn
+            .lease_cache
+            .get(dut_id)
+            .and_then(|lease| Self::render_lease_banner(dut_id, lease, p, cx));
         let find_open = self.find.open;
         let find_bar = find_open.then(|| self.render_find_bar(p, window, cx).into_any_element());
         let garble_bar = garbled_stats
@@ -862,6 +947,9 @@ impl Workbench {
             .min_h(px(0.0))
             .w_full()
             .bg(p.term);
+        if let Some(bar) = lease_bar {
+            root = root.child(bar);
+        }
         if let Some(bar) = garble_bar {
             root = root.child(bar);
         }
@@ -1065,7 +1153,13 @@ impl Workbench {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(ref dut_id) = target_dut {
                                     this.scroll_terminal_on_input();
-                                    let _ = this.core.session_write_line(dut_id, &value);
+                                    if let Err(err) = this.core.session_write_line(dut_id, &value) {
+                                        this.handle_serial_write_error(
+                                            dut_id,
+                                            &err.to_string(),
+                                            cx,
+                                        );
+                                    }
                                 }
                                 cx.notify();
                             }))

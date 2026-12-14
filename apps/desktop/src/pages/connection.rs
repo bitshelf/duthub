@@ -1546,17 +1546,31 @@ fn flash_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Workbenc
         .flash
         .preset_id
         .as_deref()
-        .and_then(|id| presets.iter().position(|pr| pr.id == id));
-    let label = selected.map_or_else(|| dut.flash.executable.clone(), |i| presets[i].name.clone());
+        .and_then(|id| presets.iter().position(|pr| pr.id == id))
+        .or_else(|| {
+            let exe = dut.flash.executable.trim();
+            (!exe.is_empty()).then(|| {
+                presets
+                    .iter()
+                    .position(|pr| pr.executable.trim().eq_ignore_ascii_case(exe))
+            })?
+        });
+    let selected_preset = selected.map(|i| &presets[i]);
+    let label = selected_preset.map_or_else(|| dut.flash.executable.clone(), |pr| pr.name.clone());
     let options: Vec<(String, usize)> = presets
         .iter()
         .enumerate()
         .map(|(i, pr)| (pr.name.clone(), i))
         .collect();
-    let active_preset = dut.flash.preset_id.clone();
-    let test_exe = dut.flash.executable.clone();
-    let test_args = selected
-        .and_then(|i| (!presets[i].test_args.is_empty()).then(|| presets[i].test_args.clone()));
+    let active_preset = selected_preset
+        .map(|pr| pr.id.clone())
+        .or_else(|| dut.flash.preset_id.clone());
+    let show_test = selected_preset.is_some_and(duthub_core::model::FlashToolPreset::has_test);
+    let show_list = selected_preset.is_some_and(duthub_core::model::FlashToolPreset::has_list);
+    let show_reboot = selected_preset.is_some_and(duthub_core::model::FlashToolPreset::has_reboot);
+    let test_exe =
+        selected_preset.map_or_else(|| dut.flash.executable.clone(), |pr| pr.executable.clone());
+    let test_args = selected_preset.map(|pr| pr.test_args.clone());
     let preset_copies: Vec<(String, String)> = presets
         .iter()
         .map(|pr| (pr.id.clone(), pr.executable.clone()))
@@ -1580,87 +1594,86 @@ fn flash_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Workbenc
         cx,
     );
 
-    let mut body = div()
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(field(i18n::label("chooseFlashTool"), select, None, p))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(6.))
-                .child(
-                    btn(
-                        "flash-test-btn",
-                        i18n::label("testAction"),
-                        BtnVariant::Tiny,
-                        p,
-                    )
-                    .disabled(test_exe.trim().is_empty())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        match this
-                            .core
-                            .flash_test_preset(&test_exe, test_args.as_deref().unwrap_or_default())
-                        {
-                            Ok(res) => {
-                                this.conn.flash_output = if res.stdout.trim().is_empty() {
-                                    res.stderr
-                                } else {
-                                    res.stdout
-                                };
-                            }
-                            Err(err) => this.conn.flash_output = err.to_string(),
-                        }
-                        cx.notify();
-                    })),
+    let mut body = div().flex().flex_col().gap(px(8.)).child(field(
+        i18n::label("chooseFlashTool"),
+        select,
+        None,
+        p,
+    ));
+
+    if show_test || show_list || show_reboot {
+        let mut actions = div().flex().flex_wrap().gap(px(6.));
+        if show_test {
+            let exe = test_exe.clone();
+            let args = test_args.clone().unwrap_or_default();
+            actions = actions.child(
+                btn(
+                    "flash-test-btn",
+                    i18n::label("testAction"),
+                    BtnVariant::Tiny,
+                    p,
                 )
-                .child(
-                    btn("flash-list-btn", "List", BtnVariant::Tiny, p).on_click(cx.listener({
-                        let pid = active_preset.clone();
-                        move |this, _, _, cx| {
-                            match this.core.flash_list(pid.as_deref()) {
-                                Ok(res) => {
-                                    this.conn.flash_output = if res.stdout.trim().is_empty() {
-                                        res.stderr
-                                    } else {
-                                        res.stdout
-                                    };
-                                }
-                                Err(err) => this.conn.flash_output = err.to_string(),
-                            }
-                            cx.notify();
+                .disabled(exe.trim().is_empty())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    match this.core.flash_test_preset(&exe, &args) {
+                        Ok(res) => {
+                            this.conn.flash_output = if res.stdout.trim().is_empty() {
+                                res.stderr
+                            } else {
+                                res.stdout
+                            };
                         }
-                    })),
+                        Err(err) => this.conn.flash_output = err.to_string(),
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+        if show_list {
+            let pid = active_preset.clone();
+            actions = actions.child(btn("flash-list-btn", "List", BtnVariant::Tiny, p).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    match this.core.flash_list(pid.as_deref()) {
+                        Ok(res) => {
+                            this.conn.flash_output = if res.stdout.trim().is_empty() {
+                                res.stderr
+                            } else {
+                                res.stdout
+                            };
+                        }
+                        Err(err) => this.conn.flash_output = err.to_string(),
+                    }
+                    cx.notify();
+                }),
+            ));
+        }
+        if show_reboot {
+            let reboot_dut = dut.id.clone();
+            let pid = active_preset.clone();
+            actions = actions.child(
+                btn(
+                    "flash-reboot-btn",
+                    i18n::label("reset"),
+                    BtnVariant::Tiny,
+                    p,
                 )
-                .child(
-                    btn(
-                        "flash-reboot-btn",
-                        i18n::label("reset"),
-                        BtnVariant::Tiny,
-                        p,
-                    )
-                    .on_click({
-                        let reboot_dut = dut.id.clone();
-                        cx.listener(move |this, _, _, cx| {
-                            match this
-                                .core
-                                .flash_reboot(&reboot_dut, active_preset.as_deref())
-                            {
-                                Ok(res) => {
-                                    this.conn.flash_output = if res.stdout.trim().is_empty() {
-                                        res.stderr
-                                    } else {
-                                        res.stdout
-                                    };
-                                }
-                                Err(err) => this.conn.flash_output = err.to_string(),
-                            }
-                            cx.notify();
-                        })
-                    }),
-                ),
-        );
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    match this.core.flash_reboot(&reboot_dut, pid.as_deref()) {
+                        Ok(res) => {
+                            this.conn.flash_output = if res.stdout.trim().is_empty() {
+                                res.stderr
+                            } else {
+                                res.stdout
+                            };
+                        }
+                        Err(err) => this.conn.flash_output = err.to_string(),
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+        body = body.child(actions);
+    }
 
     if !w.conn.flash_output.trim().is_empty() {
         body = body.child(

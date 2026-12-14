@@ -148,6 +148,7 @@ pub struct CoreHandle {
     event_watcher: Mutex<Option<JoinHandle<()>>>,
     serial_writer: Mutex<Option<SerialWriteTx>>,
     serial_writer_task: Mutex<Option<JoinHandle<()>>>,
+    last_serial_write_error: Arc<Mutex<Option<(String, String)>>>,
     local_daemon_pid: Mutex<Option<u32>>,
     local_config_dir: PathBuf,
     local_workdir: PathBuf,
@@ -202,6 +203,7 @@ impl CoreHandle {
             event_watcher: Mutex::new(None),
             serial_writer: Mutex::new(None),
             serial_writer_task: Mutex::new(None),
+            last_serial_write_error: Arc::new(Mutex::new(None)),
             local_daemon_pid: Mutex::new(None),
             local_config_dir,
             local_workdir,
@@ -215,6 +217,12 @@ impl CoreHandle {
     #[must_use]
     pub fn event_notify(&self) -> Arc<Notify> {
         Arc::clone(&self.event_notify)
+    }
+
+    /// Take the most recent async `session.write` error `(dut_id, message)` if any.
+    #[must_use]
+    pub fn take_serial_write_error(&self) -> Option<(String, String)> {
+        lock_unpoisoned(&self.last_serial_write_error).take()
     }
 
     fn stop_background_workers(&self) {
@@ -255,6 +263,8 @@ impl CoreHandle {
         let (tx, mut write_rx) = mpsc::unbounded_channel::<(String, Vec<u8>)>();
         *lock_unpoisoned(&self.serial_writer) = Some(tx);
         let writer_transport = Arc::clone(&transport);
+        let write_err_slot = Arc::clone(&self.last_serial_write_error);
+        let write_notify = Arc::clone(&self.event_notify);
         let writer_task = self.runtime.spawn(async move {
             let mut pending: Option<(String, Vec<u8>)> = None;
             loop {
@@ -284,6 +294,8 @@ impl CoreHandle {
                     Ok(Ok(_)) => {}
                     Ok(Err(err)) => {
                         tracing::warn!(dut_id = %dut_id, %err, "async serial write failed");
+                        *lock_unpoisoned(&write_err_slot) = Some((dut_id.clone(), err.to_string()));
+                        write_notify.notify_one();
                     }
                     Err(_) => {
                         tracing::warn!(dut_id = %dut_id, "async serial write timed out");

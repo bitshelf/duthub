@@ -20,6 +20,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::{AuditOutcome, AuditSink, unix_ms};
 
+/// Internal actor-side fence token for queued GUI writes sent when a DUT has no active lease.
+/// Never exposed in `LeaseStatus` or `LeaseGrant`.
+const GUI_UNLEASED_FENCE: &str = "__gui_unleased__";
+
 /// Default lease lifetime.
 pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(120);
 /// Maximum number of queued waiters per DUT.
@@ -154,8 +158,8 @@ impl LeaseError {
 
 /// Identity presented at write admission.
 ///
-/// The device service acquires the GUI lease when opening a session.
-/// The manager checks GUI ownership before admitting human input.
+/// GUI writes on a free DUT do not auto-acquire a lease so Agents keep default control until
+/// the operator explicitly triggers takeover (`force_takeover` or `set_manual_control`).
 /// Agents present a lease ID and generation. With authentication off, the compatibility path
 /// allows an unleased write only when no existing lease prevents it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,7 +278,22 @@ pub struct LeaseStatus {
     /// Basename of the firmware image currently being flashed during `LeasePhase::Protected`, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protected_file: Option<String>,
+    /// Operation label that triggered `LeasePhase::NeedsInspection`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspection_op: Option<String>,
 }
+
+/// Snapshot emitted whenever a DUT's lease phase, holder, or global manual-control state changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseChangeEvent {
+    pub status: LeaseStatus,
+    pub manual_control: bool,
+    pub entered_inspection_op: Option<String>,
+    pub resolved_inspection: bool,
+}
+
+/// Callback invoked strictly after dropping internal lease locks whenever state changes.
+pub type LeaseChangeCallback = Arc<dyn Fn(&LeaseChangeEvent) + Send + Sync>;
 
 #[derive(Debug)]
 struct HeldLease {
@@ -303,6 +322,7 @@ struct DutState {
     protected_op: Option<String>,
     protected_file: Option<String>,
     inspection: bool,
+    inspection_op: Option<String>,
     queue: VecDeque<Waiter>,
     cancelled_waiters: HashSet<u64>,
 }
@@ -319,6 +339,7 @@ pub struct ControlLeaseManager {
     ttl_ms: AtomicU64,
     gui_session_bound: bool,
     access: std::sync::OnceLock<Arc<crate::agent_access::AgentAccessRuntime>>,
+    on_change: std::sync::OnceLock<LeaseChangeCallback>,
     wait_poll: Duration,
     auth_enabled: AtomicBool,
     request_seq: AtomicU64,
@@ -351,6 +372,7 @@ impl ControlLeaseManager {
             ),
             gui_session_bound: false,
             access: std::sync::OnceLock::new(),
+            on_change: std::sync::OnceLock::new(),
             wait_poll: WAIT_POLL,
             auth_enabled: AtomicBool::new(false),
             request_seq: AtomicU64::new(0),
@@ -405,6 +427,126 @@ impl ControlLeaseManager {
 
     pub fn set_agent_access(&self, access: Arc<crate::agent_access::AgentAccessRuntime>) {
         let _ = self.access.set(access);
+    }
+
+    /// Register a post-transition observer invoked strictly after releasing internal locks.
+    pub fn set_change_callback(&self, cb: LeaseChangeCallback) {
+        let _ = self.on_change.set(cb);
+    }
+
+    fn notify_change(&self, event: &LeaseChangeEvent) {
+        if let Some(cb) = self.on_change.get() {
+            cb(event);
+        }
+    }
+
+    fn build_status_locked(&self, dut_id: &str, st: &DutState, now: u64) -> LeaseStatus {
+        let (phase, holder, session_name, acquired_at_unix_ms, remaining) = match (
+            st.protected_op.is_some(),
+            st.inspection,
+            self.manual_control(),
+            &st.lease,
+        ) {
+            (true, _, _, lease) => (
+                LeasePhase::Protected,
+                lease.as_ref().map(|h| h.holder.label()),
+                lease.as_ref().map(|h| h.session_name.clone()),
+                lease.as_ref().map(|h| h.acquired_at_ms),
+                None,
+            ),
+            (false, true, _, _) => (LeasePhase::NeedsInspection, None, None, None, None),
+            (false, false, true, _) => {
+                let started = self.manual_started_at_ms.load(Ordering::Acquire);
+                (
+                    LeasePhase::Held,
+                    Some("人工接管".into()),
+                    Some("人工接管".into()),
+                    (started > 0).then_some(started),
+                    None,
+                )
+            }
+            (false, false, false, Some(held)) => {
+                // Explicit session-bound GUI leases have no finite TTL to display.
+                let remaining = (held.expires_at_ms != u64::MAX)
+                    .then(|| held.expires_at_ms.saturating_sub(now) / 1000);
+                (
+                    LeasePhase::Held,
+                    Some(held.holder.label()),
+                    Some(held.session_name.clone()),
+                    Some(held.acquired_at_ms),
+                    remaining,
+                )
+            }
+            (false, false, false, None) => (LeasePhase::Free, None, None, None, None),
+        };
+        let occupied_secs = acquired_at_unix_ms.map(|ts| now.saturating_sub(ts) / 1000);
+        LeaseStatus {
+            dut_id: dut_id.to_string(),
+            phase,
+            holder,
+            session_name,
+            acquired_at_unix_ms,
+            occupied_secs,
+            generation: st.generation,
+            remaining_secs: remaining,
+            queue_len: st.queue.len(),
+            protected_op: st.protected_op.clone(),
+            protected_file: st.protected_file.clone(),
+            inspection_op: st.inspection_op.clone(),
+        }
+    }
+
+    fn change_event_locked(
+        &self,
+        dut_id: &str,
+        st: &DutState,
+        now: u64,
+        entered_inspection_op: Option<String>,
+        resolved_inspection: bool,
+    ) -> LeaseChangeEvent {
+        LeaseChangeEvent {
+            status: self.build_status_locked(dut_id, st, now),
+            manual_control: self.manual_control(),
+            entered_inspection_op,
+            resolved_inspection,
+        }
+    }
+
+    fn empty_status(&self, dut_id: &str, now: u64) -> LeaseStatus {
+        if self.manual_control() {
+            let started = self.manual_started_at_ms.load(Ordering::Acquire);
+            let acquired = (started > 0).then_some(started);
+            let occupied = acquired.map(|ts| now.saturating_sub(ts) / 1000);
+            LeaseStatus {
+                dut_id: dut_id.to_string(),
+                phase: LeasePhase::Held,
+                holder: Some("人工接管".into()),
+                session_name: Some("人工接管".into()),
+                acquired_at_unix_ms: acquired,
+                occupied_secs: occupied,
+                generation: 0,
+                remaining_secs: None,
+                queue_len: 0,
+                protected_op: None,
+                protected_file: None,
+                inspection_op: None,
+            }
+        } else {
+            LeaseStatus {
+                dut_id: dut_id.to_string(),
+                phase: LeasePhase::Free,
+                holder: None,
+                session_name: None,
+                acquired_at_unix_ms: None,
+                occupied_secs: None,
+                generation: 0,
+                remaining_secs: None,
+                queue_len: 0,
+                protected_op: None,
+                protected_file: None,
+                inspection_op: None,
+            }
+        }
     }
 
     fn holder_enabled(&self, holder: &LeaseHolder) -> bool {
@@ -469,8 +611,9 @@ impl ControlLeaseManager {
                 }
             }
         }
+        let now = unix_ms();
         self.manual_started_at_ms
-            .store(if enabled { unix_ms() } else { 0 }, Ordering::Release);
+            .store(if enabled { now } else { 0 }, Ordering::Release);
         self.manual_epoch.fetch_add(1, Ordering::Release);
         self.audit_lease(
             "lease.manual",
@@ -483,6 +626,20 @@ impl ControlLeaseManager {
                 "Manual control disabled"
             },
         );
+        let mut events = Vec::with_capacity(states.len() + 1);
+        events.push(LeaseChangeEvent {
+            status: self.empty_status("", now),
+            manual_control: enabled,
+            entered_inspection_op: None,
+            resolved_inspection: false,
+        });
+        for (dut_id, state) in states.iter() {
+            events.push(self.change_event_locked(dut_id, state, now, None, false));
+        }
+        drop(states);
+        for event in &events {
+            self.notify_change(event);
+        }
         Ok(())
     }
 
@@ -499,8 +656,9 @@ impl ControlLeaseManager {
     }
 
     /// Carry a fence through the serial queue even for previously unleased writes.
-    /// An approved write also needs a generation fence even when it has no lease.
-    /// Record the current generation with an empty lease ID for actor-side validation.
+    /// An approved write uses the `manual_epoch` fence with an empty lease ID.
+    /// An unleased GUI write uses `GUI_UNLEASED_FENCE` so explicit manual takeover still permits
+    /// human writes while blocking writes if an Agent acquires the DUT or enters `Protected`.
     pub fn admit_queued_write(
         &self,
         dut_id: &str,
@@ -509,10 +667,17 @@ impl ControlLeaseManager {
         let epoch = self.manual_epoch.load(Ordering::Acquire);
         self.admit_write(dut_id, writer).map(|ctx| {
             ctx.or_else(|| {
-                Some(WriteCtx {
-                    lease_id: String::new(),
-                    generation: epoch,
-                })
+                if matches!(writer, WriteIdentity::Gui) {
+                    Some(WriteCtx {
+                        lease_id: GUI_UNLEASED_FENCE.to_owned(),
+                        generation: 0,
+                    })
+                } else {
+                    Some(WriteCtx {
+                        lease_id: String::new(),
+                        generation: epoch,
+                    })
+                }
             })
         })
     }
@@ -571,7 +736,7 @@ impl ControlLeaseManager {
             deadline_ms.map_or(0, |_| self.request_seq.fetch_add(1, Ordering::Relaxed) + 1);
         loop {
             let now = unix_ms();
-            let poll = {
+            let step = {
                 let mut states = crate::util::lock_unpoisoned(&self.states);
                 let st = states.entry(dut_id.to_string()).or_default();
                 if st.cancelled_waiters.remove(&request_id) {
@@ -604,37 +769,40 @@ impl ControlLeaseManager {
                             return Err(LeaseError::Unauthorized);
                         }
                         // Return the lease if the queued request was granted since the last poll.
-                        return Ok(Self::grant_view(dut_id, held, st.generation));
-                    }
-                    if *holder == LeaseHolder::Gui && held.holder == LeaseHolder::Gui {
+                        let grant = Self::grant_view(dut_id, held, st.generation);
+                        let event = self.change_event_locked(dut_id, st, now, None, false);
+                        Ok(Some((grant, event)))
+                    } else if *holder == LeaseHolder::Gui && held.holder == LeaseHolder::Gui {
                         // Return the existing grant for repeated acquisition by the GUI holder.
                         return Ok(Self::grant_view(dut_id, held, st.generation));
-                    }
-                    let busy = LeaseError::Busy {
-                        holder: held.holder.label(),
-                        queue_len: st.queue.len(),
-                    };
-                    if deadline_ms.is_none() {
-                        return Err(busy);
-                    }
-                    // Enforce the queue limit before registering the waiter.
-                    if st.queue.len() >= QUEUE_CAP {
-                        return Err(busy);
-                    }
-                    if !st.queue.iter().any(|w| w.request_id == request_id) {
-                        st.queue.push_back(Waiter {
-                            request_id,
-                            holder: holder.clone(),
-                            session_name: session_name.clone(),
-                            deadline_ms: deadline_ms.unwrap_or(now),
-                        });
-                        self.audit_lease(
-                            "lease.queue",
-                            Some(holder),
-                            dut_id,
-                            AuditOutcome::Ok,
-                            &format!("Queued at position {}", st.queue.len()),
-                        );
+                    } else {
+                        let busy = LeaseError::Busy {
+                            holder: held.holder.label(),
+                            queue_len: st.queue.len(),
+                        };
+                        if deadline_ms.is_none() {
+                            return Err(busy);
+                        }
+                        // Enforce the queue limit before registering the waiter.
+                        if st.queue.len() >= QUEUE_CAP {
+                            return Err(busy);
+                        }
+                        if !st.queue.iter().any(|w| w.request_id == request_id) {
+                            st.queue.push_back(Waiter {
+                                request_id,
+                                holder: holder.clone(),
+                                session_name: session_name.clone(),
+                                deadline_ms: deadline_ms.unwrap_or(now),
+                            });
+                            self.audit_lease(
+                                "lease.queue",
+                                Some(holder),
+                                dut_id,
+                                AuditOutcome::Ok,
+                                &format!("Queued at position {}", st.queue.len()),
+                            );
+                        }
+                        Ok(None)
                     }
                 } else if st.queue.iter().any(|w| &w.holder != holder) {
                     // Preserve FIFO order when other waiters are queued.
@@ -656,29 +824,45 @@ impl ControlLeaseManager {
                             deadline_ms: deadline_ms.unwrap_or(now),
                         });
                     }
+                    Ok(None)
                 } else {
                     // Grant immediately when the DUT is free.
-                    return Ok(self.grant_free(st, dut_id, holder, &session_name, now, 0));
+                    let grant = self.grant_free(st, dut_id, holder, &session_name, now, 0);
+                    let event = self.change_event_locked(dut_id, st, now, None, false);
+                    Ok(Some((grant, event)))
                 }
-                // Check the deadline before sleeping outside the lock.
-                let deadline = deadline_ms.unwrap_or(now);
-                if now >= deadline {
-                    Self::remove_waiter(st, request_id);
-                    self.audit_lease(
-                        "lease.queue",
-                        Some(holder),
-                        dut_id,
-                        AuditOutcome::Denied,
-                        "Wait timed out",
-                    );
-                    return Err(LeaseError::WaitTimeout {
-                        queue_len: st.queue.len(),
-                    });
-                }
-                self.wait_poll
-                    .min(Duration::from_millis(deadline.saturating_sub(now) + 1))
+                .and_then(|granted| {
+                    if let Some(result) = granted {
+                        return Ok(Ok(result));
+                    }
+                    // Check the deadline before sleeping outside the lock.
+                    let deadline = deadline_ms.unwrap_or(now);
+                    if now >= deadline {
+                        Self::remove_waiter(st, request_id);
+                        self.audit_lease(
+                            "lease.queue",
+                            Some(holder),
+                            dut_id,
+                            AuditOutcome::Denied,
+                            "Wait timed out",
+                        );
+                        return Err(LeaseError::WaitTimeout {
+                            queue_len: st.queue.len(),
+                        });
+                    }
+                    Ok(Err(self.wait_poll.min(Duration::from_millis(
+                        deadline.saturating_sub(now) + 1,
+                    ))))
+                })
             };
-            std::thread::sleep(poll);
+            match step {
+                Ok(Ok((grant, event))) => {
+                    self.notify_change(&event);
+                    return Ok(grant);
+                }
+                Ok(Err(poll)) => std::thread::sleep(poll),
+                Err(err) => return Err(err),
+            }
         }
     }
 
@@ -758,6 +942,9 @@ impl ControlLeaseManager {
                     "Holder released the lease",
                 );
                 self.grant_to_queue_head(st, dut_id, now);
+                let event = self.change_event_locked(dut_id, st, now, None, false);
+                drop(states);
+                self.notify_change(&event);
                 Ok(())
             }
             Some(_) => Err(LeaseError::NotHolder),
@@ -820,7 +1007,7 @@ impl ControlLeaseManager {
             return; // Do not hand over during protected work or pending inspection.
         }
         let matches = st.lease.as_ref().is_some_and(|held| &held.holder == holder);
-        if matches {
+        let event = if matches {
             st.lease = None;
             self.audit_lease(
                 "lease.release",
@@ -830,6 +1017,13 @@ impl ControlLeaseManager {
                 "Session closed and released the lease",
             );
             self.grant_to_queue_head(st, dut_id, now);
+            Some(self.change_event_locked(dut_id, st, now, None, false))
+        } else {
+            None
+        };
+        drop(states);
+        if let Some(event) = event {
+            self.notify_change(&event);
         }
     }
 
@@ -837,6 +1031,7 @@ impl ControlLeaseManager {
         let mut states = crate::util::lock_unpoisoned(&self.states);
         let now = unix_ms();
         let belongs_to = |holder: &LeaseHolder| matches!(holder, LeaseHolder::Agent { credential_id: id, .. } if id == credential_id);
+        let mut events = Vec::new();
         for (dut_id, state) in states.iter_mut() {
             state.queue.retain(|waiter| !belongs_to(&waiter.holder));
             if let Some(held) = state.lease.as_mut().filter(|held| belongs_to(&held.holder)) {
@@ -849,7 +1044,12 @@ impl ControlLeaseManager {
                     "Credential disabled or revoked",
                 );
                 self.expire_if_due(state, dut_id, now);
+                events.push(self.change_event_locked(dut_id, state, now, None, false));
             }
+        }
+        drop(states);
+        for event in &events {
+            self.notify_change(event);
         }
     }
 
@@ -862,91 +1062,10 @@ impl ControlLeaseManager {
         let mut states = crate::util::lock_unpoisoned(&self.states);
         let now = now_ms();
         let Some(st) = states.get_mut(dut_id) else {
-            if self.manual_control() {
-                let started = self.manual_started_at_ms.load(Ordering::Acquire);
-                let acquired = (started > 0).then_some(started);
-                let occupied = acquired.map(|ts| now.saturating_sub(ts) / 1000);
-                return LeaseStatus {
-                    dut_id: dut_id.to_string(),
-                    phase: LeasePhase::Held,
-                    holder: Some("人工接管".into()),
-                    session_name: Some("人工接管".into()),
-                    acquired_at_unix_ms: acquired,
-                    occupied_secs: occupied,
-                    generation: 0,
-                    remaining_secs: None,
-                    queue_len: 0,
-                    protected_op: None,
-                    protected_file: None,
-                };
-            }
-            return LeaseStatus {
-                dut_id: dut_id.to_string(),
-                phase: LeasePhase::Free,
-                holder: None,
-                session_name: None,
-                acquired_at_unix_ms: None,
-                occupied_secs: None,
-                generation: 0,
-                remaining_secs: None,
-                queue_len: 0,
-                protected_op: None,
-                protected_file: None,
-            };
+            return self.empty_status(dut_id, now);
         };
         self.expire_if_due(st, dut_id, now);
-        let (phase, holder, session_name, acquired_at_unix_ms, remaining) = match (
-            st.protected_op.is_some(),
-            st.inspection,
-            self.manual_control(),
-            &st.lease,
-        ) {
-            (true, _, _, lease) => (
-                LeasePhase::Protected,
-                lease.as_ref().map(|h| h.holder.label()),
-                lease.as_ref().map(|h| h.session_name.clone()),
-                lease.as_ref().map(|h| h.acquired_at_ms),
-                None,
-            ),
-            (false, true, _, _) => (LeasePhase::NeedsInspection, None, None, None, None),
-            (false, false, true, _) => {
-                let started = self.manual_started_at_ms.load(Ordering::Acquire);
-                (
-                    LeasePhase::Held,
-                    Some("人工接管".into()),
-                    Some("人工接管".into()),
-                    (started > 0).then_some(started),
-                    None,
-                )
-            }
-            (false, false, false, Some(held)) => {
-                // Explicit session-bound GUI leases have no finite TTL to display.
-                let remaining = (held.expires_at_ms != u64::MAX)
-                    .then(|| held.expires_at_ms.saturating_sub(now) / 1000);
-                (
-                    LeasePhase::Held,
-                    Some(held.holder.label()),
-                    Some(held.session_name.clone()),
-                    Some(held.acquired_at_ms),
-                    remaining,
-                )
-            }
-            (false, false, false, None) => (LeasePhase::Free, None, None, None, None),
-        };
-        let occupied_secs = acquired_at_unix_ms.map(|ts| now.saturating_sub(ts) / 1000);
-        LeaseStatus {
-            dut_id: dut_id.to_string(),
-            phase,
-            holder,
-            session_name,
-            acquired_at_unix_ms,
-            occupied_secs,
-            generation: st.generation,
-            remaining_secs: remaining,
-            queue_len: st.queue.len(),
-            protected_op: st.protected_op.clone(),
-            protected_file: st.protected_file.clone(),
-        }
+        self.build_status_locked(dut_id, st, now)
     }
 
     /// Check the lease ID and generation at admission and immediately before dispatch.
@@ -1030,6 +1149,9 @@ impl ControlLeaseManager {
             AuditOutcome::Ok,
             &format!("Entered protected state for {op}"),
         );
+        let event = self.change_event_locked(dut_id, st, now, None, false);
+        drop(states);
+        self.notify_change(&event);
         Ok(())
     }
 
@@ -1060,11 +1182,18 @@ impl ControlLeaseManager {
                 if outcome_ok { "success" } else { "unknown" }
             ),
         );
-        if outcome_ok {
+        let entered_inspection_op = if outcome_ok {
+            st.inspection_op = None;
             self.grant_to_queue_head(st, dut_id, now);
+            None
         } else {
             st.inspection = true;
-        }
+            st.inspection_op = Some(op.clone());
+            Some(op)
+        };
+        let event = self.change_event_locked(dut_id, st, now, entered_inspection_op, false);
+        drop(states);
+        self.notify_change(&event);
         Ok(())
     }
 
@@ -1074,8 +1203,9 @@ impl ControlLeaseManager {
         let Some(st) = states.get_mut(dut_id) else {
             return;
         };
-        if st.inspection && safe {
+        let event = if st.inspection && safe {
             st.inspection = false;
+            st.inspection_op = None;
             let now = unix_ms();
             self.audit_lease(
                 "lease.protected.exit",
@@ -1085,6 +1215,13 @@ impl ControlLeaseManager {
                 "Operator inspection completed. DUT available",
             );
             self.grant_to_queue_head(st, dut_id, now);
+            Some(self.change_event_locked(dut_id, st, now, None, true))
+        } else {
+            None
+        };
+        drop(states);
+        if let Some(event) = event {
+            self.notify_change(&event);
         }
     }
 
@@ -1123,7 +1260,11 @@ impl ControlLeaseManager {
             "Manual takeover cleared the wait queue",
         );
         let gui_session = self.default_session_name(dut_id, &LeaseHolder::Gui);
-        Ok(self.grant_free(st, dut_id, &LeaseHolder::Gui, &gui_session, now, 0))
+        let grant = self.grant_free(st, dut_id, &LeaseHolder::Gui, &gui_session, now, 0);
+        let event = self.change_event_locked(dut_id, st, now, None, false);
+        drop(states);
+        self.notify_change(&event);
+        Ok(grant)
     }
 
     /// Cancel a queued control acquisition request.
@@ -1358,19 +1499,9 @@ impl LeaseAuthority for ControlLeaseManager {
                         queue_len: st.queue.len(),
                     }),
                     None => {
-                        // Acquire a finite-TTL GUI lease while the human is actively typing on
-                        // a free DUT so Agents are not blocked indefinitely after idle input.
-                        let gui_session = self.default_session_name(dut_id, &LeaseHolder::Gui);
-                        let grant =
-                            self.grant_free(st, dut_id, &LeaseHolder::Gui, &gui_session, now, 0);
-                        let finite_expiry = now.saturating_add(self.ttl_ms.load(Ordering::Relaxed));
-                        if let Some(held) = st.lease.as_mut() {
-                            held.expires_at_ms = finite_expiry;
-                        }
-                        Ok(Some(WriteCtx {
-                            lease_id: grant.lease_id,
-                            generation: grant.generation,
-                        }))
+                        // Do not auto-acquire a GUI lease on free-DUT writes so Agents retain
+                        // default control unless the operator explicitly activates takeover.
+                        Ok(None)
                     }
                 }
             }
@@ -1506,6 +1637,9 @@ impl LeaseAuthority for ControlLeaseManager {
                         let gui_session = self.default_session_name(dut_id, &LeaseHolder::Gui);
                         let grant =
                             self.grant_free(st, dut_id, &LeaseHolder::Gui, &gui_session, now, 0);
+                        let event = self.change_event_locked(dut_id, st, now, None, false);
+                        drop(states);
+                        self.notify_change(&event);
                         Ok(ControlAdmission {
                             ctx: Some(WriteCtx {
                                 lease_id: grant.lease_id.clone(),
@@ -1528,6 +1662,25 @@ impl LeaseAuthority for ControlLeaseManager {
     }
 
     fn validate_ctx(&self, dut_id: &str, ctx: &WriteCtx) -> Result<(), LeaseError> {
+        if ctx.lease_id == GUI_UNLEASED_FENCE {
+            let mut states = crate::util::lock_unpoisoned(&self.states);
+            let st = states.entry(dut_id.to_string()).or_default();
+            let now = unix_ms();
+            self.expire_if_due(st, dut_id, now);
+            if let Some(op) = &st.protected_op {
+                return Err(LeaseError::Protected { op: op.clone() });
+            }
+            if st.inspection {
+                return Err(LeaseError::NeedsInspection);
+            }
+            return match &st.lease {
+                Some(held) if held.holder != LeaseHolder::Gui => Err(LeaseError::Busy {
+                    holder: held.holder.label(),
+                    queue_len: st.queue.len(),
+                }),
+                _ => Ok(()),
+            };
+        }
         if ctx.lease_id.is_empty() {
             let epoch = self.manual_epoch.load(Ordering::Acquire);
             return if epoch == ctx.generation && epoch & 1 == 0 {
@@ -1741,24 +1894,20 @@ mod tests {
     }
 
     #[test]
-    fn implicit_gui_write_lease_expires_after_ttl_so_agents_can_resume() {
+    fn gui_write_on_free_dut_does_not_block_agents() {
         let m = ControlLeaseManager::new(Some(AuditSink::memory()))
             .with_ttl(Duration::from_millis(60))
             .with_gui_session_lifetime();
-        // Typing on a free DUT grants a finite-TTL GUI lease rather than blocking Agents forever.
+        // Typing on a free DUT must not auto-acquire a GUI lease so Agents retain control.
         let ctx = m
             .admit_write("dut", &WriteIdentity::gui())
-            .expect("GUI write admitted")
-            .expect("returns lease context");
-        let status = m.status("dut");
-        assert_eq!(status.phase, LeasePhase::Held);
+            .expect("GUI write admitted");
         assert!(
-            status.remaining_secs.is_some(),
-            "implicit GUI typing lease must expose a finite TTL"
+            ctx.is_none(),
+            "free-DUT GUI write must not auto-acquire a lease"
         );
-        std::thread::sleep(Duration::from_millis(90));
         assert_eq!(m.status("dut").phase, LeasePhase::Free);
-        // Once idle TTL elapses, an Agent can acquire control immediately.
+        // An Agent can acquire control immediately without waiting for TTL expiry or release.
         let agent_grant = m
             .acquire(
                 "dut",
@@ -1768,8 +1917,8 @@ mod tests {
                 },
                 None,
             )
-            .expect("agent acquires after implicit GUI write TTL expires");
-        assert!(agent_grant.generation > ctx.generation);
+            .expect("agent acquires immediately while DUT is free");
+        assert_eq!(agent_grant.holder, "Agent bot");
     }
 
     #[test]
@@ -2091,5 +2240,75 @@ mod tests {
             "{}",
             ahead.message()
         );
+    }
+
+    #[test]
+    fn inspection_op_and_change_callback_run_outside_mutex() {
+        let manager = Arc::new(manager());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let cb_manager = Arc::clone(&manager);
+        let cb_events = Arc::clone(&events);
+        manager.set_change_callback(Arc::new(move |ev| {
+            // Re-entering status() proves internal locks were released before callback execution.
+            let _ = cb_manager.status(&ev.status.dut_id);
+            crate::util::lock_unpoisoned(&cb_events).push(ev.clone());
+        }));
+
+        let agent = LeaseHolder::Agent {
+            agent_name: "flash-agent".into(),
+            credential_id: "cred-1".into(),
+        };
+        let _grant = manager.acquire("dut-x", &agent, None).unwrap();
+        manager
+            .enter_protected("dut-x", "flash_update image/update.img")
+            .unwrap();
+        manager.exit_protected("dut-x", false).unwrap();
+
+        let locked = manager.status("dut-x");
+        assert_eq!(locked.phase, LeasePhase::NeedsInspection);
+        assert!(locked.protected_op.is_none());
+        assert_eq!(
+            locked.inspection_op.as_deref(),
+            Some("flash_update image/update.img")
+        );
+
+        // Passing safe=false leaves the lock intact and emits no resolution event.
+        manager.resolve_inspection("dut-x", false);
+        assert_eq!(manager.status("dut-x").phase, LeasePhase::NeedsInspection);
+
+        manager.resolve_inspection("dut-x", true);
+        let recovered = manager.status("dut-x");
+        assert_eq!(recovered.phase, LeasePhase::Free);
+        assert!(recovered.inspection_op.is_none());
+
+        let captured = crate::util::lock_unpoisoned(&events);
+        assert!(
+            captured.iter().any(
+                |e| e.entered_inspection_op.as_deref() == Some("flash_update image/update.img")
+            ),
+            "expected entered_inspection_op event: {captured:?}"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|e| e.resolved_inspection && e.status.phase == LeasePhase::Free),
+            "expected resolved_inspection event: {captured:?}"
+        );
+    }
+
+    #[test]
+    fn manual_control_emits_change_event_even_without_tracked_duts() {
+        let manager = manager();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen);
+        manager.set_change_callback(Arc::new(move |ev| {
+            crate::util::lock_unpoisoned(&seen_cb)
+                .push((ev.status.dut_id.clone(), ev.manual_control));
+        }));
+        manager.set_manual_control(true).unwrap();
+        manager.set_manual_control(false).unwrap();
+        let captured = crate::util::lock_unpoisoned(&seen);
+        assert!(captured.iter().any(|(_, m)| *m), "{captured:?}");
+        assert!(captured.iter().any(|(_, m)| !*m), "{captured:?}");
     }
 }

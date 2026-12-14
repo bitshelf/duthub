@@ -42,9 +42,9 @@ use crate::auth_http::{
 };
 use crate::notify::{
     AGENT_NOTICE_SOURCE, MESSAGE_MAX_CHARS, NotifyLevel, NotifyOutcome, NotifyRequest,
-    TITLE_MAX_CHARS, UserNotifier, sanitize_notify_text,
+    TITLE_MAX_CHARS, ThrottleReason, UserNotifier, sanitize_notify_text,
 };
-use crate::state::{ApprovalErr, HeartbeatUpdate, McpState};
+use crate::state::{ApprovalErr, DutInfo, HeartbeatUpdate, McpState, RelayBrief};
 
 /// Names of interactive/control tools exposed ONLY on user-configured HTTP
 /// listeners (never on desktop-issued Agent sessions, stdio snapshot, or A2A).
@@ -167,9 +167,15 @@ pub struct DutControlArgs {
     /// Plain image filename inside the DUT directory (or images/data/), required for action == "`flash_update`".
     #[serde(default)]
     pub file_id: Option<String>,
-    /// Optional flash tool preset ID from settings.flashTools[] (defaults to the first configured preset).
+    /// Optional flash tool preset ID from settings.flashTools[] (defaults to the DUT's bound or first configured preset).
     #[serde(default)]
     pub preset_id: Option<String>,
+    /// Optional explicit target device selector (e.g. Rockchip `LocationID` or `fastboot` serial) for `flash_update`/`flash_reboot`.
+    #[serde(default)]
+    pub location_id: Option<String>,
+    /// When `true` on `action="flash_list"`, snapshot the current device listing as this DUT's pre-entry baseline.
+    #[serde(default)]
+    pub capture_baseline: Option<bool>,
     /// Optional explicit multi-step lease handle from `dut_control(action="acquire_lease")` (required for `renew_lease`/`release_lease`).
     #[serde(default)]
     pub lease_id: Option<String>,
@@ -769,6 +775,546 @@ fn state_err(message: &str) -> rmcp::ErrorData {
     rmcp::ErrorData::internal_error(message.to_string(), None)
 }
 
+fn configured_channel_names_brief(relay: Option<&RelayBrief>) -> Vec<String> {
+    let Some(relay) = relay else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    if relay.channels.power.is_some() || relay.power_outlet.is_some() {
+        names.push("power".into());
+    }
+    if relay.channels.reset.is_some() {
+        names.push("reset".into());
+    }
+    if relay.channels.power_key.is_some() {
+        names.push("powerKey".into());
+    }
+    if relay.channels.download.is_some() {
+        names.push("download".into());
+    }
+    for key in &relay.keys {
+        if !key.builtin {
+            names.push(format!("custom:{}", key.id));
+        }
+    }
+    names
+}
+
+fn relay_missing_channel_error(
+    action: &str,
+    missing_channel: &str,
+    detail: &str,
+    configured: &[String],
+) -> rmcp::ErrorData {
+    let configured_text = if configured.is_empty() {
+        "none".to_owned()
+    } else {
+        configured.join(", ")
+    };
+    let has_reset = configured.iter().any(|c| c == "reset");
+    let has_power = configured.iter().any(|c| c == "power");
+    let hint = match missing_channel {
+        "power" => {
+            if has_reset {
+                "Power relay channel is not wired on this DUT (reset is configured). Use dut_control(action=\"reset\") or serial_exec(text=\"reboot\\r\") instead."
+            } else {
+                "Power relay channel is not wired on this DUT. Check dut_status.capabilities and relay.channels, or use serial_exec / adb_exec."
+            }
+        }
+        "download" => {
+            "Download relay channel is not wired on this DUT. Follow dut_status.bootModes.recommendedLoaderFlow (for example adb_exec(op=\"reboot_loader\") or serial_exec U-Boot intercept)."
+        }
+        "reset" => {
+            if has_power {
+                "Reset relay channel is not wired on this DUT (power is configured). Use dut_control(action=\"power_cycle\") or serial_exec(text=\"reboot\\r\") instead."
+            } else {
+                "Reset relay channel is not wired on this DUT. Check dut_status.capabilities or use serial_exec(text=\"reboot\\r\")."
+            }
+        }
+        "powerKey" => {
+            "Power-key relay channel is not wired on this DUT. Check dut_status.relay.channels before invoking power_key_short/power_key_long."
+        }
+        "customKey" => {
+            "Custom relay key is not bound on this DUT. Check dut_status.relay.keys for valid keyId values."
+        }
+        _ => {
+            "No control unit / relay is configured on this DUT. Inspect dut_status.capabilities and use serial_exec or adb_exec instead."
+        }
+    };
+    rmcp::ErrorData::new(
+        rmcp::model::ErrorCode(-32000),
+        format!("RELAY_CHANNEL_NOT_CONFIGURED: {detail} (configured: {configured_text})"),
+        Some(serde_json::json!({
+            "kind": "config",
+            "code": "RELAY_CHANNEL_NOT_CONFIGURED",
+            "action": action,
+            "missingChannel": missing_channel,
+            "configuredChannels": configured,
+            "hint": hint,
+        })),
+    )
+}
+
+fn relay_config_err(
+    action: &str,
+    key_id: Option<&str>,
+    info: Option<&DutInfo>,
+) -> Option<rmcp::ErrorData> {
+    let info = info?;
+    let relay = info.relay.as_ref();
+    let configured = configured_channel_names_brief(relay);
+    let has_power = relay.is_some_and(|r| r.channels.power.is_some() || r.power_outlet.is_some());
+    let has_reset = relay.is_some_and(|r| r.channels.reset.is_some());
+    let has_power_key = relay.is_some_and(|r| r.channels.power_key.is_some());
+    let has_download = relay.is_some_and(|r| r.channels.download.is_some());
+
+    match action {
+        "power_on" | "power_off" | "power_cycle" => {
+            if relay.is_none() {
+                Some(relay_missing_channel_error(
+                    action,
+                    "relay",
+                    "Control unit is not configured on this DUT",
+                    &configured,
+                ))
+            } else if !has_power {
+                Some(relay_missing_channel_error(
+                    action,
+                    "power",
+                    "Power relay channel is not configured on this DUT",
+                    &configured,
+                ))
+            } else {
+                None
+            }
+        }
+        "reset" => {
+            if relay.is_none() {
+                Some(relay_missing_channel_error(
+                    action,
+                    "relay",
+                    "Control unit is not configured on this DUT",
+                    &configured,
+                ))
+            } else if !has_reset {
+                Some(relay_missing_channel_error(
+                    action,
+                    "reset",
+                    "Reset relay channel is not configured on this DUT",
+                    &configured,
+                ))
+            } else {
+                None
+            }
+        }
+        "power_key_short" | "power_key_long" => {
+            if relay.is_none() {
+                Some(relay_missing_channel_error(
+                    action,
+                    "relay",
+                    "Control unit is not configured on this DUT",
+                    &configured,
+                ))
+            } else if !has_power_key {
+                Some(relay_missing_channel_error(
+                    action,
+                    "powerKey",
+                    "Power-key relay channel is not configured on this DUT",
+                    &configured,
+                ))
+            } else {
+                None
+            }
+        }
+        "enter_download" => {
+            if relay.is_none() {
+                Some(relay_missing_channel_error(
+                    action,
+                    "relay",
+                    "Control unit is not configured on this DUT",
+                    &configured,
+                ))
+            } else if !has_download {
+                Some(relay_missing_channel_error(
+                    action,
+                    "download",
+                    "Download relay channel is not configured on this DUT",
+                    &configured,
+                ))
+            } else if !has_reset && !has_power {
+                Some(relay_missing_channel_error(
+                    action,
+                    "reset",
+                    "Neither Reset nor Power relay channel is configured for Download mode entry",
+                    &configured,
+                ))
+            } else {
+                None
+            }
+        }
+        "custom_key" => {
+            let kid = key_id.map(str::trim).filter(|s| !s.is_empty())?;
+            if relay.is_none() {
+                Some(relay_missing_channel_error(
+                    action,
+                    "relay",
+                    "Control unit is not configured on this DUT",
+                    &configured,
+                ))
+            } else if !relay.is_some_and(|r| r.keys.iter().any(|k| !k.builtin && k.id == kid)) {
+                Some(relay_missing_channel_error(
+                    action,
+                    "customKey",
+                    &format!("Custom relay key '{kid}' is not bound on this DUT"),
+                    &configured,
+                ))
+            } else {
+                None
+            }
+        }
+        "relay_test" if relay.is_none() => Some(relay_missing_channel_error(
+            action,
+            "relay",
+            "Control unit is not configured on this DUT",
+            &configured,
+        )),
+        _ => None,
+    }
+}
+
+enum ControlExecErr {
+    Rpc(Box<rmcp::ErrorData>),
+    Msg(String),
+}
+
+impl From<String> for ControlExecErr {
+    fn from(msg: String) -> Self {
+        Self::Msg(msg)
+    }
+}
+
+impl From<&str> for ControlExecErr {
+    fn from(msg: &str) -> Self {
+        Self::Msg(msg.to_owned())
+    }
+}
+
+#[must_use]
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let hay = haystack.as_bytes();
+    let pat = needle.as_bytes();
+    if pat.len() > hay.len() {
+        return false;
+    }
+    hay.windows(pat.len())
+        .any(|win| win.eq_ignore_ascii_case(pat))
+}
+
+/// Per-DUT flash device baseline and locked target selector stored in memory.
+#[derive(Debug, Default)]
+struct DutFlashTargetState {
+    baseline: Option<Vec<duthub_flash::FlashDevice>>,
+    locked_target_id: Option<String>,
+}
+
+/// Thread-safe tracker isolating pre-entry device baselines and locked target IDs per DUT.
+#[derive(Debug, Default)]
+struct FlashTargetTracker {
+    by_dut: Mutex<HashMap<String, DutFlashTargetState>>,
+}
+
+impl FlashTargetTracker {
+    fn set_baseline(&self, dut_id: &str, devices: Vec<duthub_flash::FlashDevice>) {
+        let mut map = duthub_core::util::lock_unpoisoned(&self.by_dut);
+        let entry = map.entry(dut_id.to_owned()).or_default();
+        entry.baseline = Some(devices);
+        entry.locked_target_id = None;
+    }
+
+    fn snapshot(&self, dut_id: &str) -> (Option<Vec<duthub_flash::FlashDevice>>, Option<String>) {
+        let map = duthub_core::util::lock_unpoisoned(&self.by_dut);
+        map.get(dut_id).map_or((None, None), |entry| {
+            (entry.baseline.clone(), entry.locked_target_id.clone())
+        })
+    }
+
+    fn set_locked_target(&self, dut_id: &str, target_id: String) {
+        let mut map = duthub_core::util::lock_unpoisoned(&self.by_dut);
+        map.entry(dut_id.to_owned()).or_default().locked_target_id = Some(target_id);
+    }
+
+    fn clear(&self, dut_id: &str) {
+        duthub_core::util::lock_unpoisoned(&self.by_dut).remove(dut_id);
+    }
+}
+
+/// Detect Loader and `MaskROM` presence across tool output using the built-in `upgrade_tool`
+/// parser (kept as a helper for unit tests).
+#[cfg(test)]
+#[must_use]
+fn parse_rockusb_modes(stdout: &str, stderr: &str) -> (bool, bool) {
+    let parser = duthub_core::model::FlashToolPreset::builtin_upgrade_tool().list_parser;
+    let res = duthub_flash::resolve_flash_target(&parser, stdout, stderr, None, None, None);
+    (res.in_loader, res.in_maskrom)
+}
+
+/// Return `true` only when a flash tool exited cleanly with an explicit "no device"
+/// diagnostic (built-in or preset-configured) and zero write-stage progress markers.
+#[must_use]
+fn is_non_destructive_flash_failure(
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+    extra_markers: &[String],
+) -> bool {
+    const WRITE_STAGE_MARKERS: &[&str] = &[
+        "download boot",
+        "download firmware",
+        "downloading",
+        "loading firmware",
+        "writing",
+        "erasing",
+        "programming",
+        "check chip",
+        "test device",
+        "start to upgrade",
+        "upgrade firmware",
+    ];
+    const NO_DEVICE_MARKERS: &[&str] = &[
+        "no found any rockusb device",
+        "not found any rockusb device",
+        "did not find any rockusb device",
+        "no found specific rockusb device",
+        "no rockusb device",
+        "list of rockusb connected(0)",
+        "cannot find any rockusb",
+    ];
+    if exit_code.is_none() || exit_code == Some(0) {
+        return false;
+    }
+    if WRITE_STAGE_MARKERS
+        .iter()
+        .any(|m| contains_ascii_ci(stdout, m) || contains_ascii_ci(stderr, m))
+    {
+        return false;
+    }
+    NO_DEVICE_MARKERS
+        .iter()
+        .any(|m| contains_ascii_ci(stdout, m) || contains_ascii_ci(stderr, m))
+        || extra_markers
+            .iter()
+            .filter(|m| !m.trim().is_empty())
+            .any(|m| contains_ascii_ci(stdout, m) || contains_ascii_ci(stderr, m))
+}
+
+/// Return `true` for errors guaranteed to happen before the flash tool started writing bytes.
+#[must_use]
+fn is_pre_spawn_flash_error(msg: &str) -> bool {
+    const PRE_SPAWN_MARKERS: &[&str] = &[
+        "file fence rejected",
+        "not found",
+        "must have .img or .bin",
+        "IMAGE_NOT_FOUND",
+        "no flash tool preset",
+        "has no executable configured",
+        "DUT artifact directory unavailable",
+        "failed to spawn",
+        "LeaseRequired/",
+    ];
+    PRE_SPAWN_MARKERS.iter().any(|m| msg.contains(m))
+}
+
+fn flash_not_in_loader_error(
+    dut_id: &str,
+    action: &str,
+    preset_id: Option<&str>,
+    dut_info: Option<&DutInfo>,
+    preflight: &crate::state::ProcessResultDto,
+    resolution: &duthub_flash::FlashTargetResolution,
+    has_baseline: bool,
+) -> rmcp::ErrorData {
+    let has_adb = dut_info
+        .and_then(|d| d.adb_serial.as_deref())
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_download_relay = dut_info
+        .and_then(|d| d.relay.as_ref())
+        .is_some_and(|r| r.capabilities.iter().any(|c| c == "download"));
+    let entry_hint = match (has_adb, has_download_relay) {
+        (true, true) => {
+            "Enter Loader via adb_exec(op=\"reboot_loader\") or dut_control(action=\"enter_download\")"
+        }
+        (true, false) => "Enter Loader via adb_exec(op=\"reboot_loader\")",
+        (false, true) => "Enter download mode via dut_control(action=\"enter_download\")",
+        (false, false) => {
+            "Capture a baseline with flash_list(captureBaseline=true), then put the board into Loader/MaskROM manually"
+        }
+    };
+    let excluded_count = resolution.devices.iter().filter(|d| !d.flashable).count();
+    let detail_note = if has_baseline {
+        format!(
+            " No newly added flashable device appeared relative to the pre-entry baseline (excluded={excluded_count})."
+        )
+    } else if excluded_count > 0 {
+        format!(
+            " Ignored {excluded_count} excluded/non-BootROM gadget device(s) matching preset filters."
+        )
+    } else {
+        String::new()
+    };
+    let hint = format!(
+        "No flashable device detected in Loader or MaskROM mode.{detail_note} Flash was NOT started and the DUT was NOT locked. {entry_hint}, confirm inLoader/inMaskrom and targetLocationId via dut_control(action=\"flash_list\"), then retry {action}."
+    );
+    rmcp::ErrorData::new(
+        rmcp::model::ErrorCode(-32000),
+        format!(
+            "FLASH_DEVICE_NOT_IN_LOADER: no flashable device detected in Loader or MaskROM mode for DUT '{dut_id}'"
+        ),
+        Some(serde_json::json!({
+            "kind": "precondition",
+            "code": "FLASH_DEVICE_NOT_IN_LOADER",
+            "dutId": dut_id,
+            "action": action,
+            "presetId": preset_id,
+            "inLoader": false,
+            "inMaskrom": false,
+            "hasBaseline": has_baseline,
+            "devices": resolution.devices,
+            "candidates": resolution.candidates,
+            "addedDevices": resolution.added_devices,
+            "exitCode": preflight.exit_code,
+            "stdout": preflight.stdout,
+            "stderr": preflight.stderr,
+            "hint": hint,
+        })),
+    )
+}
+
+fn flash_ambiguous_device_error(
+    dut_id: &str,
+    action: &str,
+    preset_id: Option<&str>,
+    resolution: &duthub_flash::FlashTargetResolution,
+) -> rmcp::ErrorData {
+    let list = if resolution.added_devices.len() > 1 {
+        &resolution.added_devices
+    } else {
+        &resolution.candidates
+    };
+    let ids: Vec<String> = list
+        .iter()
+        .map(|d| {
+            d.target_id
+                .as_deref()
+                .unwrap_or(d.raw_line.as_str())
+                .to_owned()
+        })
+        .collect();
+    let hint = format!(
+        "Multiple flashable devices detected ({}). Refusing to default to DevNo=1. Pass explicit locationId on {action}, or capture a pre-entry baseline before entering download mode.",
+        ids.join(", ")
+    );
+    rmcp::ErrorData::new(
+        rmcp::model::ErrorCode(-32000),
+        format!(
+            "FLASH_AMBIGUOUS_DEVICE: multiple flashable devices detected for DUT '{dut_id}' ({})",
+            ids.join(", ")
+        ),
+        Some(serde_json::json!({
+            "kind": "precondition",
+            "code": "FLASH_AMBIGUOUS_DEVICE",
+            "dutId": dut_id,
+            "action": action,
+            "presetId": preset_id,
+            "ambiguous": true,
+            "devices": resolution.devices,
+            "candidates": resolution.candidates,
+            "addedDevices": resolution.added_devices,
+            "hint": hint,
+        })),
+    )
+}
+
+fn flash_target_not_found_error(
+    dut_id: &str,
+    action: &str,
+    preset_id: Option<&str>,
+    requested_target: &str,
+    resolution: &duthub_flash::FlashTargetResolution,
+) -> rmcp::ErrorData {
+    let hint = format!(
+        "Requested target locationId '{requested_target}' is not currently present as a flashable device. Call dut_control(action=\"flash_list\") to inspect available devices and retry; the DUT was NOT locked."
+    );
+    rmcp::ErrorData::new(
+        rmcp::model::ErrorCode(-32000),
+        format!(
+            "FLASH_TARGET_NOT_FOUND: target '{requested_target}' not found or excluded for DUT '{dut_id}'"
+        ),
+        Some(serde_json::json!({
+            "kind": "precondition",
+            "code": "FLASH_TARGET_NOT_FOUND",
+            "dutId": dut_id,
+            "action": action,
+            "presetId": preset_id,
+            "requestedLocationId": requested_target,
+            "devices": resolution.devices,
+            "candidates": resolution.candidates,
+            "hint": hint,
+        })),
+    )
+}
+
+fn capture_flash_baseline_sync(
+    state: &Arc<dyn McpState>,
+    tracker: &Arc<FlashTargetTracker>,
+    dut_id: &str,
+    preset_id: Option<&str>,
+) -> bool {
+    let Some(preset) = state.flash_preset_config(Some(dut_id), preset_id) else {
+        return false;
+    };
+    if !preset.has_list() {
+        return false;
+    }
+    let Ok(out) = state.flash_list_for_dut(dut_id, preset_id) else {
+        return false;
+    };
+    let devices = duthub_flash::parse_flash_devices(&preset.list_parser, &out.stdout, &out.stderr);
+    tracker.set_baseline(dut_id, devices);
+    true
+}
+
+fn control_exec_err(action: &str, info: Option<&DutInfo>, message: &str) -> rmcp::ErrorData {
+    if message.starts_with("LeaseRequired/") {
+        return state_err(message);
+    }
+    let configured = configured_channel_names_brief(info.and_then(|d| d.relay.as_ref()));
+    if message.contains("Power relay channel is not configured") {
+        return relay_missing_channel_error(action, "power", message, &configured);
+    }
+    if message.contains("Reset relay channel is not configured") {
+        return relay_missing_channel_error(action, "reset", message, &configured);
+    }
+    if message.contains("Power-key relay channel is not configured") {
+        return relay_missing_channel_error(action, "powerKey", message, &configured);
+    }
+    if message.contains("Download relay channel is not configured") {
+        return relay_missing_channel_error(action, "download", message, &configured);
+    }
+    if message.contains("Custom relay key") && message.contains("not bound") {
+        return relay_missing_channel_error(action, "customKey", message, &configured);
+    }
+    if message.contains("No usable control unit is bound")
+        || message.contains("Relay serial node is not configured")
+        || message.contains("SNMP PDU address is not configured")
+    {
+        return relay_missing_channel_error(action, "relay", message, &configured);
+    }
+    state_err(message)
+}
+
 /// Error code of a DUT folder whose owner marker names another DUT.
 const DUT_DIR_OWNED_BY_ANOTHER: &str = "DUT_DIR_OWNED_BY_ANOTHER";
 
@@ -887,6 +1433,7 @@ pub struct McpServerCore {
     adb_discovery: Arc<tokio::sync::Semaphore>,
     lease_waits: Arc<tokio::sync::Semaphore>,
     write_receipts: Arc<Mutex<HashMap<WriteReceiptKey, WriteReceipt>>>,
+    flash_targets: Arc<FlashTargetTracker>,
 }
 
 impl std::fmt::Debug for McpServerCore {
@@ -915,6 +1462,7 @@ impl McpServerCore {
             adb_discovery: Arc::new(tokio::sync::Semaphore::new(1)),
             lease_waits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_LEASE_WAITS)),
             write_receipts: Arc::default(),
+            flash_targets: Arc::default(),
         }
     }
 
@@ -1084,9 +1632,83 @@ impl McpServerCore {
                             .authorize(principal, &dut.dut_id, DutAction::Read)
                             .is_ok()
                 })
-                .filter_map(|dut| self.state.dut_info(&dut.dut_id)?.adb_serial)
+                .filter_map(|dut| {
+                    self.state
+                        .dut_info(&dut.dut_id)?
+                        .adb_serial
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                })
                 .collect(),
         )
+    }
+
+    fn all_bound_adb_serials(&self) -> std::collections::HashSet<String> {
+        self.state
+            .list_duts()
+            .into_iter()
+            .filter_map(|dut| {
+                self.state
+                    .dut_info(&dut.dut_id)?
+                    .adb_serial
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .collect()
+    }
+
+    fn adb_exec_err(&self, dut_id: &str, message: &str) -> rmcp::ErrorData {
+        if message.starts_with("LeaseRequired/") {
+            return state_err(message);
+        }
+        let bound_serial = self
+            .state
+            .dut_info(dut_id)
+            .and_then(|d| d.adb_serial)
+            .unwrap_or_default();
+        if message.contains("no bound ADB serial configured") {
+            return rmcp::ErrorData::new(
+                rmcp::model::ErrorCode(-32000),
+                format!("ADB_NOT_BOUND: {message}"),
+                Some(serde_json::json!({
+                    "kind": "adb",
+                    "code": "ADB_NOT_BOUND",
+                    "hint": "No ADB serial is bound to this DUT. Ask the operator via notify_user to bind an ADB serial, or fall back to serial_exec.",
+                })),
+            );
+        }
+        if message.starts_with("bound ADB device ") && message.contains("is not connected") {
+            let host_has_unbound = message.contains("host has unbound ADB device");
+            let hint = if host_has_unbound {
+                "The bound ADB serial is not connected, while unbound ADB device(s) exist on the host (possible serial mismatch or cable swap). Do not retry-loop adb_exec; notify the operator via notify_user to verify or rebind the DUT ADB serial, and fall back to serial_exec."
+            } else {
+                "The bound ADB device is not connected (powered off, USB disconnected, or in Loader/MaskROM mode). Do not retry-loop adb_exec; check serial_read / flash_list or notify the operator, and fall back to serial_exec."
+            };
+            return rmcp::ErrorData::new(
+                rmcp::model::ErrorCode(-32000),
+                format!("ADB_DEVICE_OFFLINE: {message}"),
+                Some(serde_json::json!({
+                    "kind": "adb",
+                    "code": "ADB_DEVICE_OFFLINE",
+                    "boundSerial": bound_serial,
+                    "hostHasUnboundAdbDevices": host_has_unbound,
+                    "hint": hint,
+                })),
+            );
+        }
+        if message.starts_with("bound ADB device ") && message.contains("is not ready") {
+            return rmcp::ErrorData::new(
+                rmcp::model::ErrorCode(-32000),
+                format!("ADB_DEVICE_NOT_READY: {message}"),
+                Some(serde_json::json!({
+                    "kind": "adb",
+                    "code": "ADB_DEVICE_NOT_READY",
+                    "boundSerial": bound_serial,
+                    "hint": "The bound ADB device is attached but not in 'device' or 'recovery' state (for example unauthorized or offline). Notify the operator or fall back to serial_exec.",
+                })),
+            );
+        }
+        state_err(message)
     }
 
     /// The local administrator context has full grants.
@@ -1434,7 +2056,7 @@ impl McpServerCore {
                 "needs_inspection" => {
                     return (
                         "needs_inspection",
-                        "DUT is locked for human safety inspection after a fault. Do not retry writes; call notify_user and wait for operator clearance.".into(),
+                        "DUT is locked for human safety inspection after a fault. Serial output/prompt may remain visible (read-only), but all serial, ADB, and control writes are intercepted. Do not retry writes; ask the operator to inspect the hardware and click 'Mark safe & recover' (安全恢复) in the duthub terminal banner, alert dialog, or Connection panel (or run 'duthubd --resolve-inspection <dutId>').".into(),
                     );
                 }
                 "protected" => {
@@ -2023,6 +2645,10 @@ impl McpServerCore {
             .relay
             .as_ref()
             .is_some_and(|relay| relay.channels.power.is_some() || relay.power_outlet.is_some());
+        let has_power_key = info
+            .relay
+            .as_ref()
+            .is_some_and(|relay| relay.channels.power_key.is_some());
         let has_download = info
             .relay
             .as_ref()
@@ -2081,13 +2707,25 @@ impl McpServerCore {
         let can_action =
             |action: DutAction| -> bool { self.has_grant(&principal.0, &args.dut_id, action) };
         let can_flash = can_action(DutAction::Flash);
-        let capabilities = serde_json::json!({
+        let grants = serde_json::json!({
             "read": can_action(DutAction::Read),
             "serialWrite": can_action(DutAction::SerialWrite),
             "adb": can_action(DutAction::Adb),
             "relay": can_action(DutAction::Relay),
             "power": can_action(DutAction::Power),
             "reset": can_action(DutAction::Reset),
+            "flash": can_flash,
+            "capture": can_action(DutAction::Capture),
+            "upload": can_flash,
+        });
+        let capabilities = serde_json::json!({
+            "read": can_action(DutAction::Read),
+            "serialWrite": can_action(DutAction::SerialWrite),
+            "adb": can_action(DutAction::Adb) && has_adb,
+            "relay": can_action(DutAction::Relay) && info.relay.is_some(),
+            "power": can_action(DutAction::Power) && has_power,
+            "powerKey": can_action(DutAction::Power) && has_power_key,
+            "reset": can_action(DutAction::Reset) && has_reset,
             "flash": can_flash,
             "capture": can_action(DutAction::Capture),
             "upload": can_flash,
@@ -2126,6 +2764,16 @@ impl McpServerCore {
             payload["activeFlashFile"] = serde_json::json!(active_file);
         }
         payload["capabilities"] = capabilities;
+        payload["grants"] = grants;
+        payload["hardware"] = serde_json::json!({
+            "hasRelay": info.relay.is_some(),
+            "hasPowerChannel": has_power,
+            "hasPowerKeyChannel": has_power_key,
+            "hasResetChannel": has_reset,
+            "hasDownloadChannel": has_download,
+            "adbBound": has_adb,
+            "boundAdbSerial": info.adb_serial,
+        });
         payload["flashPresets"] = serde_json::json!(flash_presets);
         payload["transfer"] = transfer;
         payload["logsExport"] = logs_export;
@@ -3012,7 +3660,11 @@ impl McpServerCore {
             .as_ref()
             .is_some_and(std::collections::HashSet::is_empty)
         {
-            return Ok(Json(serde_json::json!({ "devices": [] })));
+            return Ok(Json(serde_json::json!({
+                "devices": [],
+                "boundSerials": [],
+                "hint": "No ADB serial is bound to any readable DUT in this scope.",
+            })));
         }
         let permit = self
             .adb_discovery
@@ -3026,21 +3678,44 @@ impl McpServerCore {
                 )
             })?;
         let state = self.state.clone();
-        let devices: Vec<serde_json::Value> = tokio::task::spawn_blocking(move || {
+        let raw_devices = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             state.discover_adb_devices()
         })
         .await
         .map_err(|_| state_err("ADB discovery worker failed"))?
-        .map_err(|e| state_err(&e))?
-        .into_iter()
-        .filter(|device| {
-            allowed
-                .as_ref()
-                .is_none_or(|serials| serials.contains(&device.serial))
-        })
-        .map(|d| serde_json::to_value(d).unwrap_or(serde_json::Value::Null))
-        .collect();
+        .map_err(|e| state_err(&e))?;
+        let all_bound = self.all_bound_adb_serials();
+        let host_has_unbound = raw_devices
+            .iter()
+            .any(|device| !all_bound.contains(device.serial.trim()));
+        let devices: Vec<serde_json::Value> = raw_devices
+            .into_iter()
+            .filter(|device| {
+                allowed
+                    .as_ref()
+                    .is_none_or(|serials| serials.contains(device.serial.trim()))
+            })
+            .map(|d| serde_json::to_value(d).unwrap_or(serde_json::Value::Null))
+            .collect();
+        if devices.is_empty() {
+            let mut bound_serials: Vec<String> = match allowed {
+                Some(serials) => serials.into_iter().collect(),
+                None => all_bound.into_iter().collect(),
+            };
+            bound_serials.sort();
+            let hint = if host_has_unbound {
+                "Bound ADB serial(s) were not detected, while unbound ADB device(s) exist on the host. Notify the operator via notify_user to check/update the DUT ADB serial binding, and fall back to serial_exec."
+            } else {
+                "Bound ADB serial(s) were not detected. The board may be powered off, in Loader/MaskROM mode, or disconnected on USB. Fall back to serial_exec or notify the operator if unexpected."
+            };
+            return Ok(Json(serde_json::json!({
+                "devices": devices,
+                "boundSerials": bound_serials,
+                "hostHasUnboundAdbDevices": host_has_unbound,
+                "hint": hint,
+            })));
+        }
         Ok(Json(serde_json::json!({ "devices": devices })))
     }
 
@@ -3429,7 +4104,7 @@ impl McpServerCore {
     /// and suppresses it like any other alert.
     #[tool(
         name = "notify_user",
-        description = "向 duthub 用户界面发送一条通知。不触设备、不写串口、无需审批。message 必填（去控制字符后 ≤200 字符），title 可选（≤48 字符），level 取 info|warning|error（其他值报 invalid_params），dutId 可选。返回 outcome=queued|throttled|suppressed|disabled 与 queued 布尔值：queued 仅表示已进入待呈现队列，不代表用户已看到。"
+        description = "向 duthub 用户界面发送一条通知。不触设备、不写串口、无需审批。message 必填（去控制字符后 ≤200 字符），title 可选（≤48 字符），level 取 info|warning|error（其他值报 invalid_params），dutId 可选。返回 outcome=queued|throttled|suppressed|disabled、queued 布尔值、uiConnected（是否已有桌面端连接）及 hint：queued 仅表示已进入待呈现队列，若返回 throttled(dedup) 说明首条通知仍在待确认队列中，请勿重复重发。"
     )]
     #[expect(
         clippy::needless_pass_by_value,
@@ -3478,12 +4153,13 @@ impl McpServerCore {
             // Unreachable through `tools/list`/`call_tool`: a listener without
             // a notifier does not expose this route. Kept as an honest answer
             // for direct callers.
-            return Ok(Json(notify_response(NotifyOutcome::Disabled)));
+            return Ok(Json(notify_response(NotifyOutcome::Disabled, None)));
         };
         let credential_id = match &principal.0 {
             Principal::Agent { credential_id, .. } => Some(credential_id.clone()),
             Principal::LocalAdmin => None,
         };
+        let ui_connected = notifier.ui_connected();
         let outcome = notifier.notify(&NotifyRequest {
             message,
             title,
@@ -3491,7 +4167,7 @@ impl McpServerCore {
             dut_id: target_dut,
             credential_id,
         });
-        Ok(Json(notify_response(outcome)))
+        Ok(Json(notify_response(outcome, ui_connected)))
     }
 
     #[tool(
@@ -3876,21 +4552,58 @@ impl McpServerCore {
         if args.action == "flash_list" {
             self.authorize_read(&principal.0, &args.dut_id)?;
             let state = self.state.clone();
+            let tracker = self.flash_targets.clone();
             let dut_id = args.dut_id.clone();
             let preset_id = args.preset_id.clone();
-            let out = tokio::task::spawn_blocking(move || state.flash_list(preset_id.as_deref()))
+            let capture_baseline = args.capture_baseline.unwrap_or(false);
+            let (out, preset, resolution, baseline_captured) =
+                tokio::task::spawn_blocking(move || {
+                    let preset = state
+                        .flash_preset_config(Some(&dut_id), preset_id.as_deref())
+                        .unwrap_or_else(duthub_core::model::FlashToolPreset::builtin_upgrade_tool);
+                    let out = state.flash_list_for_dut(&dut_id, preset_id.as_deref())?;
+                    if capture_baseline {
+                        let devices = duthub_flash::parse_flash_devices(
+                            &preset.list_parser,
+                            &out.stdout,
+                            &out.stderr,
+                        );
+                        tracker.set_baseline(&dut_id, devices);
+                    }
+                    let (baseline, locked) = tracker.snapshot(&dut_id);
+                    let resolution = duthub_flash::resolve_flash_target(
+                        &preset.list_parser,
+                        &out.stdout,
+                        &out.stderr,
+                        baseline.as_deref(),
+                        locked.as_deref(),
+                        None,
+                    );
+                    if resolution.selection_source
+                        == duthub_flash::FlashSelectionSource::BaselineDiff
+                        && let Some(tid) = &resolution.target_id
+                    {
+                        tracker.set_locked_target(&dut_id, tid.clone());
+                    }
+                    Ok::<_, String>((out, preset, resolution, capture_baseline))
+                })
                 .await
                 .map_err(|_| state_err("Flash list worker failed"))?
                 .map_err(|err| state_err(&err))?;
-            let combined = format!("{}\n{}", out.stdout, out.stderr);
-            let in_loader = combined.to_ascii_lowercase().contains("loader");
-            let in_maskrom = combined.to_ascii_lowercase().contains("maskrom");
             return Ok(Json(serde_json::json!({
                 "ok": out.exit_code == Some(0),
-                "dutId": dut_id,
+                "dutId": args.dut_id,
                 "action": "flash_list",
-                "inLoader": in_loader,
-                "inMaskrom": in_maskrom,
+                "presetId": preset.id,
+                "inLoader": resolution.in_loader,
+                "inMaskrom": resolution.in_maskrom,
+                "targetLocationId": resolution.target_id,
+                "selectionSource": resolution.selection_source,
+                "ambiguous": resolution.ambiguous,
+                "baselineCaptured": baseline_captured,
+                "devices": resolution.devices,
+                "candidates": resolution.candidates,
+                "addedDevices": resolution.added_devices,
                 "exitCode": out.exit_code,
                 "stdout": out.stdout,
                 "stderr": out.stderr,
@@ -3919,8 +4632,14 @@ impl McpServerCore {
                 args.notify_on_blocked,
             )
             .await?;
+        let dut_info = self.state.dut_info(&args.dut_id);
+        if let Some(err) = relay_config_err(&args.action, args.key_id.as_deref(), dut_info.as_ref())
+        {
+            return Err(err);
+        }
         let state = self.state.clone();
         let access = self.access.clone();
+        let flash_targets = self.flash_targets.clone();
         let dut_id = args.dut_id.clone();
         let action = args.action.clone();
         let hold_ms = args.hold_ms.unwrap_or(1_500).clamp(200, 10_000);
@@ -3929,12 +4648,14 @@ impl McpServerCore {
         let key_id = args.key_id.clone();
         let file_id = args.file_id.clone();
         let preset_id = args.preset_id.clone();
+        let location_id = args.location_id.clone();
         let had_explicit_lease = args
             .lease_id
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
 
-        let result = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        let dut_info_for_task = dut_info.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, ControlExecErr> {
             match action.as_str() {
                 "power_on" => {
                     let args_json = serde_json::json!({ "on": true }).to_string();
@@ -3946,17 +4667,20 @@ impl McpServerCore {
                     let args_json = serde_json::json!({ "on": false }).to_string();
                     let tok = state.approval_issue(&dut_id, "control.power", &args_json);
                     state.control_power(&dut_id, false, &tok.token, identity)?;
+                    flash_targets.clear(&dut_id);
                     Ok(serde_json::json!({ "ok": true, "dutId": dut_id, "action": action, "waitedMs": waited_ms }))
                 }
                 "power_cycle" => {
                     let args_json = serde_json::json!({ "offMs": off_ms }).to_string();
                     let tok = state.approval_issue(&dut_id, "control.power_cycle", &args_json);
                     state.control_power_cycle(&dut_id, off_ms, &tok.token, identity)?;
+                    flash_targets.clear(&dut_id);
                     Ok(serde_json::json!({ "ok": true, "dutId": dut_id, "action": action, "offMs": off_ms, "waitedMs": waited_ms }))
                 }
                 "reset" => {
                     let tok = state.approval_issue(&dut_id, "control.reset", "{}");
                     state.control_reset(&dut_id, &tok.token, identity)?;
+                    flash_targets.clear(&dut_id);
                     Ok(serde_json::json!({ "ok": true, "dutId": dut_id, "action": action, "waitedMs": waited_ms }))
                 }
                 "power_key_short" => {
@@ -3972,10 +4696,19 @@ impl McpServerCore {
                     Ok(serde_json::json!({ "ok": true, "dutId": dut_id, "action": action, "waitedMs": waited_ms }))
                 }
                 "enter_download" => {
+                    let baseline_captured =
+                        capture_flash_baseline_sync(&state, &flash_targets, &dut_id, preset_id.as_deref());
                     let args_json = serde_json::json!({ "holdMs": hold_ms }).to_string();
                     let tok = state.approval_issue(&dut_id, "control.enter_download", &args_json);
                     state.control_enter_download(&dut_id, hold_ms, &tok.token, identity)?;
-                    Ok(serde_json::json!({ "ok": true, "dutId": dut_id, "action": action, "holdMs": hold_ms, "waitedMs": waited_ms }))
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "dutId": dut_id,
+                        "action": action,
+                        "holdMs": hold_ms,
+                        "baselineCaptured": baseline_captured,
+                        "waitedMs": waited_ms
+                    }))
                 }
                 "custom_key" => {
                     let Some(key_id) = key_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
@@ -4021,9 +4754,9 @@ impl McpServerCore {
                         duthub_core::dut_artifacts::validate_image_filename(fid).is_ok()
                     };
                     if fid.contains('\\') || fid.contains("..") || !valid_image_ref {
-                        return Err(format!(
+                        return Err(ControlExecErr::Msg(format!(
                             "INVALID_FILE_ID: '{fid}' is not a valid DUT image fileId. Pass a plain filename or 'image/<name>' ending with .img/.bin/.iso from dut_files(category=\"image\")."
-                        ));
+                        )));
                     }
                     // Reject flashing a file whose upload is still in progress (reverse race guard).
                     let target_basename = fid.rsplit(['/', '\\']).next().unwrap_or(fid);
@@ -4031,9 +4764,9 @@ impl McpServerCore {
                         .as_ref()
                         .is_some_and(|ctx| ctx.is_upload_active(&dut_id, target_basename))
                     {
-                        return Err(format!(
+                        return Err(ControlExecErr::Msg(format!(
                             "UPLOAD_IN_PROGRESS: '{fid}' is currently being uploaded; wait for the upload to complete before flashing it (other already-uploaded images can be flashed concurrently)."
-                        ));
+                        )));
                     }
                     // Pre-check image presence before entering Protected state so missing files
                     // return actionable guidance and available images without locking the DUT.
@@ -4062,9 +4795,9 @@ impl McpServerCore {
                         } else {
                             format!("available images: [{}]", available.join(", "))
                         };
-                        return Err(format!(
+                        return Err(ControlExecErr::Msg(format!(
                             "IMAGE_NOT_FOUND: '{fid}' does not exist in DUT folder ({list_hint})."
-                        ));
+                        )));
                     }
                     let presets = state.flash_presets();
                     let resolved_preset = preset_id
@@ -4079,6 +4812,75 @@ impl McpServerCore {
                                 .or_else(|| presets.first())
                                 .map(|p| p.id.clone())
                         });
+                    let preset_cfg = state
+                        .flash_preset_config(Some(&dut_id), preset_id.as_deref())
+                        .unwrap_or_else(duthub_core::model::FlashToolPreset::builtin_upgrade_tool);
+                    // Preflight device presence and resolve unique target BEFORE entering Protected
+                    // state so wrong-device, missing-device, or ambiguous multi-device states never
+                    // trigger NeedsInspection.
+                    let preflight = state
+                        .flash_list_for_dut(&dut_id, preset_id.as_deref())
+                        .map_err(|err| {
+                            ControlExecErr::Rpc(Box::new(rmcp::ErrorData::new(
+                                rmcp::model::ErrorCode(-32000),
+                                format!(
+                                    "FLASH_PREFLIGHT_FAILED: flash_list failed before entering protected flash: {err}"
+                                ),
+                                Some(serde_json::json!({
+                                    "kind": "precondition",
+                                    "code": "FLASH_PREFLIGHT_FAILED",
+                                    "dutId": dut_id,
+                                    "action": "flash_update",
+                                    "presetId": resolved_preset,
+                                    "hint": "Verify flash preset configuration and executable path before retrying; the DUT was NOT locked.",
+                                })),
+                            )))
+                        })?;
+                    let (baseline, locked) = flash_targets.snapshot(&dut_id);
+                    let has_baseline = baseline.is_some();
+                    let explicit_target = location_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let resolution = duthub_flash::resolve_flash_target(
+                        &preset_cfg.list_parser,
+                        &preflight.stdout,
+                        &preflight.stderr,
+                        baseline.as_deref(),
+                        locked.as_deref(),
+                        explicit_target,
+                    );
+                    if let Some(req) = explicit_target
+                        && resolution.selected.is_none()
+                    {
+                        return Err(ControlExecErr::Rpc(Box::new(flash_target_not_found_error(
+                            &dut_id,
+                            "flash_update",
+                            resolved_preset.as_deref(),
+                            req,
+                            &resolution,
+                        ))));
+                    }
+                    if resolution.ambiguous {
+                        return Err(ControlExecErr::Rpc(Box::new(flash_ambiguous_device_error(
+                            &dut_id,
+                            "flash_update",
+                            resolved_preset.as_deref(),
+                            &resolution,
+                        ))));
+                    }
+                    if resolution.selected.is_none() {
+                        return Err(ControlExecErr::Rpc(Box::new(flash_not_in_loader_error(
+                            &dut_id,
+                            "flash_update",
+                            resolved_preset.as_deref(),
+                            dut_info_for_task.as_ref(),
+                            &preflight,
+                            &resolution,
+                            has_baseline,
+                        ))));
+                    }
+                    let target_location = resolution.target_id.clone();
                     let protected = access
                         .as_ref()
                         .and_then(|ctx| {
@@ -4091,21 +4893,34 @@ impl McpServerCore {
                                 .ok()
                         })
                         .is_some();
-                    let outcome = state.flash_update(&dut_id, fid, preset_id.as_deref(), identity);
+                    let outcome = state.flash_update_target(
+                        &dut_id,
+                        fid,
+                        preset_id.as_deref(),
+                        target_location.as_deref(),
+                        identity,
+                    );
+                    let safe_exit = match &outcome {
+                        Ok(out) => {
+                            out.exit_code == Some(0)
+                                || is_non_destructive_flash_failure(
+                                    out.exit_code,
+                                    &out.stdout,
+                                    &out.stderr,
+                                    &preset_cfg.no_device_markers,
+                                )
+                        }
+                        Err(msg) => is_pre_spawn_flash_error(msg),
+                    };
+                    let entered_needs_inspection = protected && !safe_exit;
                     if protected && let Some(ctx) = &access {
-                        let safe_exit = match &outcome {
-                            Ok(out) => out.exit_code == Some(0),
-                            Err(msg) => {
-                                msg.contains("file fence rejected")
-                                    || msg.contains("not found")
-                                    || msg.contains("must have .img or .bin")
-                                    || msg.contains("IMAGE_NOT_FOUND")
-                            }
-                        };
                         let _ = ctx.lease.exit_protected(&dut_id, safe_exit);
                     }
                     let out = outcome?;
                     let ok = out.exit_code == Some(0);
+                    if ok {
+                        flash_targets.clear(&dut_id);
+                    }
                     let lease_released = protected && had_explicit_lease;
                     Ok(serde_json::json!({
                         "ok": ok,
@@ -4113,14 +4928,19 @@ impl McpServerCore {
                         "action": action,
                         "fileId": fid,
                         "presetId": resolved_preset,
+                        "targetLocationId": target_location,
+                        "selectionSource": resolution.selection_source,
                         "exitCode": out.exit_code,
                         "elapsedMs": out.elapsed_ms,
                         "stdout": out.stdout,
                         "stderr": out.stderr,
                         "waitedMs": waited_ms,
                         "leaseReleasedAfterProtected": lease_released,
-                        "nextActionHint": if !ok {
-                            "Inspect stdout/stderr and dut_control(action=\"flash_list\") before retrying; do not leave the DUT in Loader unattended."
+                        "needsInspection": entered_needs_inspection,
+                        "nextActionHint": if entered_needs_inspection {
+                            "Flash ended with an unknown hardware outcome and the DUT is now locked in needs_inspection. Serial output/prompt may remain visible (read-only), but all serial, ADB, and control writes are intercepted until the operator inspects the hardware and clicks 'Mark safe & recover' (安全恢复) in the duthub terminal banner, alert dialog, or Connection panel (or runs 'duthubd --resolve-inspection <dutId>')."
+                        } else if !ok {
+                            "Flash did not write to the device (non-destructive failure; DUT was NOT locked). Inspect stdout/stderr, confirm Loader/MaskROM via dut_control(action=\"flash_list\"), and retry."
                         } else if lease_released {
                             "The exclusive lease was released when protected flash ended, and flashers such as upgrade_tool typically reboot the board automatically. Check serial_read or dut_control(action=\"flash_list\") first; only acquire a new lease and call flash_reboot if the board is still in Loader."
                         } else {
@@ -4129,11 +4949,88 @@ impl McpServerCore {
                     }))
                 }
                 "flash_reboot" => {
-                    let out = state.flash_reboot(&dut_id, preset_id.as_deref(), identity)?;
+                    let preset_cfg = state
+                        .flash_preset_config(Some(&dut_id), preset_id.as_deref())
+                        .unwrap_or_else(duthub_core::model::FlashToolPreset::builtin_upgrade_tool);
+                    let preflight = state
+                        .flash_list_for_dut(&dut_id, preset_id.as_deref())
+                        .map_err(|err| {
+                            ControlExecErr::Rpc(Box::new(rmcp::ErrorData::new(
+                                rmcp::model::ErrorCode(-32000),
+                                format!(
+                                    "FLASH_PREFLIGHT_FAILED: flash_list failed before flash_reboot: {err}"
+                                ),
+                                Some(serde_json::json!({
+                                    "kind": "precondition",
+                                    "code": "FLASH_PREFLIGHT_FAILED",
+                                    "dutId": dut_id,
+                                    "action": "flash_reboot",
+                                    "presetId": preset_id,
+                                    "hint": "Verify flash preset configuration and executable path before retrying.",
+                                })),
+                            )))
+                        })?;
+                    let (baseline, locked) = flash_targets.snapshot(&dut_id);
+                    let has_baseline = baseline.is_some();
+                    let explicit_target = location_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let resolution = duthub_flash::resolve_flash_target(
+                        &preset_cfg.list_parser,
+                        &preflight.stdout,
+                        &preflight.stderr,
+                        baseline.as_deref(),
+                        locked.as_deref(),
+                        explicit_target,
+                    );
+                    if let Some(req) = explicit_target
+                        && resolution.selected.is_none()
+                    {
+                        return Err(ControlExecErr::Rpc(Box::new(flash_target_not_found_error(
+                            &dut_id,
+                            "flash_reboot",
+                            preset_id.as_deref(),
+                            req,
+                            &resolution,
+                        ))));
+                    }
+                    if resolution.ambiguous {
+                        return Err(ControlExecErr::Rpc(Box::new(flash_ambiguous_device_error(
+                            &dut_id,
+                            "flash_reboot",
+                            preset_id.as_deref(),
+                            &resolution,
+                        ))));
+                    }
+                    if resolution.selected.is_none() {
+                        return Err(ControlExecErr::Rpc(Box::new(flash_not_in_loader_error(
+                            &dut_id,
+                            "flash_reboot",
+                            preset_id.as_deref(),
+                            dut_info_for_task.as_ref(),
+                            &preflight,
+                            &resolution,
+                            has_baseline,
+                        ))));
+                    }
+                    let target_location = resolution.target_id.clone();
+                    let out = state.flash_reboot_target(
+                        &dut_id,
+                        preset_id.as_deref(),
+                        target_location.as_deref(),
+                        identity,
+                    )?;
+                    let ok = out.exit_code == Some(0);
+                    if ok {
+                        flash_targets.clear(&dut_id);
+                    }
                     Ok(serde_json::json!({
-                        "ok": out.exit_code == Some(0),
+                        "ok": ok,
                         "dutId": dut_id,
                         "action": action,
+                        "targetLocationId": target_location,
+                        "selectionSource": resolution.selection_source,
                         "exitCode": out.exit_code,
                         "elapsedMs": out.elapsed_ms,
                         "stdout": out.stdout,
@@ -4146,7 +5043,10 @@ impl McpServerCore {
         })
         .await
         .map_err(|_| state_err("Control worker failed"))?
-        .map_err(|err| state_err(&err))?;
+        .map_err(|err| match err {
+            ControlExecErr::Rpc(rpc) => *rpc,
+            ControlExecErr::Msg(msg) => control_exec_err(&args.action, dut_info.as_ref(), &msg),
+        })?;
 
         Ok(Json(result))
     }
@@ -4218,6 +5118,7 @@ impl McpServerCore {
         };
         let timeout_ms = args.timeout_ms.unwrap_or(15_000).clamp(500, 30_000);
         let state = self.state.clone();
+        let flash_targets = self.flash_targets.clone();
         let dut_id = args.dut_id.clone();
         let op = args.op.clone();
         let command = args.command.clone();
@@ -4225,7 +5126,10 @@ impl McpServerCore {
         let remote_path = args.remote_path.clone();
 
         let out = tokio::task::spawn_blocking(move || {
-            state.adb_exec(
+            if op == "reboot_loader" {
+                let _ = capture_flash_baseline_sync(&state, &flash_targets, &dut_id, None);
+            }
+            let out = state.adb_exec(
                 &dut_id,
                 &op,
                 command.as_deref(),
@@ -4233,11 +5137,15 @@ impl McpServerCore {
                 remote_path.as_deref(),
                 timeout_ms,
                 identity,
-            )
+            )?;
+            if op == "reboot" && out.exit_code == Some(0) {
+                flash_targets.clear(&dut_id);
+            }
+            Ok::<_, String>(out)
         })
         .await
         .map_err(|_| state_err("ADB worker failed"))?
-        .map_err(|err| state_err(&err))?;
+        .map_err(|err| self.adb_exec_err(&args.dut_id, &err))?;
 
         let mut payload = serde_json::json!({
             "ok": out.exit_code == Some(0),
@@ -4592,13 +5500,15 @@ impl McpServerCore {
             }
             Some(trigger @ RebootTrigger::Download) => {
                 // Same relay sequence `dut_control(enter_download)` runs:
-                // the download strap channel is held through a reset and
-                // released afterwards, so the board never stays latched.
+                // snapshot the pre-entry flashing device baseline first, then hold
+                // the download strap channel through a reset and release afterwards.
                 let state = self.state.clone();
+                let flash_targets = self.flash_targets.clone();
                 let dut_id = args.dut_id.clone();
                 let id_clone = identity.clone();
                 let hold_ms = args.hold_ms.unwrap_or(1_500).clamp(200, 10_000);
                 tokio::task::spawn_blocking(move || {
+                    let _ = capture_flash_baseline_sync(&state, &flash_targets, &dut_id, None);
                     let args_json = serde_json::json!({ "holdMs": hold_ms }).to_string();
                     let tok = state.approval_issue(&dut_id, "control.enter_download", &args_json);
                     state.control_enter_download(&dut_id, hold_ms, &tok.token, id_clone)
@@ -5255,15 +6165,37 @@ fn tail_text_lines(text: &str, max_lines: usize) -> String {
 }
 
 /// Wire shape of the `notify_user` response. `queued` is derived from the
-/// outcome; `reason` only exists for throttled results.
-fn notify_response(outcome: NotifyOutcome) -> serde_json::Value {
+/// outcome; `reason` only exists for throttled results, `uiConnected` is
+/// attached when the host tracks subscribers, and `hint` explains non-obvious states.
+fn notify_response(outcome: NotifyOutcome, ui_connected: Option<bool>) -> serde_json::Value {
     let mut payload = serde_json::json!({
         "outcome": outcome.as_str(),
         "queued": matches!(outcome, NotifyOutcome::Queued),
         "source": AGENT_NOTICE_SOURCE,
     });
+    if let Some(connected) = ui_connected {
+        payload["uiConnected"] = serde_json::json!(connected);
+    }
     if let NotifyOutcome::Throttled(reason) = outcome {
         payload["reason"] = serde_json::json!(reason.as_str());
+    }
+    let hint = match (outcome, ui_connected) {
+        (NotifyOutcome::Queued, Some(false)) => Some(
+            "Alert queued in AlertCenter, but no desktop UI client is currently connected to display it.",
+        ),
+        (NotifyOutcome::Throttled(ThrottleReason::Dedup), _) => Some(
+            "A matching alert is already pending operator attention for this DUT. Do not retry notify_user; wait for the operator or continue read-only investigation.",
+        ),
+        (NotifyOutcome::Throttled(ThrottleReason::Rate), _) => {
+            Some("Notification rate limit reached. Wait before sending another alert.")
+        }
+        (NotifyOutcome::Throttled(ThrottleReason::Capacity), _) => Some(
+            "Pending alert queue is full for this source. Wait for the operator to acknowledge existing alerts.",
+        ),
+        _ => None,
+    };
+    if let Some(hint) = hint {
+        payload["hint"] = serde_json::json!(hint);
     }
     payload
 }
@@ -6061,9 +6993,9 @@ impl ServerHandler for McpServerCore {
 4. Enter Download/Loader per `bootModes`:\n\
    - If `bootModes.canEnterDownload == true`: `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"enter_download\",\"leaseId\":\"<leaseId>\"}}`.\n\
    - If `bootModes.canEnterLoaderByAdb == true` AND `adb_list_devices` lists this DUT's serial as `device`: `adb_exec` `{{\"dutId\":\"{dut}\",\"op\":\"reboot_loader\",\"leaseId\":\"<leaseId>\"}}`. `canEnterLoaderByAdb` only reflects configuration; an unlisted or `unauthorized` device must not be tried.\n\
-   - Otherwise via serial (the board's U-Boot counts down in zero seconds, so the key must already be pressed when the banner appears): `serial_exec` `{{\"dutId\":\"{dut}\",\"triggerReset\":true,\"keys\":[\"ctrl+c\"],\"waitFor\":\"=>\",\"thenSend\":\"rockusb 0 mmc 0\\r\",\"expect\":\"rockusb\",\"markLabel\":\"enter-{mode}\",\"leaseId\":\"<leaseId>\",\"timeoutMs\":20000}}`. `keys` is sent the moment the reset returns and repeated every 100 ms until `waitFor` matches; tune `keysRepeatMs` (default 3000) to the board's time to banner. On a running Linux console with a shell prompt, `text: \"reboot loader\\r\"` is enough and needs no reset.\n\
-5. Confirm device in Loader/MaskROM: call `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"flash_list\"}}` and verify `inLoader == true` or `inMaskrom == true`.\n\
-6. Flash image (set MCP HTTP timeout >= 300s): call `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"flash_update\",\"fileId\":\"image/<image.img>\",\"presetId\":\"<optional-from-flashPresets>\",\"leaseId\":\"<leaseId>\"}}`. Note: if `flash_update` reports `leaseReleasedAfterProtected == true`, re-acquire a lease for follow-up actions if needed.\n\
+   - Otherwise via serial (capture a baseline first via `dut_control(action=\"flash_list\", captureBaseline=true)` when multiple devices share the host): `serial_exec` `{{\"dutId\":\"{dut}\",\"triggerReset\":true,\"keys\":[\"ctrl+c\"],\"waitFor\":\"=>\",\"thenSend\":\"rockusb 0 mmc 0\\r\",\"expect\":\"rockusb\",\"markLabel\":\"enter-{mode}\",\"leaseId\":\"<leaseId>\",\"timeoutMs\":20000}}`. `keys` is sent the moment the reset returns and repeated every 100 ms until `waitFor` matches; tune `keysRepeatMs` (default 3000) to the board's time to banner. On a running Linux console with a shell prompt, `text: \"reboot loader\\r\"` is enough and needs no reset.\n\
+5. Confirm device in Loader/MaskROM: call `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"flash_list\"}}` and verify `inLoader == true` or `inMaskrom == true` (check `targetLocationId`, `selectionSource`, and `addedDevices`; non-BootROM gadgets such as `2207:5000` are excluded automatically).\n\
+6. Flash image (set MCP HTTP timeout >= 300s): call `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"flash_update\",\"fileId\":\"image/<image.img>\",\"presetId\":\"<optional-from-flashPresets>\",\"locationId\":\"<optional-targetLocationId>\",\"leaseId\":\"<leaseId>\"}}`. When `targetLocationId` is resolved, duthub passes the preset's `targetSelectArgs` (e.g. `-s <LocationID>`). Note: if `flash_update` reports `leaseReleasedAfterProtected == true`, re-acquire a lease for follow-up actions if needed.\n\
 7. Reboot & verify boot: call `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"flash_reboot\",\"leaseId\":\"<leaseId>\"}}`, wait on boot logs with `serial_read` (`sinceSeq` + `waitRegex`) and confirm version via `adb_exec(op=\"shell\", command=\"uname -a\")`.\n\
 8. Release lease: always finish with `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"release_lease\",\"leaseId\":\"<leaseId>\"}}`. On failure or `NEEDS_INSPECTION`, stop writes and call `notify_user`.\n\
 Never attempt to access host paths outside duthub's DUT directory or execute Windows host commands."
@@ -6129,7 +7061,7 @@ Never attempt to access host paths outside duthub's DUT directory or execute Win
             "duthub MCP for remote Linux & local Agents (all JSON arguments use camelCase: dutId, sinceSeq, markLabel, triggerReset, fileId, remotePath). Do NOT assume local filesystem access to the Windows host — read all logs, screenshots, recordings, and DUT files strictly via MCP Tools or duthub:// Resources.\n\
 SKILL & REFERENCES: If no local duthub skill is installed, call `skill_export` or read MCP resources `skill://duthub/SKILL.md`, `skill://duthub/references/tools-and-errors.md`, and `skill://duthub/references/recipes.md` for full workflows and error recovery.\n\
 QUICK RECIPES (one-shot, zero guessing):\n\
-1. Discover & inspect: `dut_list` -> `dut_status` {{\"dutId\":\"<id>\"}} (check `dutState`, `capabilities`, `flashPresets`, `transfer`, `logsExport`, `relay.channels`, `adbSerial`, `bootModes.recommendedLoaderFlow`).\n\
+1. Discover & inspect: `dut_list` -> `dut_status` {{\"dutId\":\"<id>\"}} (check `dutState`, `capabilities` [effective = grant && hardware configured], `grants`, `hardware`, `flashPresets`, `transfer`, `logsExport`, `relay.channels`, `adbSerial`, `bootModes.recommendedLoaderFlow`).\n\
 2. Live/archived serial, bulk logs & screenshots (Tools OR Resources; ANSI highlight codes stripped automatically):\n\
    - Live tail: resource `duthub://dut/{{dutId}}/serial/tail` OR `serial_read` {{\"dutId\":\"<id>\",\"tail\":100}} (track `sessionEpoch` to detect restarts).\n\
    - Bulk logs: `log_export` {{\"dutId\":\"<id>\"}} (inline if <=256 KiB, or single HTTP GET on `downloadUrl`/`gzipDownloadUrl` with SHA-256); per-segment pagination via `log_segments` + `log_segment_read`. Always save Agent-side downloaded logs and transfer logs under `.duthub/logs/<dutId>/` in your workspace (never repo root or `/tmp`).\n\
@@ -6138,12 +7070,12 @@ QUICK RECIPES (one-shot, zero guessing):\n\
    - Workspace virtual `/` files: treat `workDir` strictly as root `/`; call `workspace_list` (`{{\"path\":\"/\"}}`), `workspace_read_text` (`{{\"path\":\"/...\"}}`), or HTTP `GET /workspace/files/<path>` (Bearer). Dot-entries and out-of-root paths are forbidden.\n\
 3. Upload images, control board, ADB debug & flash (user-configured listeners with matching DUT grants):\n\
    - Image upload (requires `flash` grant): stream `.img`/`.bin`/`.iso` via `PUT /dut/{{dutId}}/image/{{filename}}` (`curl -T`, optional `X-Content-SHA256`) or resumable high-speed tus 1.0.0 `/dut/{{dutId}}/transfer` (`ztus` / `curl`), then verify via `dut_files` {{\"dutId\":\"<id>\",\"category\":\"image\"}}. Uploading a different filename is allowed concurrently while flashing; uploading the same `activeFlashFile` returns `409 FILE_IN_USE`.\n\
-   - Hardware control: `dut_control` {{\"dutId\":\"<id>\",\"action\":\"reset\"|\"power_cycle\"|\"enter_download\"|\"custom_key\"|\"flash_list\"|\"flash_update\"|\"flash_reboot\"}} (see `dut_status.relay.keys` for custom key IDs and descriptions).\n\
+   - Hardware control: `dut_control` {{\"dutId\":\"<id>\",\"action\":\"reset\"|\"power_cycle\"|\"enter_download\"|\"custom_key\"|\"flash_list\"|\"flash_update\"|\"flash_reboot\"}} (check `dut_status.capabilities` and `relay.keys` first; missing channels fail immediately with `RELAY_CHANNEL_NOT_CONFIGURED` listing `configuredChannels`).\n\
    - Multi-Agent arbitration: concurrent calls auto-queue in FIFO order (`waitMs`, default 5000ms). For multi-step atomic flows (enter Loader -> flash -> boot), acquire a session lease via `dut_control` {{\"dutId\":\"<id>\",\"action\":\"acquire_lease\",\"sessionName\":\"...\",\"waitMs\":15000}}, pass `leaseId` to each step, and finish with `release_lease`. If access cannot be acquired (manual takeover, GUI holding control, another Agent busy, protected flash, or missing grant), duthub automatically raises a desktop human-intervention alert explaining why and returns `humanNotified`/`reason`/`holder` in error data (set `notifyOnBlocked: false` to probe silently).\n\
    - Only `reset` wired: `serial_exec` {{\"dutId\":\"<id>\",\"triggerReset\":true,\"waitFor\":\"Hit any key\",\"send\":\"\\r\",\"thenSend\":\"rockusb 0 mmc 0\\r\",\"timeoutMs\":15000}} or Linux `{{\"dutId\":\"<id>\",\"text\":\"reboot loader\\r\"}}`.\n\
-   - ADB debugging: `adb_exec` {{\"dutId\":\"<id>\",\"op\":\"shell\"|\"reboot\"|\"reboot_loader\"|\"logcat\"|\"push\"|\"pull\"}} (`push`/`pull` strictly fenced inside the DUT folder).\n\
+   - ADB debugging: `adb_exec` {{\"dutId\":\"<id>\",\"op\":\"shell\"|\"reboot\"|\"reboot_loader\"|\"logcat\"|\"push\"|\"pull\"}} (`push`/`pull` strictly fenced inside the DUT folder). On `ADB_DEVICE_OFFLINE` (or empty `adb_list_devices` with `hostHasUnboundAdbDevices: true`), do not retry-loop: notify operator via `notify_user` and fall back to `serial_exec`.\n\
    - Flashing: check `dut_files(category=\"image\")` (upload first if absent) -> `acquire_lease` -> enter Loader -> confirm via `flash_list` -> `flash_update` (`fileId`: `image/<name>` or `<name>`, optional `presetId` from `dut_status.flashPresets`) -> `flash_reboot` + verify boot -> `release_lease`.\n\
-4. Alert desktop user & structured feedback: `notify_user` {{\"message\":\"...\",\"title\":\"...\",\"level\":\"info|warning|error\",\"dutId\":\"<id>\"}}{notify_scope}; `agent_feedback` (check `dut_files(category=\"feedback\")` first to avoid duplicates; one concise 4-part entry per issue, never include secrets or host paths).\n\
+4. Alert desktop user & structured feedback: `notify_user` {{\"message\":\"...\",\"title\":\"...\",\"level\":\"info|warning|error\",\"dutId\":\"<id>\"}}{notify_scope} (check `uiConnected` and stop retrying when `throttled`/`dedup`); `agent_feedback` (check `dut_files(category=\"feedback\")` first to avoid duplicates; one concise 4-part entry per issue, never include secrets or host paths).\n\
 SECURITY: File access is strictly confined inside duthub's work directory; host OS commands and out-of-root paths are forbidden."
         ))
     }
@@ -6591,5 +7523,96 @@ mod serial_regex_tests {
             .build()
             .unwrap();
         assert!(matches_serial_regex(&re, "xxxxxxxxxxy", "", "expectRegex").is_err());
+    }
+}
+
+#[cfg(test)]
+mod flash_preflight_tests {
+    use super::{is_non_destructive_flash_failure, is_pre_spawn_flash_error, parse_rockusb_modes};
+
+    #[test]
+    fn parses_loader_and_maskrom_modes_case_insensitively() {
+        assert_eq!(
+            parse_rockusb_modes(
+                "DevNo=1\tVid=0x2207,Pid=0x350e,LocationID=101\tMode=Loader\n",
+                ""
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            parse_rockusb_modes("List of rockusb connected(1)\nMode=MASKROM\n", ""),
+            (false, true)
+        );
+        assert_eq!(
+            parse_rockusb_modes("List of rockusb connected(0)\r\n", ""),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn classifies_no_rockusb_exit_255_as_non_destructive_only_without_write_markers() {
+        assert!(is_non_destructive_flash_failure(
+            Some(255),
+            "Using D:\\soft\\PlatformTools\\config.ini\r\r\nNo found any rockusb device,please plug device in!\r\r\n",
+            "",
+            &[],
+        ));
+        assert!(is_non_destructive_flash_failure(
+            Some(255),
+            "No found specific rockusb device!\r\n",
+            "",
+            &[],
+        ));
+        assert!(is_non_destructive_flash_failure(
+            Some(1),
+            "List of rockusb connected(0)\n",
+            "",
+            &[],
+        ));
+        assert!(is_non_destructive_flash_failure(
+            Some(1),
+            "custom tool says waiting for board",
+            "",
+            &["waiting for board".to_owned()],
+        ));
+        // Write-stage progress markers must force conservative NeedsInspection.
+        assert!(!is_non_destructive_flash_failure(
+            Some(255),
+            "Downloading firmware...\nNo found any rockusb device\n",
+            "",
+            &[],
+        ));
+        // Timeouts / signals (None exit code) are always unknown outcomes.
+        assert!(!is_non_destructive_flash_failure(
+            None,
+            "No found any rockusb device",
+            "",
+            &[],
+        ));
+        // Exit code 0 is success, not a non-destructive failure.
+        assert!(!is_non_destructive_flash_failure(
+            Some(0),
+            "No found any rockusb device",
+            "",
+            &[],
+        ));
+        // Unrecognized mid-flash errors stay conservative.
+        assert!(!is_non_destructive_flash_failure(
+            Some(1),
+            "USB transfer timeout",
+            "",
+            &[],
+        ));
+    }
+
+    #[test]
+    fn classifies_pre_spawn_flash_errors_conservatively() {
+        assert!(is_pre_spawn_flash_error("no flash tool preset configured"));
+        assert!(is_pre_spawn_flash_error(
+            "failed to spawn upgrade_tool: permission denied"
+        ));
+        assert!(is_pre_spawn_flash_error("file fence rejected image"));
+        assert!(!is_pre_spawn_flash_error("process timed out after 600s"));
+        assert!(!is_pre_spawn_flash_error("broken pipe during flash"));
     }
 }

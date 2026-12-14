@@ -205,6 +205,8 @@ pub enum DaemonEvent {
         bytes_received: u64,
         bytes_total: Option<u64>,
     },
+    /// Control lease or manual-takeover state changed.
+    LeaseChanged { lease: crate::ops::LeaseView },
     /// Daemon is entering graceful shutdown.
     DaemonStopping,
 }
@@ -486,6 +488,48 @@ impl DaemonCore {
 
         // Created before the services that raise alerts so they share one stream.
         let (events_tx, _) = broadcast::channel(DAEMON_EVENT_CAPACITY);
+        {
+            let cfg_for_lease = config.clone();
+            let alerts_for_lease = alerts.clone();
+            let tx_for_lease = events_tx.clone();
+            leases.set_change_callback(Arc::new(move |event| {
+                let lease_view =
+                    crate::ops::LeaseView::from_status(&event.status, event.manual_control);
+                let _ = tx_for_lease.send(DaemonEvent::LeaseChanged { lease: lease_view });
+                if let Some(op) = &event.entered_inspection_op {
+                    let dut_id = &event.status.dut_id;
+                    let dut_name = cfg_for_lease
+                        .duts()
+                        .duts
+                        .into_iter()
+                        .find(|d| d.id == *dut_id)
+                        .map_or_else(|| dut_id.clone(), |d| d.name);
+                    // Clear dedup so every distinct fault raises a dedicated inspection alert
+                    // without colliding with `AlertSource::AgentNotice` / `notify_user`.
+                    lock_unpoisoned(&alerts_for_lease).clear_dedup_for(dut_id, AlertSource::Flash);
+                    let text = AlertText::templated(
+                        AlertCode::NeedsInspection,
+                        vec![("dut".into(), dut_name), ("op".into(), op.clone())],
+                    );
+                    let _ = report_alert(
+                        &alerts_for_lease,
+                        &tx_for_lease,
+                        dut_id,
+                        AlertSource::Flash,
+                        AlertLevel::Error,
+                        text,
+                    );
+                }
+                if event.resolved_inspection {
+                    withdraw_alert(
+                        &alerts_for_lease,
+                        &tx_for_lease,
+                        &event.status.dut_id,
+                        AlertSource::Flash,
+                    );
+                }
+            }));
+        }
         let holds = Arc::new(HoldLeaseManager::new(
             control.clone(),
             Some((alerts.clone(), events_tx.clone())),
@@ -2942,6 +2986,97 @@ mod tests {
             .start_boot_learning("dut-learn", Some(95))
             .expect_err("subsequent attempt must not be stuck in Busy");
         assert!(matches!(err2, BootLearnError::Failed(_)), "{err2:?}");
+
+        core.shutdown();
+    }
+
+    #[test]
+    fn lease_inspection_emits_lease_changed_and_flash_alert_then_resolves() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_dir = tmp.path().join(".duthub");
+        std::fs::create_dir_all(&cfg_dir).expect("create config dir");
+        std::fs::write(
+            cfg_dir.join("duts.json"),
+            serde_json::to_string(&serde_json::json!({
+                "version": 1,
+                "duts": [{
+                    "id": "dut-insp",
+                    "name": "Board Inspect",
+                    "serial": { "host": "local", "port": "DEMO" }
+                }]
+            }))
+            .expect("duts json"),
+        )
+        .expect("write duts");
+
+        let core = DaemonCore::start(test_options(tmp.path())).expect("start core");
+        let mut rx = core.subscribe();
+
+        let holder = duthub_core::lease::LeaseHolder::Agent {
+            agent_name: "flasher".into(),
+            credential_id: "cred-flash".into(),
+        };
+        let _grant = core.leases().acquire("dut-insp", &holder, None).unwrap();
+        core.leases()
+            .enter_protected("dut-insp", "flash_update image/update.img")
+            .unwrap();
+        core.leases().exit_protected("dut-insp", false).unwrap();
+
+        let mut saw_locked_lease = false;
+        let mut saw_inspection_alert = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                DaemonEvent::LeaseChanged { lease }
+                    if lease.dut_id == "dut-insp" && lease.phase == "needs_inspection" =>
+                {
+                    assert_eq!(
+                        lease.inspection_op.as_deref(),
+                        Some("flash_update image/update.img")
+                    );
+                    saw_locked_lease = true;
+                }
+                DaemonEvent::Alert { item }
+                    if item.dut_id == "dut-insp" && item.source == AlertSource::Flash =>
+                {
+                    assert!(matches!(
+                        item.text,
+                        AlertText::Templated {
+                            code: AlertCode::NeedsInspection,
+                            ..
+                        }
+                    ));
+                    saw_inspection_alert = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_locked_lease, "expected LeaseChanged(needs_inspection)");
+        assert!(
+            saw_inspection_alert,
+            "expected Alert(Flash/NeedsInspection)"
+        );
+
+        core.leases().resolve_inspection("dut-insp", true);
+        let mut saw_free_lease = false;
+        let mut saw_alert_resolved = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                DaemonEvent::LeaseChanged { lease }
+                    if lease.dut_id == "dut-insp" && lease.phase == "free" =>
+                {
+                    assert!(lease.inspection_op.is_none());
+                    saw_free_lease = true;
+                }
+                DaemonEvent::AlertResolved { dut_id, source }
+                    if dut_id == "dut-insp" && source == AlertSource::Flash =>
+                {
+                    saw_alert_resolved = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_free_lease, "expected LeaseChanged(free)");
+        assert!(saw_alert_resolved, "expected AlertResolved(Flash)");
 
         core.shutdown();
     }
