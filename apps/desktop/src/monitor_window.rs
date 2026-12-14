@@ -764,36 +764,60 @@ impl Workbench {
             is_resizable: true,
             ..Default::default()
         };
-        let opened = open_window(options, cx, move |_window, cx| {
+        self.float_open_task = None;
+        let opening = open_window(options, cx, move |_window, cx| {
             cx.new(|_cx| FloatMonitor::new(frame, notice, p, topmost, workbench.clone()))
         });
-        match opened {
-            Ok((handle, view)) => {
-                if let Err(err) = handle
-                    .update(cx, |_, window, _| set_window_topmost(window, topmost))
-                    .and_then(|applied| applied.map_err(anyhow::Error::msg))
-                {
-                    tracing::warn!(%err, "failed to apply HDMI float window topmost");
+        self.float_open_task = Some(cx.spawn(async move |this, cx| {
+            let opened = opening.await;
+            let orphan_handle = opened.as_ref().ok().map(|(handle, _)| *handle);
+            let applied = this.update(cx, |wb, cx| {
+                wb.float_open_task = None;
+                match opened {
+                    Ok((handle, view)) => {
+                        if wb.frame_pump.placement() != MonitorPlacement::Floating {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                            return;
+                        }
+                        if let Err(err) = handle
+                            .update(cx, |_, window, _| {
+                                set_window_topmost(window, wb.monitor_topmost)
+                            })
+                            .and_then(|applied| applied.map_err(anyhow::Error::msg))
+                        {
+                            tracing::warn!(%err, "failed to apply HDMI float window topmost");
+                        }
+                        let weak_wb = cx.weak_entity();
+                        let _ = handle.update(cx, |_, window, cx| {
+                            window.on_window_should_close(cx, move |_, cx| {
+                                let _ = weak_wb.update(cx, Workbench::on_float_window_closed);
+                                true
+                            });
+                        });
+                        wb.frame_pump.set_float(Some(view.downgrade()));
+                        wb.float_window = Some(FloatWindow { handle });
+                        wb.side_panel.hide_monitor_for_float();
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        wb.frame_pump.set_placement(MonitorPlacement::Docked);
+                        wb.status_toast = Some(format!("Failed to open float window: {err}"));
+                        cx.notify();
+                    }
                 }
-                let weak_wb = cx.weak_entity();
-                let _ = handle.update(cx, |_, window, cx| {
-                    window.on_window_should_close(cx, move |_, cx| {
-                        let _ = weak_wb.update(cx, Workbench::on_float_window_closed);
-                        true
-                    });
+            });
+            if applied.is_err()
+                && let Some(handle) = orphan_handle
+            {
+                cx.update(|cx| {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
                 });
-                self.frame_pump.set_float(Some(view.downgrade()));
-                self.float_window = Some(FloatWindow { handle });
-                self.side_panel.hide_monitor_for_float();
             }
-            Err(err) => {
-                self.frame_pump.set_placement(MonitorPlacement::Docked);
-                self.status_toast = Some(format!("Failed to open float window: {err}"));
-            }
-        }
+        }));
     }
 
     pub(crate) fn close_float_window(&mut self, cx: &mut Context<Self>) {
+        self.float_open_task = None;
         if let Some(float) = self.float_window.take() {
             self.frame_pump.set_float(None);
             let _ = float

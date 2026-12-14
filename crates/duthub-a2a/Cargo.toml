@@ -17,7 +17,7 @@ axum.workspace = true
 duthub-core = { path = "../duthub-core" }
 duthub-mcp = { path = "../duthub-mcp" }
 futures = "0.3.34"
-rmcp = { version = "=3.12.0", features = ["client", "server", "transport-io"] }
+rmcp = { version = "=3.15.0", features = ["client", "server", "transport-io"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

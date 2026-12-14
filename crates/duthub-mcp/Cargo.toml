@@ -18,25 +18,25 @@ duthub-core = { path = "../duthub-core" }
 flate2 = "1.1.11"
 futures = "0.3.34"
 http = "1.6.0"
-httpdate = "1.0.3"
+httpdate = "1.0.4"
 http-body-util = "0.1.5"
-hyper = { version = "1.13.0", features = ["http1", "http2", "server"] }
-hyper-util = { version = "0.1.21", features = ["tokio", "http1", "http2", "server-auto", "service"] }
+hyper = { version = "1.13.1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "http1", "http2", "server-auto", "service"] }
 fancy-regex.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
-rmcp = { version = "=3.12.0", features = [
+rmcp = { version = "=3.15.0", features = [
     "server",
     "transport-io",
     "transport-streamable-http-server",
     "transport-streamable-http-client-reqwest",
     "client",
 ] }
-rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs"] }
 schemars = "1.2.3"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-socket2 = "0.6.5"
+socket2 = "0.6.7"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-std", "io-util", "net", "time", "sync"] }
 tokio-util = { version = "0.7.20", features = ["io"] }
@@ -48,7 +48,7 @@ yaml_serde = "0.10.7"
 
 [dev-dependencies]
 reqwest = { workspace = true, features = ["http2", "rustls"] }
-rmcp = { version = "=3.12.0", features = ["transport-child-process"] }
+rmcp = { version = "=3.15.0", features = ["transport-child-process"] }
 
 [[bin]]
 name = "duthub-mcp"

@@ -56,7 +56,7 @@ pub async fn bridge_stdio(endpoint: &str, token: String) -> Result<(), &'static 
         return Err("Use a separate bearer token and an MCP endpoint without a query");
     }
     let config = StreamableHttpClientTransportConfig::with_uri(endpoint).auth_header(token);
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

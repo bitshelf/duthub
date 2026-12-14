@@ -26,6 +26,6 @@ zeroize.workspace = true
 [dev-dependencies]
 duthub-daemon = { package = "duthubd", path = "../../apps/duthubd", default-features = false }
 duthub-headless = { path = "../duthub-headless" }
-rand = "0.10"
+rand = "0.10.5"
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
