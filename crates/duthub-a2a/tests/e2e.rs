@@ -77,6 +77,7 @@ impl McpState for StubState {
             },
             adb_serial: None,
             relay: None,
+            captures: Vec::new(),
             mcp_label: None,
             session_lines: Some(2),
         })

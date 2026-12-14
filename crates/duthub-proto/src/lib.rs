@@ -184,10 +184,8 @@ pub enum Method {
     ControlPowerKey,
     #[serde(rename = "control.power_cycle")]
     ControlPowerCycle,
-    #[serde(rename = "control.enter_maskrom")]
-    ControlEnterMaskrom,
-    #[serde(rename = "control.enter_loader")]
-    ControlEnterLoader,
+    #[serde(rename = "control.enter_download")]
+    ControlEnterDownload,
     #[serde(rename = "relay.status")]
     RelayStatus,
     #[serde(rename = "relay.test")]

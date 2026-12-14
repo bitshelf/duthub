@@ -23,8 +23,51 @@ use crate::backend::{
     MEDIA_RECORDING_UNKNOWN, MEDIA_START_FAILED, ReclaimDecision, artifact_bytes, effective_idle,
     png_dimensions, resolved_capture_settings,
 };
-use crate::capture::{Capture, MediaUrls, Source};
+use crate::capture::{Capture, MediaUrls, Recording, Source};
 use crate::preview_sampler::{PreviewFrame, PreviewFrameSampler};
+
+/// Detached capture resources whose blocking process/thread teardown runs
+/// when dropped, strictly outside [`MediaManager`]'s mutex.
+#[must_use = "drop MediaTeardown after releasing the MediaManager lock"]
+#[derive(Default)]
+pub struct MediaTeardown {
+    recordings: Vec<Recording>,
+    samplers: Vec<PreviewFrameSampler>,
+    captures: Vec<Capture>,
+}
+
+impl std::fmt::Debug for MediaTeardown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaTeardown")
+            .field("recordings", &self.recordings.len())
+            .field("samplers", &self.samplers.len())
+            .field("captures", &self.captures.len())
+            .finish()
+    }
+}
+
+impl MediaTeardown {
+    /// Returns `true` when there are no detached resources to clean up.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.recordings.is_empty() && self.samplers.is_empty() && self.captures.is_empty()
+    }
+
+    pub(crate) fn extend(&mut self, mut other: Self) {
+        self.recordings.append(&mut other.recordings);
+        self.samplers.append(&mut other.samplers);
+        self.captures.append(&mut other.captures);
+    }
+}
+
+impl Drop for MediaTeardown {
+    fn drop(&mut self) {
+        // Stop and join recording threads before tearing down samplers/captures.
+        self.recordings.clear();
+        self.samplers.clear();
+        self.captures.clear();
+    }
+}
 
 const OP_QUEUE_CAPACITY: usize = 64;
 
@@ -183,7 +226,7 @@ impl MediaManager {
     }
 
     /// Stop captures whose saved DUT bindings were removed or altered.
-    pub fn reconcile_bindings(&mut self, duts: &[DutConfig]) {
+    pub fn reconcile_bindings(&mut self, duts: &[DutConfig]) -> MediaTeardown {
         let mut keep = BTreeSet::new();
         for dut in duts {
             for source in Source::sources(&dut.media) {
@@ -192,12 +235,34 @@ impl MediaManager {
                 }
             }
         }
-        self.captures.retain(|key, _| keep.contains(key));
-        self.samplers.retain(|key, _| keep.contains(key));
+        let mut teardown = MediaTeardown::default();
+        let dead_samplers: Vec<_> = self
+            .samplers
+            .keys()
+            .filter(|key| !keep.contains(*key))
+            .cloned()
+            .collect();
+        for key in dead_samplers {
+            if let Some(sampler) = self.samplers.remove(&key) {
+                teardown.samplers.push(sampler);
+            }
+        }
+        let dead_captures: Vec<_> = self
+            .captures
+            .keys()
+            .filter(|key| !keep.contains(*key))
+            .cloned()
+            .collect();
+        for key in dead_captures {
+            if let Some(capture) = self.captures.remove(&key) {
+                teardown.captures.push(capture);
+            }
+        }
         self.demands.retain(|key, _| keep.contains(key));
         self.monitor_leases
             .retain(|(_, dut_id, source), _| keep.contains(&(dut_id.clone(), *source)));
         self.sync_urls();
+        teardown
     }
 
     /// Explicitly start a capture stream for `(dut, source)` if not already active.
@@ -207,12 +272,30 @@ impl MediaManager {
         source: Source,
         ephemeral: bool,
     ) -> Result<String, String> {
+        let mut teardown = MediaTeardown::default();
+        let res = self.ensure_capture_into(dut, source, ephemeral, &mut teardown);
+        drop(teardown);
+        res
+    }
+
+    fn ensure_capture_into(
+        &mut self,
+        dut: &DutConfig,
+        source: Source,
+        ephemeral: bool,
+        teardown: &mut MediaTeardown,
+    ) -> Result<String, String> {
         let key = (dut.id.clone(), source);
         if let Some(existing) = self.captures.get(&key) {
             if !existing.has_ended() {
                 return Ok(existing.url.clone());
             }
-            self.captures.remove(&key);
+            if let Some(dead) = self.captures.remove(&key) {
+                teardown.captures.push(dead);
+            }
+            if let Some(sampler) = self.samplers.remove(&key) {
+                teardown.samplers.push(sampler);
+            }
         }
         let input = source.input(&dut.media);
         if !input.has_video() {
@@ -243,17 +326,26 @@ impl MediaManager {
         Ok(url)
     }
 
-    /// Stop an active capture for `(dut_id, source)`.
-    pub fn stop_capture(&mut self, dut_id: &str, source: Source) {
+    /// Stop an active capture for `(dut_id, source)` and return detached resources for out-of-lock teardown.
+    pub fn stop_capture(&mut self, dut_id: &str, source: Source) -> MediaTeardown {
         let key = (dut_id.to_owned(), source);
-        self.samplers.remove(&key);
-        self.captures.remove(&key);
+        let mut teardown = MediaTeardown::default();
+        if let Some(sampler) = self.samplers.remove(&key) {
+            teardown.samplers.push(sampler);
+        }
+        if let Some(mut capture) = self.captures.remove(&key) {
+            if let Some(rec) = capture.finish_recording() {
+                teardown.recordings.push(rec);
+            }
+            teardown.captures.push(capture);
+        }
         self.demands.remove(&key);
         self.monitor_leases
             .retain(|(_, d, s), _| !(d == dut_id && *s == source));
         self.recordings
             .retain(|_, rec| !(rec.dut_id == dut_id && rec.source == source));
         self.sync_urls();
+        teardown
     }
 
     /// Acquire or refresh a client-scoped 30 fps monitor lease + sampler for
@@ -268,8 +360,12 @@ impl MediaManager {
         client_id: u64,
         dut: &DutConfig,
         source: Source,
-    ) -> Result<String, String> {
-        let url = self.ensure_capture(dut, source, false)?;
+    ) -> (Result<String, String>, MediaTeardown) {
+        let mut teardown = MediaTeardown::default();
+        let url = match self.ensure_capture_into(dut, source, false, &mut teardown) {
+            Ok(url) => url,
+            Err(err) => return (Err(err), teardown),
+        };
         let key = (dut.id.clone(), source);
         let monitor_key = (client_id, dut.id.clone(), source);
         let lease_id = if let Some(&existing) = self.monitor_leases.get(&monitor_key) {
@@ -292,52 +388,100 @@ impl MediaManager {
             None => true,
         };
         if need_sampler {
-            let ffmpeg_path = self
-                .captures
-                .get(&key)
-                .ok_or_else(|| "capture unavailable".to_owned())?
-                .ffmpeg_path()
-                .to_path_buf();
-            let sampler = PreviewFrameSampler::start(&ffmpeg_path, &url)?;
-            self.samplers.insert(key, sampler);
+            let Some(capture) = self.captures.get(&key) else {
+                return (Err("capture unavailable".to_owned()), teardown);
+            };
+            let ffmpeg_path = capture.ffmpeg_path().to_path_buf();
+            let sampler = match PreviewFrameSampler::start(&ffmpeg_path, &url) {
+                Ok(sampler) => sampler,
+                Err(err) => return (Err(err), teardown),
+            };
+            if let Some(old_sampler) = self.samplers.insert(key, sampler) {
+                teardown.samplers.push(old_sampler);
+            }
         }
-        Ok(url)
+        (Ok(url), teardown)
     }
 
     /// Fetch the latest 30 fps sampled JPEG frame for `(dut, source)` if `seq > after_seq`.
+    ///
+    /// If an active capture has already exited, surfaces its error instead of
+    /// silently respawning on every 33 ms poll.
     pub fn latest_frame(
         &mut self,
         client_id: u64,
         dut: &DutConfig,
         source: Source,
         after_seq: u64,
-    ) -> Result<Option<PreviewFrame>, String> {
-        let _url = self.acquire_monitor(client_id, dut, source)?;
+    ) -> (Result<Option<PreviewFrame>, String>, MediaTeardown) {
         let key = (dut.id.clone(), source);
-        Ok(self
+        if let Some(existing) = self.captures.get(&key)
+            && existing.has_ended()
+        {
+            let detail = existing.status();
+            let mut teardown = MediaTeardown::default();
+            if let Some(sampler) = self.samplers.remove(&key) {
+                teardown.samplers.push(sampler);
+            }
+            if let Some(mut capture) = self.captures.remove(&key) {
+                if let Some(rec) = capture.finish_recording() {
+                    teardown.recordings.push(rec);
+                }
+                teardown.captures.push(capture);
+            }
+            if let Some(lease_id) = self
+                .monitor_leases
+                .remove(&(client_id, dut.id.clone(), source))
+                && let Some(entry) = self.demands.get_mut(&key)
+            {
+                entry.release(lease_id);
+            }
+            if self.demands.get(&key).is_some_and(|entry| {
+                entry.is_empty() && !entry.recording && entry.agent_recording.is_none()
+            }) {
+                self.demands.remove(&key);
+            }
+            self.sync_urls();
+            return (Err(detail), teardown);
+        }
+
+        let (acquired, teardown) = self.acquire_monitor(client_id, dut, source);
+        if let Err(err) = acquired {
+            return (Err(err), teardown);
+        }
+        let frame = self
             .samplers
             .get(&key)
-            .and_then(|sampler| sampler.latest_after(after_seq)))
+            .and_then(|sampler| sampler.latest_after(after_seq));
+        (Ok(frame), teardown)
     }
 
     /// Release one client's monitor lease for `(dut_id, source)`.
-    pub fn release_monitor(&mut self, client_id: u64, dut_id: &str, source: Source) {
+    pub fn release_monitor(
+        &mut self,
+        client_id: u64,
+        dut_id: &str,
+        source: Source,
+    ) -> MediaTeardown {
         let monitor_key = (client_id, dut_id.to_owned(), source);
         let Some(lease_id) = self.monitor_leases.remove(&monitor_key) else {
-            return;
+            return MediaTeardown::default();
         };
         let key = (dut_id.to_owned(), source);
         if let Some(entry) = self.demands.get_mut(&key) {
             entry.release(lease_id);
         }
-        self.reclaim_idle(Instant::now());
-        if !self.captures.contains_key(&key) {
-            self.samplers.remove(&key);
+        let mut teardown = self.reclaim_idle(Instant::now());
+        if !self.captures.contains_key(&key)
+            && let Some(sampler) = self.samplers.remove(&key)
+        {
+            teardown.samplers.push(sampler);
         }
+        teardown
     }
 
     /// Release all monitor leases owned by a disconnecting IPC client.
-    pub fn release_client_monitors(&mut self, client_id: u64) {
+    pub fn release_client_monitors(&mut self, client_id: u64) -> MediaTeardown {
         let keys: Vec<(u64, String, Source)> = self
             .monitor_leases
             .keys()
@@ -345,7 +489,7 @@ impl MediaManager {
             .cloned()
             .collect();
         if keys.is_empty() {
-            return;
+            return MediaTeardown::default();
         }
         for monitor_key in keys {
             if let Some(lease_id) = self.monitor_leases.remove(&monitor_key) {
@@ -358,7 +502,7 @@ impl MediaManager {
                 }
             }
         }
-        self.reclaim_idle(Instant::now());
+        self.reclaim_idle(Instant::now())
     }
 
     /// Return current status snapshots for all active captures.
@@ -405,6 +549,7 @@ impl MediaManager {
             .captures
             .get_mut(&key)
             .ok_or_else(|| "capture unavailable".to_owned())?;
+        let _ = capture.poll_recording();
         if capture.is_recording() {
             return Err("recording already in progress for this source".to_owned());
         }
@@ -416,20 +561,24 @@ impl MediaManager {
     }
 
     /// Stop an active manual or managed recording on `(dut_id, source)`.
-    pub fn stop_recording_manual(&mut self, dut_id: &str, source: Source) -> Result<(), String> {
+    ///
+    /// Idempotent when the capture or recording has already ended so callers
+    /// never get stuck in a stale recording state.
+    pub fn stop_recording_manual(&mut self, dut_id: &str, source: Source) -> MediaTeardown {
+        let mut teardown = MediaTeardown::default();
         let key = (dut_id.to_owned(), source);
-        let capture = self
-            .captures
-            .get_mut(&key)
-            .ok_or_else(|| "capture is not running for this source".to_owned())?;
-        capture.stop_recording();
+        if let Some(capture) = self.captures.get_mut(&key)
+            && let Some(rec) = capture.finish_recording()
+        {
+            teardown.recordings.push(rec);
+        }
         if let Some(entry) = self.demands.get_mut(&key) {
             entry.recording = false;
             entry.agent_recording = None;
         }
         self.recordings
             .retain(|_, rec| !(rec.dut_id == dut_id && rec.source == source));
-        Ok(())
+        teardown
     }
 
     /// Launch an external `ffplay` preview window if running on the capture host.
@@ -464,29 +613,37 @@ impl MediaManager {
     }
 
     /// Stop all captures, recordings, samplers, and pending operations (daemon shutdown step 3).
-    pub fn stop_all(&mut self) {
-        self.samplers.clear();
+    pub fn stop_all(&mut self) -> MediaTeardown {
+        let mut teardown = MediaTeardown::default();
+        teardown
+            .samplers
+            .extend(std::mem::take(&mut self.samplers).into_values());
         self.monitor_leases.clear();
-        for capture in self.captures.values() {
-            capture.stop_recording();
+        for (_, mut capture) in std::mem::take(&mut self.captures) {
+            if let Some(rec) = capture.finish_recording() {
+                teardown.recordings.push(rec);
+            }
+            teardown.captures.push(capture);
         }
         self.recordings.clear();
-        self.captures.clear();
         self.demands.clear();
         self.screenshots.clear();
         self.sync_urls();
+        teardown
     }
 
     /// Drive queued MCP/IPC media operations, screenshot completions, recording
     /// polls, and idle capture reclamation (called on the 50 ms daemon tick).
-    pub fn tick(&mut self, duts: &[DutConfig]) {
+    pub fn tick(&mut self, duts: &[DutConfig]) -> MediaTeardown {
         let now = Instant::now();
+        let mut teardown = MediaTeardown::default();
         while let Ok(request) = self.op_rx.try_recv() {
-            self.handle_op(request, duts, now);
+            self.handle_op(request, duts, now, &mut teardown);
         }
         self.poll_screenshots();
         self.poll_recordings();
-        self.reclaim_idle(now);
+        teardown.extend(self.reclaim_idle(now));
+        teardown
     }
 
     fn sync_urls(&self) {
@@ -536,7 +693,13 @@ impl MediaManager {
         Source::sources(&dut.media).find(|src| src.input(&dut.media).has_video())
     }
 
-    fn handle_op(&mut self, request: MediaOpRequest, duts: &[DutConfig], now: Instant) {
+    fn handle_op(
+        &mut self,
+        request: MediaOpRequest,
+        duts: &[DutConfig],
+        now: Instant,
+        teardown: &mut MediaTeardown,
+    ) {
         let dut = duts.iter().find(|d| d.id == request.dut_id);
         match request.op {
             MediaOp::Snapshot { note } => {
@@ -554,7 +717,7 @@ impl MediaManager {
                     }));
                     return;
                 };
-                if let Err(err) = self.ensure_capture(dut, src, true) {
+                if let Err(err) = self.ensure_capture_into(dut, src, true, teardown) {
                     let _ = request.reply.send(MediaOpReply::Err(MediaOpError {
                         code: MEDIA_START_FAILED,
                         message: err,
@@ -615,7 +778,7 @@ impl MediaManager {
                     }));
                     return;
                 }
-                if let Err(err) = self.ensure_capture(dut, src, true) {
+                if let Err(err) = self.ensure_capture_into(dut, src, true, teardown) {
                     let _ = request.reply.send(MediaOpReply::Err(MediaOpError {
                         code: MEDIA_START_FAILED,
                         message: err,
@@ -679,31 +842,36 @@ impl MediaManager {
                     return;
                 };
                 let key = (active.dut_id.clone(), active.source);
-                let final_path = if let Some(capture) = self.captures.get_mut(&key) {
-                    capture.stop_recording();
-                    active.first_path.clone()
-                } else {
-                    active.first_path.clone()
-                };
+                let recording = self
+                    .captures
+                    .get_mut(&key)
+                    .and_then(Capture::finish_recording);
                 if let Some(entry) = self.demands.get_mut(&key) {
                     entry.recording = false;
                     entry.agent_recording = None;
                     entry.release(active.lease_id);
                 }
-                let bytes = artifact_bytes(&final_path).unwrap_or(0);
-                let rotated = final_path != active.first_path;
-                let artifact = MediaArtifact {
-                    path: final_path.display().to_string(),
-                    first_path: Some(active.first_path.display().to_string()),
-                    rotated,
-                    bytes,
-                    width: None,
-                    height: None,
-                    duration_secs: Some(active.started.elapsed().as_secs()),
-                    note: active.note,
-                    source: Some(active.source.key().into_owned()),
-                };
-                let _ = request.reply.send(MediaOpReply::Artifact(artifact));
+                let reply = request.reply;
+                std::thread::spawn(move || {
+                    let final_path = match recording.and_then(Recording::join_finish) {
+                        Some(Ok(path)) => path,
+                        Some(Err(_)) | None => active.first_path.clone(),
+                    };
+                    let bytes = artifact_bytes(&final_path).unwrap_or(0);
+                    let rotated = final_path != active.first_path;
+                    let artifact = MediaArtifact {
+                        path: final_path.display().to_string(),
+                        first_path: Some(active.first_path.display().to_string()),
+                        rotated,
+                        bytes,
+                        width: None,
+                        height: None,
+                        duration_secs: Some(active.started.elapsed().as_secs()),
+                        note: active.note,
+                        source: Some(active.source.key().into_owned()),
+                    };
+                    let _ = reply.send(MediaOpReply::Artifact(artifact));
+                });
             }
         }
     }
@@ -770,7 +938,7 @@ impl MediaManager {
         }
     }
 
-    fn reclaim_idle(&mut self, now: Instant) {
+    fn reclaim_idle(&mut self, now: Instant) -> MediaTeardown {
         let idle = effective_idle(&self.settings);
         let mut to_stop = Vec::new();
         for (key, entry) in &mut self.demands {
@@ -780,16 +948,25 @@ impl MediaManager {
                 ReclaimDecision::Keep | ReclaimDecision::Pinned | ReclaimDecision::NotLeased => {}
             }
         }
+        let mut teardown = MediaTeardown::default();
         if !to_stop.is_empty() {
             for key in to_stop {
-                self.samplers.remove(&key);
-                self.captures.remove(&key);
+                if let Some(sampler) = self.samplers.remove(&key) {
+                    teardown.samplers.push(sampler);
+                }
+                if let Some(mut capture) = self.captures.remove(&key) {
+                    if let Some(rec) = capture.finish_recording() {
+                        teardown.recordings.push(rec);
+                    }
+                    teardown.captures.push(capture);
+                }
                 self.demands.remove(&key);
                 self.monitor_leases
                     .retain(|(_, dut_id, source), _| !(*dut_id == key.0 && *source == key.1));
             }
             self.sync_urls();
         }
+        teardown
     }
 }
 
@@ -861,4 +1038,96 @@ fn build_snapshot_artifact(
 #[must_use]
 pub fn saved_capture(dut: &DutConfig, source: Source) -> &CaptureInput {
     source.input(&dut.media)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use duthub_core::dut_quota::GIB;
+    use duthub_core::heartbeat::HeartbeatConfig;
+    use duthub_core::model::{
+        AdbConfig, DutA2aConfig, DutMediaConfig, FlashConfig, HidConfig, McpConfig, OpenOcdConfig,
+        RelayConfig, SerialConfig,
+    };
+
+    fn test_dut(id: &str) -> DutConfig {
+        DutConfig {
+            id: id.into(),
+            name: id.into(),
+            serial: SerialConfig {
+                host: "local".into(),
+                port: "COM1".into(),
+                baud: 115_200,
+                format: "8N1".into(),
+                reference_log: None,
+                reference_similarity: None,
+                split_logs: false,
+            },
+            adb: AdbConfig::default(),
+            relay: RelayConfig::Disabled,
+            mcp: McpConfig::StreamableHttp { url: String::new() },
+            a2a: DutA2aConfig::default(),
+            flash: FlashConfig::default(),
+            media: DutMediaConfig::default(),
+            heartbeat: HeartbeatConfig::default(),
+            openocd: OpenOcdConfig::default(),
+            hid: HidConfig::default(),
+        }
+    }
+
+    #[test]
+    fn latest_frame_reports_error_instead_of_respawning_ended_capture() {
+        let mut mgr = MediaManager::new(
+            std::env::temp_dir(),
+            DutQuota::new(GIB),
+            CaptureSettings::default(),
+        );
+        let dut = test_dut("dut-1");
+        let key = (dut.id.clone(), Source::Hdmi);
+        mgr.captures.insert(
+            key.clone(),
+            Capture::ended_for_test("http://127.0.0.1:9/live/x.ts", "dshow device busy"),
+        );
+        let mut demand = DemandEntry::new(false);
+        demand.acquire(1, DemandKind::Monitor, Instant::now());
+        mgr.demands.insert(key.clone(), demand);
+        mgr.monitor_leases
+            .insert((42, dut.id.clone(), Source::Hdmi), 1);
+
+        let (result, teardown) = mgr.latest_frame(42, &dut, Source::Hdmi, 0);
+        let err = result.expect_err("ended capture must surface its error");
+        assert!(err.contains("dshow device busy"), "unexpected error: {err}");
+        assert!(
+            !teardown.is_empty(),
+            "dead capture should be detached for out-of-lock teardown"
+        );
+        assert!(
+            mgr.captures.is_empty(),
+            "must not respawn dead capture on frame poll"
+        );
+        assert!(!mgr.demands.contains_key(&key));
+        assert!(mgr.monitor_leases.is_empty());
+        drop(teardown);
+    }
+
+    #[test]
+    fn stop_recording_manual_is_idempotent_and_clears_demand_flag() {
+        let mut mgr = MediaManager::new(
+            std::env::temp_dir(),
+            DutQuota::new(GIB),
+            CaptureSettings::default(),
+        );
+        let key = ("dut-1".to_owned(), Source::Hdmi);
+        let mut demand = DemandEntry::new(false);
+        demand.recording = true;
+        demand.agent_recording = Some(7);
+        mgr.demands.insert(key.clone(), demand);
+
+        let teardown = mgr.stop_recording_manual("dut-1", Source::Hdmi);
+        assert!(teardown.is_empty());
+        let entry = mgr.demands.get(&key).expect("demand entry retained");
+        assert!(!entry.recording);
+        assert_eq!(entry.agent_recording, None);
+        drop(teardown);
+    }
 }

@@ -89,7 +89,7 @@ pub fn sample_duts_file(count: usize) -> DutsFile {
                 "channels": {
                     "power": u8::try_from((i % 4) + 1).unwrap_or(1),
                     "reset": u8::try_from(((i + 1) % 4) + 5).unwrap_or(5),
-                    "maskrom": u8::try_from(((i + 2) % 4) + 9).unwrap_or(9)
+                    "download": u8::try_from(((i + 2) % 4) + 9).unwrap_or(9)
                 }
             },
             "openocd": {

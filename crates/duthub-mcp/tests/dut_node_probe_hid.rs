@@ -73,6 +73,7 @@ impl McpState for NodeMockState {
             serial: SerialBindInfo::default(),
             adb_serial: None,
             relay: None,
+            captures: Vec::new(),
             mcp_label: None,
             session_lines: None,
         })

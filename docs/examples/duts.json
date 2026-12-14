@@ -125,8 +125,8 @@
         "channels": {
           "power": 4,
           "reset": 1,
-          "recovery": 3,
-          "maskrom": 2
+          "powerKey": 3,
+          "download": 2
         }
       },
       "mcp": {

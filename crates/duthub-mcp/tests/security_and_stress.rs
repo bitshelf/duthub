@@ -24,9 +24,9 @@ use duthub_mcp::auth_http::AccessContext;
 use duthub_mcp::i18n::McpLocale;
 use duthub_mcp::notify::{NotifyOutcome, NotifyRequest, UserNotifier};
 use duthub_mcp::state::{
-    AdbDeviceDto, ApprovalErr, ApprovalIssueResult, ControlStatusDto, DutInfo, DutSummary,
-    HeartbeatViewDto, LeaseGrantDto, LogLineDto, LogReadResult, McpState, ProcessResultDto,
-    RelayBrief, RelayChannelsBrief, SerialBindInfo,
+    AdbDeviceDto, ApprovalErr, ApprovalIssueResult, CaptureBrief, ControlStatusDto, DutInfo,
+    DutSummary, HeartbeatViewDto, LeaseGrantDto, LogLineDto, LogReadResult, McpState,
+    ProcessResultDto, RelayBrief, RelayChannelsBrief, RelayKeyBrief, SerialBindInfo,
 };
 use duthub_mcp::transport::{MAX_MCP_REQUEST_BYTES, spawn_http_listener_on};
 
@@ -58,9 +58,33 @@ impl InteractiveTestState {
     fn new(artifact_root: PathBuf, log_dir: PathBuf, lease: Arc<ControlLeaseManager>) -> Self {
         let channels = RelayChannelsBrief {
             reset: Some(1),
+            power_key: Some(3),
             ..Default::default()
         };
         let capabilities = channels.capabilities();
+        let keys = vec![
+            RelayKeyBrief {
+                id: "reset".into(),
+                name: "Reset".into(),
+                description: "Hardware reset pin relay".into(),
+                channel: 1,
+                builtin: true,
+            },
+            RelayKeyBrief {
+                id: "powerKey".into(),
+                name: "Power Key".into(),
+                description: "Power key button relay".into(),
+                channel: 3,
+                builtin: true,
+            },
+            RelayKeyBrief {
+                id: "vol-up".into(),
+                name: "Vol+".into(),
+                description: "Hold Volume Up key".into(),
+                channel: 6,
+                builtin: false,
+            },
+        ];
         let relay = RelayBrief {
             mode: "usb-board".into(),
             board_id: Some("board-ch340".into()),
@@ -69,6 +93,7 @@ impl InteractiveTestState {
             driver: Some("CH340".into()),
             power_outlet: None,
             channels,
+            keys,
             capabilities,
         };
         Self {
@@ -141,6 +166,12 @@ impl McpState for InteractiveTestState {
             },
             adb_serial: Some("TESTADB001".into()),
             relay: Some(self.relay_brief.lock().unwrap().clone()),
+            captures: vec![CaptureBrief {
+                key: "hdmi".into(),
+                name: "HDMI".into(),
+                description: "Main HDMI capture feed".into(),
+                has_video: true,
+            }],
             mcp_label: None,
             session_lines: self.lines.lock().unwrap().last().map(|l| l.seq),
         })
@@ -386,7 +417,7 @@ impl McpState for InteractiveTestState {
         Ok(())
     }
 
-    fn control_enter_maskrom(
+    fn control_enter_download(
         &self,
         _dut_id: &str,
         hold_ms: u64,
@@ -397,25 +428,24 @@ impl McpState for InteractiveTestState {
             return Err("LeaseRequired/MANUAL_CONTROL: manual takeover active".into());
         }
         let relay = self.relay_brief.lock().unwrap();
-        if relay.channels.maskrom.is_none() {
+        if relay.channels.download.is_none() {
             return Err(
-                "MaskROM relay channel is not configured on this DUT (configured: reset=CH1)"
+                "Download relay channel is not configured on this DUT (configured: reset=CH1)"
                     .into(),
             );
         }
-        // MaskROM listens on the USB port, not the console: nothing shows up.
         self.control_log
             .lock()
             .unwrap()
-            .push(format!("enter_maskrom:hold:{hold_ms}"));
+            .push(format!("enter_download:hold:{hold_ms}"));
+        self.push_rx("U-Boot 2017.09 Test Board\r\nHit any key to stop autoboot:  2\r\n");
         Ok(())
     }
 
-    /// Loader entry records the hold time and shows the recovery boot
-    /// loader's countdown: the window a serial key has to catch.
-    fn control_enter_loader(
+    fn control_custom_key(
         &self,
         _dut_id: &str,
+        key_id: &str,
         hold_ms: u64,
         _approval_token: &str,
         _writer: WriteIdentity,
@@ -423,11 +453,14 @@ impl McpState for InteractiveTestState {
         if self.lease.manual_control() {
             return Err("LeaseRequired/MANUAL_CONTROL: manual takeover active".into());
         }
+        let relay = self.relay_brief.lock().unwrap();
+        if !relay.keys.iter().any(|k| !k.builtin && k.id == key_id) {
+            return Err(format!("Custom relay key '{key_id}' is not bound"));
+        }
         self.control_log
             .lock()
             .unwrap()
-            .push(format!("enter_loader:{hold_ms}"));
-        self.push_rx("U-Boot 2017.09 Test Board\r\nHit any key to stop autoboot:  2\r\n");
+            .push(format!("custom_key:{key_id}:{hold_ms}"));
         Ok(())
     }
 
@@ -507,6 +540,9 @@ impl McpState for InteractiveTestState {
         _timeout_ms: u64,
         _writer: WriteIdentity,
     ) -> Result<ProcessResultDto, String> {
+        if !matches!(op, "logcat" | "pull") && self.lease.manual_control() {
+            return Err("LeaseRequired/MANUAL_CONTROL: manual takeover active".into());
+        }
         match op {
             "shell" => Ok(ProcessResultDto {
                 exit_code: Some(0),
@@ -793,6 +829,12 @@ async fn mcp_file_fence_blocks_traversal_junctions_and_outside_writes() {
 
     // MCP Resources & Prompts: read-only serial tail, artifact file, PNG blob,
     // and guided workflow prompts; hostile resource URIs must fail closed.
+    let resources = client.list_all_resources().await.unwrap();
+    let resource_uris: Vec<&str> = resources.iter().map(|r| r.uri.as_str()).collect();
+    assert!(resource_uris.contains(&"skill://duthub/SKILL.md"));
+    assert!(resource_uris.contains(&"skill://duthub/references/tools-and-errors.md"));
+    assert!(resource_uris.contains(&"skill://duthub/references/recipes.md"));
+
     let templates = client.list_all_resource_templates().await.unwrap();
     let template_uris: Vec<&str> = templates.iter().map(|t| t.uri_template.as_str()).collect();
     assert!(template_uris.contains(&"duthub://dut/{dutId}/serial/tail"));
@@ -1054,8 +1096,8 @@ async fn mcp_board_control_reset_loader_and_manual_takeover() {
     .await
     .unwrap();
 
-    // 1) `dut_status` exposes the configured `reset` channel and recommends
-    //    `serial_exec` with `triggerReset` since `maskrom`/`recovery` are unbound.
+    // 1) `dut_status` exposes the configured `reset` channel, key/capture descriptions,
+    //    and recommends `serial_exec` with `triggerReset` since `download` is unbound.
     let status = call_json(
         &readonly_client,
         "dut_status",
@@ -1064,9 +1106,23 @@ async fn mcp_board_control_reset_loader_and_manual_takeover() {
     .await
     .unwrap();
     assert_eq!(status["relay"]["channels"]["reset"], 1);
-    assert_eq!(status["relay"]["capabilities"], json!(["reset"]));
-    assert_eq!(status["bootModes"]["canEnterMaskrom"], false);
-    assert_eq!(status["bootModes"]["canEnterLoaderByHardware"], false);
+    assert_eq!(
+        status["relay"]["capabilities"],
+        json!(["reset", "power_key"])
+    );
+    assert!(
+        status["relay"]["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k["id"] == "vol-up" && k["description"] == "Hold Volume Up key")
+    );
+    assert_eq!(status["captures"][0]["key"], "hdmi");
+    assert_eq!(
+        status["captures"][0]["description"],
+        "Main HDMI capture feed"
+    );
+    assert_eq!(status["bootModes"]["canEnterDownload"], false);
     assert_eq!(status["bootModes"]["canEnterLoaderBySerial"], true);
     assert_eq!(
         status["bootModes"]["recommendedLoaderFlow"],
@@ -1139,15 +1195,29 @@ async fn mcp_board_control_reset_loader_and_manual_takeover() {
         &["enter-loader-for-flash"]
     );
 
-    // 4) Calling `enter_maskrom` when only `reset` is bound fails clearly.
+    // 4) Calling `enter_download` when only `reset` is bound fails clearly,
+    //    while `custom_key` drives the bound custom relay key.
+    state.control_log.lock().unwrap().clear();
     let err = call_json(
         &control_client,
         "dut_control",
-        json!({"dutId": TEST_DUT_ID, "action": "enter_maskrom"}),
+        json!({"dutId": TEST_DUT_ID, "action": "enter_download"}),
     )
     .await
-    .expect_err("unbound maskrom channel must fail clearly");
-    assert!(err.contains("MaskROM"), "{err}");
+    .expect_err("unbound download channel must fail clearly");
+    assert!(err.contains("Download"), "{err}");
+    let custom_res = call_json(
+        &control_client,
+        "dut_control",
+        json!({"dutId": TEST_DUT_ID, "action": "custom_key", "keyId": "vol-up", "holdMs": 300}),
+    )
+    .await
+    .expect("custom_key succeeds when bound");
+    assert_eq!(custom_res["ok"], true);
+    assert_eq!(
+        *state.control_log.lock().unwrap(),
+        vec!["custom_key:vol-up:300"]
+    );
 
     // 5) Manual takeover immediately blocks agent reset & serial writes.
     lease.set_manual_control(true).unwrap();
@@ -1237,7 +1307,11 @@ async fn manual_takeover_leaves_a_full_grant_dut_endpoint_token_read_only() {
     for (tool, mut args) in [
         ("dut_control", json!({"action": "reset"})),
         ("dut_control", json!({"action": "power_cycle"})),
-        ("dut_control", json!({"action": "enter_loader"})),
+        ("dut_control", json!({"action": "enter_download"})),
+        (
+            "dut_control",
+            json!({"action": "custom_key", "keyId": "vol-up"}),
+        ),
         ("dut_control", json!({"action": "relay_test", "channel": 1})),
         (
             "dut_control",
@@ -1249,6 +1323,12 @@ async fn manual_takeover_leaves_a_full_grant_dut_endpoint_token_read_only() {
             json!({"reboot": "reset", "keys": ["ctrl+c"]}),
         ),
         ("adb_exec", json!({"op": "shell", "command": "uname -a"})),
+        ("adb_exec", json!({"op": "reboot"})),
+        ("adb_exec", json!({"op": "reboot_loader"})),
+        (
+            "adb_exec",
+            json!({"op": "push", "fileId": "app.apk", "remotePath": "/data/local/tmp/app.apk"}),
+        ),
     ] {
         args["dutId"] = json!(TEST_DUT_ID);
         let err = call_json(&client, tool, args.clone())
@@ -1289,6 +1369,25 @@ async fn manual_takeover_leaves_a_full_grant_dut_endpoint_token_read_only() {
     .await
     .expect("flash_list only reads and stays available");
     assert_eq!(listed["exitCode"], 0, "{listed}");
+    call_json(&client, "adb_list_devices", json!({}))
+        .await
+        .expect("adb_list_devices stays readable under manual takeover");
+    let logcat = call_json(
+        &client,
+        "adb_exec",
+        json!({"dutId": TEST_DUT_ID, "op": "logcat"}),
+    )
+    .await
+    .expect("adb_exec logcat is read-only and stays allowed under manual takeover");
+    assert_eq!(logcat["ok"], true, "{logcat}");
+    let pull = call_json(
+        &client,
+        "adb_exec",
+        json!({"dutId": TEST_DUT_ID, "op": "pull", "remotePath": "/proc/cmdline", "fileId": "cmdline.txt"}),
+    )
+    .await
+    .expect("adb_exec pull is read-only and stays allowed under manual takeover");
+    assert_eq!(pull["ok"], true, "{pull}");
 
     // Releasing the takeover hands the board back to the token.
     lease.set_manual_control(false).unwrap();
@@ -1637,9 +1736,10 @@ async fn serial_exec_reboot_triggers_drive_their_channel_and_need_their_grant() 
         "rebootCommand replaces the default command: {res}"
     );
 
-    // Recovery holds the boot-strap relay through the reset. The first key
+    // Download holds the boot-strap relay through the reset. The first key
     // goes out before the countdown can be missed, whatever key the SoC
     // watches for.
+    state.relay_brief.lock().unwrap().channels.download = Some(2);
     state.lines.lock().unwrap().clear();
     state.raw_writes.lock().unwrap().clear();
     state.control_log.lock().unwrap().clear();
@@ -1648,7 +1748,7 @@ async fn serial_exec_reboot_triggers_drive_their_channel_and_need_their_grant() 
         "serial_exec",
         json!({
             "dutId": TEST_DUT_ID,
-            "reboot": "recovery",
+            "reboot": "download",
             "holdMs": 800,
             "keys": ["ctrl+b", "s", "2"],
             "waitFor": "Hit any key to stop autoboot",
@@ -1659,7 +1759,7 @@ async fn serial_exec_reboot_triggers_drive_their_channel_and_need_their_grant() 
     )
     .await
     .unwrap();
-    assert_eq!(res["rebootTriggered"], "recovery");
+    assert_eq!(res["rebootTriggered"], "download");
     assert_eq!(res["waitMatched"], true);
     assert_eq!(res["expectMatched"], true);
     assert_eq!(
@@ -1672,32 +1772,7 @@ async fn serial_exec_reboot_triggers_drive_their_channel_and_need_their_grant() 
         Some(1),
         "the countdown was already there, so one press was enough: {res}"
     );
-    assert_eq!(control_log(&state), vec!["enter_loader:800"]);
-
-    // MaskROM listens on USB, so nothing shows on the console and the key
-    // repeats until its budget is spent.
-    state.relay_brief.lock().unwrap().channels.maskrom = Some(2);
-    state.control_log.lock().unwrap().clear();
-    let res = call_json(
-        &client,
-        "serial_exec",
-        json!({
-            "dutId": TEST_DUT_ID,
-            "reboot": "maskrom",
-            "holdMs": 600,
-            "keys": ["ctrl+c"],
-            "keysRepeatMs": 500,
-            "timeoutMs": 5000
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(res["rebootTriggered"], "maskrom");
-    assert!(
-        res["keysRepeated"].as_u64().is_some_and(|count| count >= 2),
-        "a silent board keeps the key repeating: {res}"
-    );
-    assert_eq!(control_log(&state), vec!["enter_maskrom:hold:600"]);
+    assert_eq!(control_log(&state), vec!["enter_download:hold:800"]);
 
     // A mark plus a reboot is a reboot, not a read-only mark.
     state.control_log.lock().unwrap().clear();
@@ -1733,7 +1808,7 @@ async fn serial_exec_reboot_triggers_drive_their_channel_and_need_their_grant() 
 
     // Each hardware trigger needs the grant of the channel it drives; the
     // console command needs only the serial grant.
-    for trigger in ["reset", "powerCycle", "recovery", "maskrom"] {
+    for trigger in ["reset", "powerCycle", "download"] {
         let err = call_json(
             &serial_only,
             "serial_exec",

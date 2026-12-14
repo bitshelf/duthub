@@ -217,10 +217,7 @@ fn control_entry_lease_admission_gates_agent_actions() {
             driver: String::new(),
             channels: RelayChannels {
                 power: Some(1),
-                reset: None,
-                recovery: None,
-                maskrom: None,
-                power_key: None,
+                ..RelayChannels::default()
             },
         },
         mcp: McpConfig::StreamableHttp {

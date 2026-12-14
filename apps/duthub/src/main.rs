@@ -33,6 +33,7 @@ fn is_daemon_invocation(args: &[String]) -> bool {
                 | "--status"
                 | "--stop"
                 | "--idle-secs"
+                | "--parent-pid"
                 | "--no-protocol-servers"
                 | "--no-autostart"
         )

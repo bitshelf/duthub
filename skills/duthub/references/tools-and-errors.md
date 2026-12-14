@@ -22,10 +22,10 @@ Response additions in wait/screen modes: `mode`, `matched`, `matchedBy` (`"waitF
 | `dutId` | `string` (required) | Target DUT ID. |
 | `text` | `string` | Text/command to send immediately (≤4096 bytes). For `reboot: "soft"` it is the reboot command itself. |
 | `keys` | `string[]` | Logical keys sent as raw bytes (≤64 keys). Allowed: `enter`/`return`/`cr`, `tab`, `space`, `esc`/`escape`, `backspace`/`bs`, `up`, `down`, `left`, `right`, `home`, `end`, `ctrl+a`..`ctrl+z`, or any single printable ASCII character (`s`, `2`, case-sensitive). Different SoCs enter flashing mode on different keys. |
-| `reboot` | `string` | How to restart before `keys` are repeated: `soft` (send `rebootCommand` on the console), `reset` (relay reset), `powerCycle` (power relay for `offMs`), `recovery` / `maskrom` (hold that boot-strap relay channel through a reset). |
+| `reboot` | `string` | How to restart before `keys` are repeated: `soft` (send `rebootCommand` on the console), `reset` (relay reset), `powerCycle` (power relay for `offMs`), `download` (hold the download boot-strap relay channel through a reset). |
 | `triggerReset` | `boolean` | Shorthand for `reboot: "reset"`. Bookmarks the serial cursor before the reset so fast boot banners are never lost. |
 | `rebootCommand` | `string` | Command for `reboot: "soft"` (default `"reboot\r"`). |
-| `offMs` / `holdMs` | `number` | Power-off time for `powerCycle` / boot-strap hold time for `recovery`, `maskrom` (`200..=10000`, default `1500`). |
+| `offMs` / `holdMs` | `number` | Power-off time for `powerCycle` / boot-strap hold time for `download` (`200..=10000`, default `1500`). |
 | `keysRepeatMs` | `number` | With `reboot` and `keys`: send the key as soon as the trigger returns and again every 100 ms until `waitFor` matches or this budget is spent (`500..=10000`, default `3000`). |
 | `waitFor` | `string` | Device-output substring to wait for before sending `send` (e.g. `"=>"` for the U-Boot prompt). `[TX] ` lines are this side's own echo and never match. |
 | `send` | `string` | Payload sent after `waitFor` matches (defaults to `"\r"` if `keys` not set). |
@@ -39,7 +39,7 @@ Response additions in wait/screen modes: `mode`, `matched`, `matchedBy` (`"waitF
 | `requestId` | `string` | Idempotency key (`1..=128` printable ASCII chars). |
 | `leaseId` / `sessionName` / `waitMs` / `notifyOnBlocked` | lease controls | Reuse an acquired lease or wait in FIFO queue (`waitMs` default `5000`, max `60000`). |
 
-Response diagnostics: `rebootTriggered` (`"soft" | "reset" | "powerCycle" | "recovery" | "maskrom"`), `matchedBy` (`"expect" | "expectRegex" | "settled" | "immediate" | "timeout"`), `bytesObserved` (device bytes only), `stalled`, `keysSent` (when `keys` used), `keysRepeated` (when keys were repeated), `screenTail` (last 30 rendered lines whenever `matchedBy == "timeout"` or `stalled == true`), plus `output` and `lastSeq`.
+Response diagnostics: `rebootTriggered` (`"soft" | "reset" | "powerCycle" | "download"`), `matchedBy` (`"expect" | "expectRegex" | "settled" | "immediate" | "timeout"`), `bytesObserved` (device bytes only), `stalled`, `keysSent` (when `keys` used), `keysRepeated` (when keys were repeated), `screenTail` (last 30 rendered lines whenever `matchedBy == "timeout"` or `stalled == true`), plus `output` and `lastSeq`.
 
 ### `log_export` (Read-Only, Plan-Allowed)
 | Field | Type | Notes |
@@ -53,7 +53,8 @@ Response diagnostics: `rebootTriggered` (`"soft" | "reset" | "powerCycle" | "rec
 Response: `segmentCount`, `totalRawBytes`, `exportBytes`, `sha256`, `snapshotAtUnixMs`, `downloadUrl`, `gzipDownloadUrl`, and optional `inlineText`. For large multi-MB logs, download `downloadUrl` or `gzipDownloadUrl` in one HTTP `GET` with `Authorization: Bearer <TOKEN>`.
 
 ### `dut_control` (`power` / `reset` / `relay` / `flash`)
-- `action`: `power_on` | `power_off` | `power_cycle` | `reset` | `power_key_short` | `power_key_long` | `enter_maskrom` | `enter_loader` | `relay_test` | `flash_list` | `flash_update` | `flash_reboot` | `acquire_lease` | `renew_lease` | `release_lease`.
+- `action`: `power_on` | `power_off` | `power_cycle` | `reset` | `power_key_short` | `power_key_long` | `enter_download` | `custom_key` | `relay_test` | `flash_list` | `flash_update` | `flash_reboot` | `acquire_lease` | `renew_lease` | `release_lease`.
+- `custom_key`: pass `keyId` (from `dut_status.relay.keys` or `dut_list`) and optional `holdMs` (`200..=10000`, default `1500`).
 - **`acquire_lease` requires `sessionName`** (non-empty, ≤64 chars, no control characters). Records `acquiredAtUnixMs` so other Agents see `sessionName` and `occupiedSecs` in `dut_list` / `dut_status`.
 - `flash_update`: pass `fileId` from `dut_files(category="image")` (`"image/update.img"` or plain `"update.img"`). Optional `presetId` comes from `dut_status.flashPresets`. Large 1.5–5.5 GB images take 45–240s — set MCP HTTP client timeout ≥ 300s.
 - Missing image returns `IMAGE_NOT_FOUND` (with available images and upload endpoint hint) without entering `Protected` or `NeedsInspection`.

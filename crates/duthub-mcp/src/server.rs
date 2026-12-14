@@ -150,12 +150,15 @@ pub struct SerialReadArgs {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DutControlArgs {
     pub dut_id: String,
-    /// Action: `power_on` | `power_off` | `power_cycle` | reset | `power_key_short` | `power_key_long` | `enter_maskrom` | `enter_loader` | `relay_test` | `flash_list` | `flash_update` | `flash_reboot` | `acquire_lease` | `renew_lease` | `release_lease`.
+    /// Action: `power_on` | `power_off` | `power_cycle` | reset | `power_key_short` | `power_key_long` | `enter_download` | `custom_key` | `relay_test` | `flash_list` | `flash_update` | `flash_reboot` | `acquire_lease` | `renew_lease` | `release_lease`.
     pub action: String,
+    /// Custom relay key ID or name, required when action == "`custom_key`".
+    #[serde(default)]
+    pub key_id: Option<String>,
     /// Relay channel number (1-based), required only when action == "`relay_test`".
     #[serde(default)]
     pub channel: Option<u8>,
-    /// Hold duration in ms for `enter_maskrom` / `enter_loader` (default 1500, clamped 200..=10000).
+    /// Hold duration in ms for `enter_download` / `custom_key` (default 1500, clamped 200..=10000).
     #[serde(default)]
     pub hold_ms: Option<u64>,
     /// Off duration in ms for `power_cycle` (default 1500, clamped 200..=10000).
@@ -214,10 +217,9 @@ pub struct AdbExecArgs {
 }
 
 /// How `serial_exec` restarts the board before repeating `keys`. The
-/// shorthand `triggerReset: true` maps to `Reset`. The two boot-strap
-/// triggers drive the configured `recovery` / `maskrom` relay channel, so
-/// they enter the vendor's flashing mode by hardware while `keys` covers the
-/// boards whose boot loader wants a key instead.
+/// shorthand `triggerReset: true` maps to `Reset`. The `download`
+/// trigger drives the configured `download` relay channel through a reset or
+/// power-cycle while `keys` covers boards whose boot loader wants a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum RebootTrigger {
@@ -227,10 +229,8 @@ pub enum RebootTrigger {
     Reset,
     /// Cycle the power relay.
     PowerCycle,
-    /// Hold the `recovery` relay channel through a reset (Loader mode on Rockchip).
-    Recovery,
-    /// Hold the `maskrom` relay channel through a reset (`MaskROM` mode on Rockchip).
-    Maskrom,
+    /// Hold the `download` relay channel through a reset or power-cycle.
+    Download,
 }
 
 impl RebootTrigger {
@@ -240,8 +240,7 @@ impl RebootTrigger {
             RebootTrigger::Soft => "soft",
             RebootTrigger::Reset => "reset",
             RebootTrigger::PowerCycle => "powerCycle",
-            RebootTrigger::Recovery => "recovery",
-            RebootTrigger::Maskrom => "maskrom",
+            RebootTrigger::Download => "download",
         }
     }
 
@@ -253,7 +252,7 @@ impl RebootTrigger {
             RebootTrigger::Soft => None,
             RebootTrigger::Reset => Some(DutAction::Reset),
             RebootTrigger::PowerCycle => Some(DutAction::Power),
-            RebootTrigger::Recovery | RebootTrigger::Maskrom => Some(DutAction::Relay),
+            RebootTrigger::Download => Some(DutAction::Relay),
         }
     }
 
@@ -265,8 +264,7 @@ impl RebootTrigger {
             RebootTrigger::Reset => "serial_exec(triggerReset)",
             RebootTrigger::Soft => "serial_exec(reboot:soft)",
             RebootTrigger::PowerCycle => "serial_exec(reboot:powerCycle)",
-            RebootTrigger::Recovery => "serial_exec(reboot:recovery)",
-            RebootTrigger::Maskrom => "serial_exec(reboot:maskrom)",
+            RebootTrigger::Download => "serial_exec(reboot:download)",
         }
     }
 }
@@ -293,8 +291,8 @@ pub struct SerialExecArgs {
     /// when `triggerReset` is set, otherwise none):
     /// `soft` sends `rebootCommand` over the serial console (needs a shell),
     /// `reset` pulses the relay reset channel, `powerCycle` cycles the power
-    /// relay for `offMs`, `recovery` / `maskrom` hold that boot-strap relay
-    /// channel through a reset to enter Loader or `MaskROM` mode by hardware.
+    /// relay for `offMs`, `download` holds the download boot-strap relay
+    /// channel through a reset to enter Download / Loader / `MaskROM` mode by hardware.
     #[serde(default)]
     pub reboot: Option<RebootTrigger>,
     /// Command sent for `reboot: "soft"` (default "reboot\r").
@@ -303,8 +301,8 @@ pub struct SerialExecArgs {
     /// Power-off duration for `reboot: "powerCycle"` (default 1500, clamped 200..=10000).
     #[serde(default)]
     pub off_ms: Option<u64>,
-    /// How long the `recovery` / `maskrom` channel is held for `reboot:
-    /// "recovery"` / `"maskrom"` (default 1500, clamped 200..=10000).
+    /// How long the `download` channel is held for `reboot: "download"`
+    /// (default 1500, clamped 200..=10000).
     #[serde(default)]
     pub hold_ms: Option<u64>,
     /// How long to keep repeating `keys` after the reboot trigger (default
@@ -657,10 +655,10 @@ pub struct DutNodeArgs {
     pub dut_id: String,
     /// Action: `describe` | `run`.
     pub action: String,
-    /// Compound recipe name when `action == "run"`: `reboot` | `reboot_into_loader` | `reboot_into_maskrom`.
+    /// Compound recipe name when `action == "run"`: `reboot` | `reboot_into_download`.
     #[serde(default)]
     pub recipe: Option<String>,
-    /// Hold duration in ms for loader/maskrom recipes (default 1500, clamped 200..=10000).
+    /// Hold duration in ms for download recipes (default 1500, clamped 200..=10000).
     #[serde(default)]
     pub hold_ms: Option<u64>,
     /// Off duration in ms for power-cycle reboot recipes (default 1500, clamped 200..=10000).
@@ -1182,18 +1180,30 @@ impl McpServerCore {
     ) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
         self.authorize_read(principal, dut_id)?;
         let streams = self.state.media_streams(dut_id);
+        let captures = self
+            .state
+            .dut_info(dut_id)
+            .map_or_default(|info| info.captures);
         let status = if streams.is_empty() {
             match self.state.has_media_binding(dut_id) {
                 Some(true) => "bound_not_started",
                 Some(false) => "not_bound",
-                None => return Ok(Json(serde_json::json!({ "streams": streams }))),
+                None => {
+                    let mut body = serde_json::json!({ "streams": streams });
+                    if !captures.is_empty() {
+                        body["captures"] = serde_json::json!(captures);
+                    }
+                    return Ok(Json(body));
+                }
             }
         } else {
             "streaming"
         };
-        Ok(Json(
-            serde_json::json!({ "streams": streams, "status": status }),
-        ))
+        let mut body = serde_json::json!({ "streams": streams, "status": status });
+        if !captures.is_empty() {
+            body["captures"] = serde_json::json!(captures);
+        }
+        Ok(Json(body))
     }
 
     /// Authorize DUT-scoped log and artifact reads.
@@ -1962,11 +1972,17 @@ impl McpServerCore {
             })
             .map(|d| {
                 let mut value = serde_json::to_value(&d).unwrap_or(serde_json::Value::Null);
-                if let Some(info) = self.state.dut_info(&d.dut_id)
-                    && let Some(relay) = info.relay
-                {
-                    value["relayCapabilities"] = serde_json::json!(relay.capabilities);
-                    value["relayChannels"] = serde_json::json!(relay.channels);
+                if let Some(info) = self.state.dut_info(&d.dut_id) {
+                    if let Some(relay) = info.relay {
+                        value["relayCapabilities"] = serde_json::json!(relay.capabilities);
+                        value["relayChannels"] = serde_json::json!(relay.channels);
+                        if !relay.keys.is_empty() {
+                            value["relayKeys"] = serde_json::json!(relay.keys);
+                        }
+                    }
+                    if !info.captures.is_empty() {
+                        value["captures"] = serde_json::json!(info.captures);
+                    }
                 }
                 let control_status = self.state.dut_control_status(&d.dut_id).ok();
                 let (dut_state, next_action_hint) =
@@ -1984,7 +2000,7 @@ impl McpServerCore {
     }
 
     #[tool(
-        description = "获取单个 DUT 的完整只读状态（合并原 dut_info/dut_control_status/heartbeat_get/relay_status）：返回机读 dutState 与 nextActionHint、串口与会话、已配置继电器板卡与各功能通道（power/reset/recovery/maskrom/powerKey）、继电器通道实时状态、烧录模式能力、控制租约与心跳状态。"
+        description = "获取单个 DUT 的完整只读状态（合并原 dut_info/dut_control_status/heartbeat_get/relay_status）：返回机读 dutState 与 nextActionHint、串口与会话、已配置继电器板卡与各功能通道/自定义按键及描述（power/reset/powerKey/download/keys）、采集设备及描述（captures）、继电器通道实时状态、烧录模式能力、控制租约与心跳状态。"
     )]
     async fn dut_status(
         &self,
@@ -2007,29 +2023,24 @@ impl McpServerCore {
             .relay
             .as_ref()
             .is_some_and(|relay| relay.channels.power.is_some() || relay.power_outlet.is_some());
-        let has_maskrom = info
+        let has_download = info
             .relay
             .as_ref()
-            .is_some_and(|relay| relay.channels.maskrom.is_some());
-        let has_recovery = info
-            .relay
-            .as_ref()
-            .is_some_and(|relay| relay.channels.recovery.is_some());
+            .is_some_and(|relay| relay.channels.download.is_some());
         let has_adb = info
             .adb_serial
             .as_deref()
             .is_some_and(|serial| !serial.trim().is_empty());
         let can_trigger_reboot = has_reset || has_power;
-        let can_enter_maskrom = has_maskrom && can_trigger_reboot;
-        let can_enter_loader_hw = has_recovery && can_trigger_reboot;
+        let can_enter_download = has_download && can_trigger_reboot;
         let can_enter_loader_serial = session_id.is_some();
         let recommended_loader_flow = match (
-            can_enter_loader_hw,
+            can_enter_download,
             has_adb,
             can_enter_loader_serial,
             has_reset,
         ) {
-            (true, _, _, _) => "hardware_recovery_relay",
+            (true, _, _, _) => "hardware_download_relay",
             (false, true, _, _) => "adb_exec_reboot_loader_or_serial_exec",
             (false, false, true, true) => "serial_exec_with_trigger_reset_or_reboot_loader",
             (false, false, true, false) => "serial_exec_reboot_loader",
@@ -2121,8 +2132,7 @@ impl McpServerCore {
         payload["relayChannelStates"] =
             channel_states.map_or(serde_json::Value::Null, serde_json::Value::Array);
         payload["bootModes"] = serde_json::json!({
-            "canEnterMaskrom": can_enter_maskrom,
-            "canEnterLoaderByHardware": can_enter_loader_hw,
+            "canEnterDownload": can_enter_download,
             "canEnterLoaderByAdb": has_adb,
             "canEnterLoaderBySerial": can_enter_loader_serial,
             "recommendedLoaderFlow": recommended_loader_flow,
@@ -3678,7 +3688,7 @@ impl McpServerCore {
 
     #[tool(
         name = "dut_control",
-        description = "统一原子硬件控制、多 Agent 租约仲裁与受控烧录（仅用户配置监听器开放，参数 camelCase）：action 支持 power_on | power_off | power_cycle | reset | power_key_short | power_key_long | enter_maskrom | enter_loader | relay_test | flash_list | flash_update | flash_reboot | acquire_lease | renew_lease | release_lease。多 Agent 并发时自动 FIFO 排队（waitMs 默认 5000ms），跨步独占可先 acquire_lease 再传 leaseId；无法获取使用权时默认向桌面发人工干预提醒并附带具体原因（notifyOnBlocked=false 可静默）。"
+        description = "统一原子硬件控制、多 Agent 租约仲裁与受控烧录（仅用户配置监听器开放，参数 camelCase）：action 支持 power_on | power_off | power_cycle | reset | power_key_short | power_key_long | enter_download | custom_key | relay_test | flash_list | flash_update | flash_reboot | acquire_lease | renew_lease | release_lease。其中 custom_key 需传 keyId（见 dut_status.relay.keys）。多 Agent 并发时自动 FIFO 排队（waitMs 默认 5000ms），跨步独占可先 acquire_lease 再传 leaseId；无法获取使用权时默认向桌面发人工干预提醒并附带具体原因（notifyOnBlocked=false 可静默）。"
     )]
     async fn dut_control(
         &self,
@@ -3853,12 +3863,12 @@ impl McpServerCore {
                 DutAction::Power
             }
             "reset" => DutAction::Reset,
-            "enter_maskrom" | "enter_loader" | "relay_test" => DutAction::Relay,
+            "enter_download" | "custom_key" | "relay_test" => DutAction::Relay,
             "flash_list" => DutAction::Read,
             "flash_update" | "flash_reboot" => DutAction::Flash,
             _ => {
                 return Err(rmcp::ErrorData::invalid_params(
-                    "action must be one of: power_on, power_off, power_cycle, reset, power_key_short, power_key_long, enter_maskrom, enter_loader, relay_test, flash_list, flash_update, flash_reboot, acquire_lease, renew_lease, release_lease",
+                    "action must be one of: power_on, power_off, power_cycle, reset, power_key_short, power_key_long, enter_download, custom_key, relay_test, flash_list, flash_update, flash_reboot, acquire_lease, renew_lease, release_lease",
                     Some(serde_json::json!({ "code": "INVALID_ACTION" })),
                 ));
             }
@@ -3916,6 +3926,7 @@ impl McpServerCore {
         let hold_ms = args.hold_ms.unwrap_or(1_500).clamp(200, 10_000);
         let off_ms = args.off_ms.unwrap_or(1_500).clamp(200, 10_000);
         let channel = args.channel;
+        let key_id = args.key_id.clone();
         let file_id = args.file_id.clone();
         let preset_id = args.preset_id.clone();
         let had_explicit_lease = args
@@ -3960,17 +3971,20 @@ impl McpServerCore {
                     state.control_power_key(&dut_id, true, &tok.token, identity)?;
                     Ok(serde_json::json!({ "ok": true, "dutId": dut_id, "action": action, "waitedMs": waited_ms }))
                 }
-                "enter_maskrom" => {
+                "enter_download" => {
                     let args_json = serde_json::json!({ "holdMs": hold_ms }).to_string();
-                    let tok = state.approval_issue(&dut_id, "control.enter_maskrom", &args_json);
-                    state.control_enter_maskrom(&dut_id, hold_ms, &tok.token, identity)?;
+                    let tok = state.approval_issue(&dut_id, "control.enter_download", &args_json);
+                    state.control_enter_download(&dut_id, hold_ms, &tok.token, identity)?;
                     Ok(serde_json::json!({ "ok": true, "dutId": dut_id, "action": action, "holdMs": hold_ms, "waitedMs": waited_ms }))
                 }
-                "enter_loader" => {
-                    let args_json = serde_json::json!({ "holdMs": hold_ms }).to_string();
-                    let tok = state.approval_issue(&dut_id, "control.enter_loader", &args_json);
-                    state.control_enter_loader(&dut_id, hold_ms, &tok.token, identity)?;
-                    Ok(serde_json::json!({ "ok": true, "dutId": dut_id, "action": action, "holdMs": hold_ms, "waitedMs": waited_ms }))
+                "custom_key" => {
+                    let Some(key_id) = key_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                        return Err("keyId is required for action=custom_key".into());
+                    };
+                    let args_json = serde_json::json!({ "keyId": key_id, "holdMs": hold_ms }).to_string();
+                    let tok = state.approval_issue(&dut_id, "control.custom_key", &args_json);
+                    state.control_custom_key(&dut_id, key_id, hold_ms, &tok.token, identity)?;
+                    Ok(serde_json::json!({ "ok": true, "dutId": dut_id, "action": action, "keyId": key_id, "holdMs": hold_ms, "waitedMs": waited_ms }))
                 }
                 "relay_test" => {
                     let Some(ch) = channel.filter(|ch| *ch > 0) else {
@@ -4092,6 +4106,7 @@ impl McpServerCore {
                     }
                     let out = outcome?;
                     let ok = out.exit_code == Some(0);
+                    let lease_released = protected && had_explicit_lease;
                     Ok(serde_json::json!({
                         "ok": ok,
                         "dutId": dut_id,
@@ -4103,11 +4118,13 @@ impl McpServerCore {
                         "stdout": out.stdout,
                         "stderr": out.stderr,
                         "waitedMs": waited_ms,
-                        "leaseReleasedAfterProtected": protected && had_explicit_lease,
-                        "nextActionHint": if ok {
-                            "Call dut_control(action=\"flash_reboot\") to boot the flashed image, verify startup via serial_read / adb_exec, then release_lease."
-                        } else {
+                        "leaseReleasedAfterProtected": lease_released,
+                        "nextActionHint": if !ok {
                             "Inspect stdout/stderr and dut_control(action=\"flash_list\") before retrying; do not leave the DUT in Loader unattended."
+                        } else if lease_released {
+                            "The exclusive lease was released when protected flash ended, and flashers such as upgrade_tool typically reboot the board automatically. Check serial_read or dut_control(action=\"flash_list\") first; only acquire a new lease and call flash_reboot if the board is still in Loader."
+                        } else {
+                            "Check serial_read or dut_control(action=\"flash_list\") first; if the board is still in Loader, call dut_control(action=\"flash_reboot\"), verify startup via serial_read / adb_exec, then release_lease."
                         },
                     }))
                 }
@@ -4184,8 +4201,11 @@ impl McpServerCore {
                     args.notify_on_blocked,
                 )
             })?;
-        let (identity, _lease_guard, waited_ms) = self
-            .acquire_or_use_lease(
+        let is_read_only = matches!(args.op.as_str(), "logcat" | "pull");
+        let (identity, _lease_guard, waited_ms) = if is_read_only {
+            (WriteIdentity::agent(None, None), None, 0)
+        } else {
+            self.acquire_or_use_lease(
                 &principal.0,
                 &args.dut_id,
                 &action_label,
@@ -4194,7 +4214,8 @@ impl McpServerCore {
                 args.wait_ms,
                 args.notify_on_blocked,
             )
-            .await?;
+            .await?
+        };
         let timeout_ms = args.timeout_ms.unwrap_or(15_000).clamp(500, 30_000);
         let state = self.state.clone();
         let dut_id = args.dut_id.clone();
@@ -4245,7 +4266,7 @@ impl McpServerCore {
 
     #[tool(
         name = "serial_exec",
-        description = "向 DUT 串口发指令、发送经白名单校验的逻辑键（keys：ctrl+a..ctrl+z、enter/tab/space/esc/方向键，或任意单个可打印 ASCII 字符如 s / 2——不同 SoC 进入烧录模式的按键不同）、生成日志分段标记（markLabel），或「重启 + 不断发键」拦截启动窗口：reboot 指定重启方式（soft=串口敲 rebootCommand，默认 reboot；reset=继电器复位，等同 triggerReset；powerCycle=电源重启 offMs；recovery / maskrom=吸合对应继电器通道过复位，进入 Loader / MaskROM），keys 在重启触发后立即发出并每 100ms 重发，直到 waitFor 命中或 keysRepeatMs 用完（默认 3000ms）——用于打断 bootdelay=0 的 autoboot；随后 send + thenSend + expect / expectRegex / settleMs。waitFor/expect 只匹配设备输出，流里 `[TX] ` 开头的是本端写入的回显。返回 rebootTriggered、matchedBy、bytesObserved、stalled、keysRepeated 及超时/停滞时的 screenTail。需 serialWrite 权限；reset 另需 reset 权限，powerCycle 需 power，recovery / maskrom 需 relay。绝不执行宿主机命令。"
+        description = "向 DUT 串口发指令、发送经白名单校验的逻辑键（keys：ctrl+a..ctrl+z、enter/tab/space/esc/方向键，或任意单个可打印 ASCII 字符如 s / 2——不同 SoC 进入烧录模式的按键不同）、生成日志分段标记（markLabel），或「重启 + 不断发键」拦截启动窗口：reboot 指定重启方式（soft=串口敲 rebootCommand，默认 reboot；reset=继电器复位，等同 triggerReset；powerCycle=电源重启 offMs；download=吸合 download 继电器通道过复位进入烧录模式），keys 在重启触发后立即发出并每 100ms 重发，直到 waitFor 命中或 keysRepeatMs 用完（默认 3000ms）——用于打断 bootdelay=0 的 autoboot；随后 send + thenSend + expect / expectRegex / settleMs。waitFor/expect 只匹配设备输出，流里 `[TX] ` 开头的是本端写入的回显。返回 rebootTriggered、matchedBy、bytesObserved、stalled、keysRepeated 及超时/停滞时的 screenTail。需 serialWrite 权限；reset 另需 reset 权限，powerCycle 需 power，download 需 relay。绝不执行宿主机命令。"
     )]
     async fn serial_exec(
         &self,
@@ -4569,9 +4590,9 @@ impl McpServerCore {
                 .map_err(|e| state_err(&e))?;
                 reboot_triggered = Some("powerCycle");
             }
-            Some(trigger @ (RebootTrigger::Recovery | RebootTrigger::Maskrom)) => {
-                // Same relay sequence `dut_control(enter_loader / enter_maskrom)`
-                // runs: the boot-strap channel is held through a reset and
+            Some(trigger @ RebootTrigger::Download) => {
+                // Same relay sequence `dut_control(enter_download)` runs:
+                // the download strap channel is held through a reset and
                 // released afterwards, so the board never stays latched.
                 let state = self.state.clone();
                 let dut_id = args.dut_id.clone();
@@ -4579,14 +4600,8 @@ impl McpServerCore {
                 let hold_ms = args.hold_ms.unwrap_or(1_500).clamp(200, 10_000);
                 tokio::task::spawn_blocking(move || {
                     let args_json = serde_json::json!({ "holdMs": hold_ms }).to_string();
-                    if trigger == RebootTrigger::Recovery {
-                        let tok = state.approval_issue(&dut_id, "control.enter_loader", &args_json);
-                        state.control_enter_loader(&dut_id, hold_ms, &tok.token, id_clone)
-                    } else {
-                        let tok =
-                            state.approval_issue(&dut_id, "control.enter_maskrom", &args_json);
-                        state.control_enter_maskrom(&dut_id, hold_ms, &tok.token, id_clone)
-                    }
+                    let tok = state.approval_issue(&dut_id, "control.enter_download", &args_json);
+                    state.control_enter_download(&dut_id, hold_ms, &tok.token, id_clone)
                 })
                 .await
                 .map_err(|_| state_err("Boot-strap worker failed"))?
@@ -4848,7 +4863,7 @@ impl McpServerCore {
 
     #[tool(
         name = "dut_node",
-        description = "Inspect a DUT's aggregated hardware topology (UART, relay channels, ADB, capture, OpenOCD probe, HID) or run a declarative compound board recipe (reboot, reboot_into_loader, reboot_into_maskrom) by stable dutId without manually tracking COM ports or relay channels."
+        description = "Inspect a DUT's aggregated hardware topology (UART, relay channels/keys with descriptions, ADB, capture devices with descriptions, OpenOCD probe, HID) or run a declarative compound board recipe (reboot, reboot_into_download) by stable dutId without manually tracking COM ports or relay channels."
     )]
     async fn dut_node(
         &self,
@@ -4871,7 +4886,7 @@ impl McpServerCore {
                 let raw_recipe = args.recipe.as_deref().unwrap_or_default();
                 let Some(recipe) = duthub_core::node::NodeRecipe::parse(raw_recipe) else {
                     return Err(rmcp::ErrorData::invalid_params(
-                        "recipe must be one of: reboot, reboot_into_loader, reboot_into_maskrom",
+                        "recipe must be one of: reboot, reboot_into_download",
                         Some(serde_json::json!({ "code": "INVALID_RECIPE" })),
                     ));
                 };
@@ -5030,8 +5045,11 @@ impl McpServerCore {
                     args.notify_on_blocked,
                 )
             })?;
-        let (identity, _lease_guard, waited_ms) = self
-            .acquire_or_use_lease(
+        let is_read_only = matches!(args.op.as_str(), "logcat" | "pull");
+        let (identity, _lease_guard, waited_ms) = if is_read_only {
+            (WriteIdentity::agent(None, None), None, 0)
+        } else {
+            self.acquire_or_use_lease(
                 &principal.0,
                 &args.dut_id,
                 &action_label,
@@ -5040,7 +5058,8 @@ impl McpServerCore {
                 args.wait_ms,
                 args.notify_on_blocked,
             )
-            .await?;
+            .await?
+        };
         let state = self.state.clone();
         let dut_id = args.dut_id.clone();
         let op_owned = op.to_owned();
@@ -5122,8 +5141,11 @@ impl McpServerCore {
                     args.notify_on_blocked,
                 )
             })?;
-        let (identity, _lease_guard, waited_ms) = self
-            .acquire_or_use_lease(
+        let is_read_only = matches!(args.op.as_str(), "logcat" | "pull");
+        let (identity, _lease_guard, waited_ms) = if is_read_only {
+            (WriteIdentity::agent(None, None), None, 0)
+        } else {
+            self.acquire_or_use_lease(
                 &principal.0,
                 &args.dut_id,
                 &action_label,
@@ -5132,7 +5154,8 @@ impl McpServerCore {
                 args.wait_ms,
                 args.notify_on_blocked,
             )
-            .await?;
+            .await?
+        };
         let state = self.state.clone();
         let dut_id = args.dut_id.clone();
         let op_owned = op.to_owned();
@@ -5609,10 +5632,18 @@ impl ServerHandler for McpServerCore {
     ) -> Result<rmcp::model::ListResourcesResult, rmcp::ErrorData> {
         let principal = self.resolve_principal(&context)?;
         self.authorize_any_read(&principal)?;
-        let mut resources = vec![
-            rmcp::model::Resource::new(crate::skill::ENTRY_URI, "duthub")
-                .with_mime_type("text/markdown"),
-        ];
+        let mut resources: Vec<rmcp::model::Resource> =
+            crate::skill::published_files(self.listener_endpoint, self.state.locale())
+                .into_iter()
+                .map(|(uri, _)| {
+                    let name = if uri == crate::skill::ENTRY_URI {
+                        "duthub".to_owned()
+                    } else {
+                        uri.strip_prefix("skill://").unwrap_or(&uri).to_owned()
+                    };
+                    rmcp::model::Resource::new(uri, name).with_mime_type("text/markdown")
+                })
+                .collect();
         for dut in self.authorized_duts(&principal) {
             resources.push(
                 rmcp::model::Resource::new(
@@ -5969,12 +6000,14 @@ impl ServerHandler for McpServerCore {
             rmcp::model::Prompt::new(
                 "enter_flash_mode",
                 Some(
-                    "Guide the Agent to inspect relay bindings and put a DUT into Loader/MaskROM mode in one shot.",
+                    "Guide the Agent to inspect relay bindings and put a DUT into Download/Loader mode in one shot.",
                 ),
                 Some(vec![
                     dut_arg.clone(),
                     rmcp::model::PromptArgument::new("mode")
-                        .with_description("Target flash mode: loader | maskrom (default: loader)")
+                        .with_description(
+                            "Target flash mode: download | loader (default: download)",
+                        )
                         .with_required(false),
                 ]),
             ),
@@ -6025,9 +6058,8 @@ impl ServerHandler for McpServerCore {
 1. Preflight: call `dut_list` if `dutId` is unknown, then `dut_status` `{{\"dutId\":\"{dut}\"}}` to inspect `dutState`, `capabilities.flash`, `bootModes`, `flashPresets`, and `transfer`.\n\
 2. Stage image: call `dut_files` `{{\"dutId\":\"{dut}\",\"category\":\"image\"}}`. If the target `.img`/`.bin` is not present, upload it using `dut_status.transfer` (requires `flash` grant): single-command `curl -T <local.img> <putUrl> -H 'Authorization: Bearer <TOKEN>' -H 'X-Content-SHA256: <sha256>'` OR resumable tus 1.0.0 `ztus upload <local.img> <tusEndpoint> --header 'Authorization: Bearer <TOKEN>' --checksum sha256`, then re-check `dut_files(category=\"image\")`.\n\
 3. Acquire exclusive lease: call `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"acquire_lease\",\"sessionName\":\"flash-{mode}\",\"waitMs\":15000}}` and save `leaseId`.\n\
-4. Enter Loader/MaskROM per `bootModes`:\n\
-   - If target is `maskrom` and `bootModes.canEnterMaskrom == true`: `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"enter_maskrom\",\"leaseId\":\"<leaseId>\"}}`.\n\
-   - If target is `loader` and `bootModes.canEnterLoaderByHardware == true`: `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"enter_loader\",\"leaseId\":\"<leaseId>\"}}`.\n\
+4. Enter Download/Loader per `bootModes`:\n\
+   - If `bootModes.canEnterDownload == true`: `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"enter_download\",\"leaseId\":\"<leaseId>\"}}`.\n\
    - If `bootModes.canEnterLoaderByAdb == true` AND `adb_list_devices` lists this DUT's serial as `device`: `adb_exec` `{{\"dutId\":\"{dut}\",\"op\":\"reboot_loader\",\"leaseId\":\"<leaseId>\"}}`. `canEnterLoaderByAdb` only reflects configuration; an unlisted or `unauthorized` device must not be tried.\n\
    - Otherwise via serial (the board's U-Boot counts down in zero seconds, so the key must already be pressed when the banner appears): `serial_exec` `{{\"dutId\":\"{dut}\",\"triggerReset\":true,\"keys\":[\"ctrl+c\"],\"waitFor\":\"=>\",\"thenSend\":\"rockusb 0 mmc 0\\r\",\"expect\":\"rockusb\",\"markLabel\":\"enter-{mode}\",\"leaseId\":\"<leaseId>\",\"timeoutMs\":20000}}`. `keys` is sent the moment the reset returns and repeated every 100 ms until `waitFor` matches; tune `keysRepeatMs` (default 3000) to the board's time to banner. On a running Linux console with a shell prompt, `text: \"reboot loader\\r\"` is enough and needs no reset.\n\
 5. Confirm device in Loader/MaskROM: call `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"flash_list\"}}` and verify `inLoader == true` or `inMaskrom == true`.\n\
@@ -6095,16 +6127,18 @@ Never attempt to access host paths outside duthub's DUT directory or execute Win
         .with_server_info(Implementation::new("duthub", env!("CARGO_PKG_VERSION")))
         .with_instructions(format!(
             "duthub MCP for remote Linux & local Agents (all JSON arguments use camelCase: dutId, sinceSeq, markLabel, triggerReset, fileId, remotePath). Do NOT assume local filesystem access to the Windows host — read all logs, screenshots, recordings, and DUT files strictly via MCP Tools or duthub:// Resources.\n\
+SKILL & REFERENCES: If no local duthub skill is installed, call `skill_export` or read MCP resources `skill://duthub/SKILL.md`, `skill://duthub/references/tools-and-errors.md`, and `skill://duthub/references/recipes.md` for full workflows and error recovery.\n\
 QUICK RECIPES (one-shot, zero guessing):\n\
 1. Discover & inspect: `dut_list` -> `dut_status` {{\"dutId\":\"<id>\"}} (check `dutState`, `capabilities`, `flashPresets`, `transfer`, `logsExport`, `relay.channels`, `adbSerial`, `bootModes.recommendedLoaderFlow`).\n\
 2. Live/archived serial, bulk logs & screenshots (Tools OR Resources; ANSI highlight codes stripped automatically):\n\
    - Live tail: resource `duthub://dut/{{dutId}}/serial/tail` OR `serial_read` {{\"dutId\":\"<id>\",\"tail\":100}} (track `sessionEpoch` to detect restarts).\n\
    - Bulk logs: `log_export` {{\"dutId\":\"<id>\"}} (inline if <=256 KiB, or single HTTP GET on `downloadUrl`/`gzipDownloadUrl` with SHA-256); per-segment pagination via `log_segments` + `log_segment_read`. Always save Agent-side downloaded logs and transfer logs under `.duthub/logs/<dutId>/` in your workspace (never repo root or `/tmp`).\n\
    - Screenshot/Recording: `media_streams` {{\"dutId\":\"<id>\",\"op\":{{\"kind\":\"snapshot\"}}}} (read returned PNG via `artifact.resourceUri`) or `recordStart`/`recordStop`.\n\
+   - Streaming file download: fetch staged images, recordings, screenshots, or any `dut_files` entry via HTTP `GET /dut/{{dutId}}/files/{{fileId}}` (Bearer, supports single-range `Range`, returns `X-Content-SHA256`, percent-encode non-ASCII segments).\n\
    - Workspace virtual `/` files: treat `workDir` strictly as root `/`; call `workspace_list` (`{{\"path\":\"/\"}}`), `workspace_read_text` (`{{\"path\":\"/...\"}}`), or HTTP `GET /workspace/files/<path>` (Bearer). Dot-entries and out-of-root paths are forbidden.\n\
 3. Upload images, control board, ADB debug & flash (user-configured listeners with matching DUT grants):\n\
    - Image upload (requires `flash` grant): stream `.img`/`.bin`/`.iso` via `PUT /dut/{{dutId}}/image/{{filename}}` (`curl -T`, optional `X-Content-SHA256`) or resumable high-speed tus 1.0.0 `/dut/{{dutId}}/transfer` (`ztus` / `curl`), then verify via `dut_files` {{\"dutId\":\"<id>\",\"category\":\"image\"}}. Uploading a different filename is allowed concurrently while flashing; uploading the same `activeFlashFile` returns `409 FILE_IN_USE`.\n\
-   - Hardware control: `dut_control` {{\"dutId\":\"<id>\",\"action\":\"reset\"|\"power_cycle\"|\"enter_maskrom\"|\"enter_loader\"|\"flash_list\"|\"flash_update\"|\"flash_reboot\"}}.\n\
+   - Hardware control: `dut_control` {{\"dutId\":\"<id>\",\"action\":\"reset\"|\"power_cycle\"|\"enter_download\"|\"custom_key\"|\"flash_list\"|\"flash_update\"|\"flash_reboot\"}} (see `dut_status.relay.keys` for custom key IDs and descriptions).\n\
    - Multi-Agent arbitration: concurrent calls auto-queue in FIFO order (`waitMs`, default 5000ms). For multi-step atomic flows (enter Loader -> flash -> boot), acquire a session lease via `dut_control` {{\"dutId\":\"<id>\",\"action\":\"acquire_lease\",\"sessionName\":\"...\",\"waitMs\":15000}}, pass `leaseId` to each step, and finish with `release_lease`. If access cannot be acquired (manual takeover, GUI holding control, another Agent busy, protected flash, or missing grant), duthub automatically raises a desktop human-intervention alert explaining why and returns `humanNotified`/`reason`/`holder` in error data (set `notifyOnBlocked: false` to probe silently).\n\
    - Only `reset` wired: `serial_exec` {{\"dutId\":\"<id>\",\"triggerReset\":true,\"waitFor\":\"Hit any key\",\"send\":\"\\r\",\"thenSend\":\"rockusb 0 mmc 0\\r\",\"timeoutMs\":15000}} or Linux `{{\"dutId\":\"<id>\",\"text\":\"reboot loader\\r\"}}`.\n\
    - ADB debugging: `adb_exec` {{\"dutId\":\"<id>\",\"op\":\"shell\"|\"reboot\"|\"reboot_loader\"|\"logcat\"|\"push\"|\"pull\"}} (`push`/`pull` strictly fenced inside the DUT folder).\n\
@@ -6505,6 +6539,34 @@ mod scope_tests {
         assert!(summary.contains("lines=2"), "{summary}");
         assert!(summary.contains("content_bytes=11"), "{summary}");
         assert!(!summary.contains("secret"), "{summary}");
+    }
+
+    /// Server instructions advertise MCP skill discovery and streaming file downloads.
+    #[test]
+    fn initialize_instructions_advertise_skill_and_file_download() {
+        let state = Arc::new(SnapshotState::empty());
+        let server = McpServerCore::new(state, None);
+        let instructions = server
+            .get_info()
+            .instructions
+            .expect("instructions must be present");
+        assert!(instructions.contains("skill_export"), "{instructions}");
+        assert!(
+            instructions.contains("skill://duthub/SKILL.md"),
+            "{instructions}"
+        );
+        assert!(
+            instructions.contains("skill://duthub/references/tools-and-errors.md"),
+            "{instructions}"
+        );
+        assert!(
+            instructions.contains("skill://duthub/references/recipes.md"),
+            "{instructions}"
+        );
+        assert!(
+            instructions.contains("GET /dut/{dutId}/files/{fileId}"),
+            "{instructions}"
+        );
     }
 }
 

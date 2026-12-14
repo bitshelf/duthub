@@ -240,8 +240,12 @@ impl DaemonCore {
     ) -> Result<String, String> {
         let dut = self.find_dut(dut_id)?;
         let src = Self::parse_dut_media_source(&dut, source)?;
-        let mut mgr = lock_unpoisoned(self.media());
-        mgr.acquire_monitor(client_id, &dut, src)
+        let (result, teardown) = {
+            let mut mgr = lock_unpoisoned(self.media());
+            mgr.acquire_monitor(client_id, &dut, src)
+        };
+        drop(teardown);
+        result
     }
 
     /// Release monitor demand and/or force-stop a DUT capture stream.
@@ -254,12 +258,15 @@ impl DaemonCore {
     ) -> Result<(), String> {
         let dut = self.find_dut(dut_id)?;
         let src = Self::parse_dut_media_source(&dut, source)?;
-        let mut mgr = lock_unpoisoned(self.media());
-        if force {
-            mgr.stop_capture(dut_id, src);
-        } else {
-            mgr.release_monitor(client_id, dut_id, src);
-        }
+        let teardown = {
+            let mut mgr = lock_unpoisoned(self.media());
+            if force {
+                mgr.stop_capture(dut_id, src)
+            } else {
+                mgr.release_monitor(client_id, dut_id, src)
+            }
+        };
+        drop(teardown);
         Ok(())
     }
 
@@ -279,10 +286,12 @@ impl DaemonCore {
     ) -> Result<Option<(u64, u32, u32, String)>, String> {
         let dut = self.find_dut(dut_id)?;
         let src = Self::parse_dut_media_source(&dut, source)?;
-        let frame = {
+        let (result, teardown) = {
             let mut mgr = lock_unpoisoned(self.media());
-            mgr.latest_frame(client_id, &dut, src, after_seq)?
+            mgr.latest_frame(client_id, &dut, src, after_seq)
         };
+        drop(teardown);
+        let frame = result?;
         Ok(frame.map(|f| (f.seq, f.width, f.height, BASE64.encode(&f.jpeg_bytes))))
     }
 
@@ -307,7 +316,9 @@ impl DaemonCore {
     pub fn media_record_stop(&self, dut_id: &str, source: Option<&str>) -> Result<(), String> {
         let dut = self.find_dut(dut_id)?;
         let src = Self::parse_dut_media_source(&dut, source)?;
-        lock_unpoisoned(self.media()).stop_recording_manual(dut_id, src)
+        let teardown = { lock_unpoisoned(self.media()).stop_recording_manual(dut_id, src) };
+        drop(teardown);
+        Ok(())
     }
 
     /// Launch external `ffplay` preview on the daemon host for `(dut_id, source)`.
@@ -662,6 +673,15 @@ impl DaemonCore {
         let saved = self.config().settings();
         self.apply_settings_side_effects(&saved);
         self.emit_config_changed(ConfigKind::Settings, revisions);
+        if !saved
+            .agent_access
+            .agents
+            .iter()
+            .any(|cred| saved.agent_access.is_generic_credential(cred))
+        {
+            let _ = self.ensure_global_mcp_credential();
+            return Ok(self.config().revisions());
+        }
         Ok(revisions)
     }
 

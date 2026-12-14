@@ -22,9 +22,21 @@ pub struct DutInfo {
     pub serial: SerialBindInfo,
     pub adb_serial: Option<String>,
     pub relay: Option<RelayBrief>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captures: Vec<CaptureBrief>,
     pub mcp_label: Option<String>,
     /// Number of lines received in the current session, if connected.
     pub session_lines: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureBrief {
+    pub key: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub has_video: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
@@ -43,11 +55,9 @@ pub struct RelayChannelsBrief {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recovery: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub maskrom: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power_key: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download: Option<u8>,
 }
 
 impl RelayChannelsBrief {
@@ -61,17 +71,25 @@ impl RelayChannelsBrief {
         if self.reset.is_some() {
             caps.push("reset".into());
         }
-        if self.recovery.is_some() {
-            caps.push("recovery".into());
-        }
-        if self.maskrom.is_some() {
-            caps.push("maskrom".into());
-        }
         if self.power_key.is_some() {
             caps.push("power_key".into());
         }
+        if self.download.is_some() {
+            caps.push("download".into());
+        }
         caps
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayKeyBrief {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub channel: u8,
+    pub builtin: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
@@ -90,6 +108,8 @@ pub struct RelayBrief {
     pub power_outlet: Option<u16>,
     #[serde(default)]
     pub channels: RelayChannelsBrief,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<RelayKeyBrief>,
     #[serde(default)]
     pub capabilities: Vec<String>,
 }
@@ -487,26 +507,27 @@ pub trait McpState: Send + Sync + 'static {
         Err("control.power_cycle is unavailable on this state source".into())
     }
 
-    /// Atomic `MaskROM` entry (`maskrom ON → reset/power_cycle → hold → maskrom OFF`).
-    fn control_enter_maskrom(
+    /// Atomic Download entry (`download ON → reset/power_cycle → hold → download OFF`).
+    fn control_enter_download(
         &self,
         _dut_id: &str,
         _hold_ms: u64,
         _approval_token: &str,
         _writer: duthub_core::lease::WriteIdentity,
     ) -> Result<(), String> {
-        Err("control.enter_maskrom is unavailable on this state source".into())
+        Err("control.enter_download is unavailable on this state source".into())
     }
 
-    /// Atomic Loader/Recovery entry (`recovery ON → reset/power_cycle → hold → recovery OFF`).
-    fn control_enter_loader(
+    /// Pulse a user-defined custom relay key (`ON → hold_ms → OFF`).
+    fn control_custom_key(
         &self,
         _dut_id: &str,
+        _key_id: &str,
         _hold_ms: u64,
         _approval_token: &str,
         _writer: duthub_core::lease::WriteIdentity,
     ) -> Result<(), String> {
-        Err("control.enter_loader is unavailable on this state source".into())
+        Err("control.custom_key is unavailable on this state source".into())
     }
 
     /// Query relay channel states without an approval token.

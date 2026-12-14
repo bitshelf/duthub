@@ -10,8 +10,8 @@ use duthub_core::model::{
     HidConfig, McpConfig, OpenOcdConfig, RelayBoard, RelayChannels, RelayConfig, SerialConfig,
 };
 use duthub_core::node::{
-    DutNode, NodeCapability, NodeRecipe, NodeResource, RecipeError, RecipeStep, ResourceConflict,
-    plan_recipe, required_actions, validate_node_resources,
+    DutNode, NodeCapability, NodeRecipe, NodeResource, RecipeError, RecipeStep, RelayRole,
+    ResourceConflict, plan_recipe, required_actions, validate_node_resources,
 };
 
 fn sample_dut(id: &str, port: &str) -> DutConfig {
@@ -60,9 +60,9 @@ fn dut_node_aggregates_all_channels_and_plans_recipes() {
         channels: RelayChannels {
             power: Some(1),
             reset: Some(2),
-            recovery: Some(3),
-            maskrom: Some(4),
-            power_key: None,
+            power_key: Some(3),
+            download: Some(4),
+            ..RelayChannels::default()
         },
     };
     dut.adb = AdbConfig {
@@ -128,7 +128,12 @@ fn dut_node_aggregates_all_channels_and_plans_recipes() {
     assert!(
         resources
             .iter()
-            .any(|r| matches!(r, NodeResource::Capture { source, .. } if source == "hdmi"))
+            .any(|r| matches!(r, NodeResource::Capture { source, description, .. } if source == "hdmi" && !description.is_empty()))
+    );
+    assert!(
+        resources
+            .iter()
+            .any(|r| matches!(r, NodeResource::Relay { role: RelayRole::PowerKey, description, .. } if !description.is_empty()))
     );
     assert!(resources.iter().any(
         |r| matches!(r, NodeResource::OpenOcd { probe_serial, .. } if probe_serial == "DAP-001")
@@ -142,8 +147,7 @@ fn dut_node_aggregates_all_channels_and_plans_recipes() {
     let caps = node.capabilities();
     assert!(caps.contains(&NodeCapability::UartConsole));
     assert!(caps.contains(&NodeCapability::Power));
-    assert!(caps.contains(&NodeCapability::EnterLoader));
-    assert!(caps.contains(&NodeCapability::EnterMaskrom));
+    assert!(caps.contains(&NodeCapability::EnterDownload));
     assert!(caps.contains(&NodeCapability::ProbeDebug));
     assert!(caps.contains(&NodeCapability::HidInject));
 
@@ -151,12 +155,9 @@ fn dut_node_aggregates_all_channels_and_plans_recipes() {
     assert_eq!(reboot_steps, vec![RecipeStep::PowerCycle]);
     assert!(required_actions(&reboot_steps).contains(&DutAction::Power));
 
-    let loader_steps = plan_recipe(&node, NodeRecipe::RebootIntoLoader).unwrap();
-    assert_eq!(loader_steps, vec![RecipeStep::EnterLoader]);
-    assert!(required_actions(&loader_steps).contains(&DutAction::Relay));
-
-    let maskrom_steps = plan_recipe(&node, NodeRecipe::RebootIntoMaskrom).unwrap();
-    assert_eq!(maskrom_steps, vec![RecipeStep::EnterMaskrom]);
+    let download_steps = plan_recipe(&node, NodeRecipe::RebootIntoDownload).unwrap();
+    assert_eq!(download_steps, vec![RecipeStep::EnterDownload]);
+    assert!(required_actions(&download_steps).contains(&DutAction::Relay));
 }
 
 #[test]
@@ -173,7 +174,7 @@ fn missing_relay_returns_unavailable_error() {
     };
     let node = DutNode::new(&file, &file.duts[0]);
     assert!(matches!(
-        plan_recipe(&node, NodeRecipe::RebootIntoLoader),
+        plan_recipe(&node, NodeRecipe::RebootIntoDownload),
         Err(RecipeError::Unavailable { .. })
     ));
 }

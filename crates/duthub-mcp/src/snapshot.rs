@@ -9,8 +9,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::state::{
-    AdbDeviceDto, ApprovalErr, ApprovalIssueResult, DutInfo, DutSummary, LogLineDto, LogReadResult,
-    McpState, ProcessResultDto, RelayBrief, SerialBindInfo,
+    AdbDeviceDto, ApprovalErr, ApprovalIssueResult, CaptureBrief, DutInfo, DutSummary, LogLineDto,
+    LogReadResult, McpState, ProcessResultDto, RelayBrief, SerialBindInfo,
 };
 
 /// Snapshot file written by the desktop application.
@@ -37,6 +37,8 @@ pub struct SnapshotDut {
     pub serial: SerialBindInfo,
     pub adb_serial: Option<String>,
     pub relay: Option<RelayBrief>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captures: Vec<CaptureBrief>,
     pub mcp_label: Option<String>,
     /// Recent log entries retained by the desktop.
     pub lines: Vec<SnapshotLine>,
@@ -113,6 +115,7 @@ impl McpState for SnapshotState {
                 serial: d.serial.clone(),
                 adb_serial: d.adb_serial.clone(),
                 relay: d.relay.clone(),
+                captures: d.captures.clone(),
                 mcp_label: d.mcp_label.clone(),
                 session_lines: Some(d.lines.last().map_or(0, |l| l.seq)),
             })

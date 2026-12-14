@@ -63,7 +63,7 @@ pub fn encode_logical_keys(keys: &[String]) -> Result<Vec<u8>, String> {
 }
 
 /// Strip ANSI escape sequences (colors, highlights, cursor motion, OSC titles)
-/// while preserving raw chunk whitespace and newlines.
+/// while preserving raw chunk whitespace, newlines, and arbitrary UTF-8 boundaries.
 #[must_use]
 pub fn strip_ansi_codes(input: &str) -> String {
     if !input.as_bytes().contains(&0x1b) {
@@ -72,54 +72,71 @@ pub fn strip_ansi_codes(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut cleaned = String::with_capacity(input.len());
     let mut i = 0;
+    let mut plain_start = 0;
     while i < bytes.len() {
-        if bytes[i] == 0x1b {
+        if bytes[i] != 0x1b {
             i += 1;
-            if i >= bytes.len() {
-                break;
-            }
-            match bytes[i] {
-                b'[' => {
-                    // CSI sequence: ESC [ ... <final 0x40..=0x7E>
-                    i += 1;
-                    while i < bytes.len() {
-                        let b = bytes[i];
-                        i += 1;
-                        if (0x40..=0x7e).contains(&b) {
-                            break;
-                        }
-                    }
-                }
-                b']' => {
-                    // OSC sequence: ESC ] ... (BEL | ST)
-                    i += 1;
-                    while i < bytes.len() {
-                        if bytes[i] == 0x07 {
-                            i += 1;
-                            break;
-                        }
-                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                            i += 2;
-                            break;
-                        }
-                        i += 1;
-                    }
-                }
-                _ => {
-                    // Two-byte escape sequence.
-                    i += 1;
-                }
-            }
             continue;
         }
-        // Preserve valid UTF-8 character starting at byte `i`.
-        let rest = &input[i..];
-        if let Some(ch) = rest.chars().next() {
-            cleaned.push(ch);
-            i += ch.len_utf8();
-        } else {
+        // `0x1b` is strictly single-byte ASCII, so `plain_start..i` is always valid UTF-8.
+        cleaned.push_str(&input[plain_start..i]);
+        i += 1;
+        if i >= bytes.len() {
+            plain_start = i;
             break;
         }
+        match bytes[i] {
+            b'[' => {
+                // CSI sequence: ESC [ <param 0x30..=0x3F>* <intermediate 0x20..=0x2F>* <final 0x40..=0x7E>
+                // Abort before non-ASCII or control bytes so UTF-8 text is never split.
+                i += 1;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if (0x40..=0x7e).contains(&b) {
+                        i += 1;
+                        break;
+                    }
+                    if !(0x20..=0x3f).contains(&b) {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b']' => {
+                // OSC sequence: ESC ] ... (BEL | ST), bounded against unterminated sequences.
+                const MAX_OSC_BYTES: usize = 1024;
+                i += 1;
+                let osc_start = i;
+                while i < bytes.len() && i - osc_start < MAX_OSC_BYTES {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    if matches!(bytes[i], b'\r' | b'\n') {
+                        break;
+                    }
+                    i += 1;
+                }
+                while i < bytes.len() && !input.is_char_boundary(i) {
+                    i += 1;
+                }
+            }
+            b if (0x20..=0x7e).contains(&b) => {
+                // Standard 2-byte ASCII escape sequence.
+                i += 1;
+            }
+            _ => {
+                // Lone ESC before a control byte or multi-byte UTF-8 lead byte: drop only ESC.
+            }
+        }
+        plain_start = i;
+    }
+    if plain_start < bytes.len() {
+        cleaned.push_str(&input[plain_start..]);
     }
     cleaned
 }
@@ -246,5 +263,14 @@ mod tests {
         let colored = "\x1b[1;32mconsole:/\x1b[0m $ \x1b]0;title\x07\x1b[Kls\r\n";
         assert_eq!(strip_ansi_codes(colored), "console:/ $ ls\r\n");
         assert_eq!(strip_ansi_codes("plain text "), "plain text ");
+    }
+
+    #[test]
+    fn strip_ansi_codes_never_panics_on_utf8_boundaries() {
+        assert_eq!(strip_ansi_codes("\x1b…"), "…");
+        assert_eq!(strip_ansi_codes("\x1b[32m启动中…\x1b[0m"), "启动中…");
+        assert_eq!(strip_ansi_codes("\x1b[31…text"), "…text");
+        assert_eq!(strip_ansi_codes("\x1b]0;title…\nnext"), "\nnext");
+        assert_eq!(strip_ansi_codes("end\x1b"), "end");
     }
 }

@@ -595,6 +595,7 @@ impl McpState for RuntimeMcpState {
             serial: d.serial.clone(),
             adb_serial: d.adb_serial.clone(),
             relay: d.relay.clone(),
+            captures: d.captures.clone(),
             mcp_label: d.mcp_label.clone(),
             session_lines: d.lines.last().map(|l| l.seq),
         })
@@ -792,7 +793,11 @@ impl McpState for RuntimeMcpState {
         use duthub_core::process::{ProcessRunner, RealProcessRunner, resolve_executable};
 
         let lease = self.device.lease_manager();
-        let _agent_action = Self::begin_agent_action(lease.as_ref())?;
+        let _agent_action = if matches!(op, "logcat" | "pull") {
+            None
+        } else {
+            Self::begin_agent_action(lease.as_ref())?
+        };
         let dut = self
             .dut_info(dut_id)
             .ok_or_else(|| "DUT not found".to_string())?;
@@ -961,7 +966,7 @@ impl McpState for RuntimeMcpState {
         )
     }
 
-    fn control_enter_maskrom(
+    fn control_enter_download(
         &self,
         dut_id: &str,
         hold_ms: u64,
@@ -970,22 +975,26 @@ impl McpState for RuntimeMcpState {
     ) -> Result<(), String> {
         self.control_execute(
             dut_id,
-            ControlAction::EnterMaskrom { hold_ms },
+            ControlAction::EnterDownload { hold_ms },
             approval_token,
             &writer,
         )
     }
 
-    fn control_enter_loader(
+    fn control_custom_key(
         &self,
         dut_id: &str,
+        key_id: &str,
         hold_ms: u64,
         approval_token: &str,
         writer: WriteIdentity,
     ) -> Result<(), String> {
         self.control_execute(
             dut_id,
-            ControlAction::EnterLoader { hold_ms },
+            ControlAction::CustomKey {
+                key_id: key_id.to_owned(),
+                hold_ms,
+            },
             approval_token,
             &writer,
         )
@@ -1245,15 +1254,10 @@ impl McpState for RuntimeMcpState {
                     let tok = self.approval_issue(dut_id, "control.reset", "{}");
                     self.control_reset(dut_id, &tok.token, writer.clone())?;
                 }
-                RecipeStep::EnterLoader => {
+                RecipeStep::EnterDownload => {
                     let args_json = serde_json::json!({ "holdMs": hold_ms }).to_string();
-                    let tok = self.approval_issue(dut_id, "control.enter_loader", &args_json);
-                    self.control_enter_loader(dut_id, hold_ms, &tok.token, writer.clone())?;
-                }
-                RecipeStep::EnterMaskrom => {
-                    let args_json = serde_json::json!({ "holdMs": hold_ms }).to_string();
-                    let tok = self.approval_issue(dut_id, "control.enter_maskrom", &args_json);
-                    self.control_enter_maskrom(dut_id, hold_ms, &tok.token, writer.clone())?;
+                    let tok = self.approval_issue(dut_id, "control.enter_download", &args_json);
+                    self.control_enter_download(dut_id, hold_ms, &tok.token, writer.clone())?;
                 }
                 _ => return Err("unsupported recipe step".into()),
             }

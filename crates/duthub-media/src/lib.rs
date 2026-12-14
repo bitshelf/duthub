@@ -20,6 +20,7 @@ pub use device_watch::{
     WatchedMedia, WatchedUsb,
 };
 pub use manager::{
-    MediaManager, MediaOpQueueHandle, MediaStreamStatus, parse_source, validate_bindings,
+    MediaManager, MediaOpQueueHandle, MediaStreamStatus, MediaTeardown, parse_source,
+    validate_bindings,
 };
 pub use preview_sampler::{PreviewFrame, PreviewFrameSampler};

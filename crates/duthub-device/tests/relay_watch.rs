@@ -728,9 +728,8 @@ fn dut_with_serial_relay(id: &str) -> DutConfig {
             channels: RelayChannels {
                 power: Some(4),
                 reset: Some(1),
-                recovery: None,
-                maskrom: None,
                 power_key: Some(2),
+                ..RelayChannels::default()
             },
         },
         mcp: McpConfig::StreamableHttp {
