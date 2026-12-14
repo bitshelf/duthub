@@ -249,10 +249,17 @@ pub struct SerialSettings {
     pub paste_on_right_click: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub copy_on_select: bool,
-    /// Terminal scrollback buffer size in rows (`None` = 1000; clamped to the desktop render cap).
+    /// Terminal scrollback buffer size in rows (`None` = [`DEFAULT_SCROLLBACK_ROWS`], allocated lazily on demand).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scrollback_rows: Option<u32>,
 }
+
+/// Default terminal scrollback buffer size in rows (allocated lazily on demand).
+pub const DEFAULT_SCROLLBACK_ROWS: u32 = 500_000;
+/// Minimum configurable terminal scrollback buffer size in rows.
+pub const MIN_SCROLLBACK_ROWS: u32 = 100;
+/// Maximum configurable terminal scrollback buffer size in rows.
+pub const MAX_SCROLLBACK_ROWS: u32 = 10_000_000;
 
 fn serial_is_default(serial: &SerialSettings) -> bool {
     serial == &SerialSettings::default()

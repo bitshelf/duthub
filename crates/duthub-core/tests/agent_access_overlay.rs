@@ -80,13 +80,20 @@ fn settings_file_in(dir: &Path) -> PathBuf {
     dir.join("settings.json")
 }
 
+fn persistent_off() -> AgentAccessSettings {
+    AgentAccessSettings {
+        enabled: false,
+        ..Default::default()
+    }
+}
+
 /// Internal auth checks only the overlay: works even when persistent auth is off and no persistent
 /// listeners exist; empty id/token, wrong token, and cross-listener token all return `Unauthorized`.
 #[test]
 fn internal_auth_uses_only_overlay_when_persistent_auth_is_off() {
     let token = generate_token();
     let other_token = generate_token();
-    let rt = AgentAccessRuntime::from_settings(AgentAccessSettings::default());
+    let rt = AgentAccessRuntime::from_settings(persistent_off());
     assert!(!rt.enabled());
     let (session, credential) = registration(
         "session-a",
@@ -561,7 +568,7 @@ fn session_token_is_never_written_to_settings_json() {
 /// its existing semantics.
 #[test]
 fn lease_credential_enabled_merges_overlay() {
-    let rt = AgentAccessRuntime::from_settings(AgentAccessSettings::default());
+    let rt = AgentAccessRuntime::from_settings(persistent_off());
     assert!(
         rt.lease_credential_enabled("local-admin"),
         "local-admin stays valid when auth is off and no persistent listeners exist"

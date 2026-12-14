@@ -119,7 +119,13 @@ impl EventBus {
     }
 
     pub fn next_seq(&self) -> u64 {
-        self.next_seq.fetch_add(1, Ordering::Relaxed) + 1
+        self.next_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Current highest sequence number assigned by this bus (`0` before the first event).
+    #[must_use]
+    pub fn current_seq(&self) -> u64 {
+        self.next_seq.load(Ordering::Acquire)
     }
 
     /// Mint a monotonically sequenced envelope, retain it in the session backlog,

@@ -526,10 +526,10 @@ async fn dispatch_request(
             });
             let core = core.clone();
             let dut_for_reply = dut_id.clone();
-            let session_id = tokio::task::spawn_blocking(move || {
-                let id = core
-                    .device()
-                    .open_named_session_with_log_options(
+            let opened = tokio::task::spawn_blocking(move || {
+                let deadline = std::time::Instant::now() + Duration::from_millis(600);
+                let opened = loop {
+                    match core.device().open_named_session_with_log_options_and_seq(
                         &dut_id,
                         &name,
                         &port,
@@ -539,14 +539,29 @@ async fn dispatch_request(
                             split,
                             reference: reference.as_deref(),
                         },
-                    )
-                    .map_err(|err| IpcError::new(ErrorCode::Io, err.to_string()))?;
+                    ) {
+                        Ok(opened) => break opened,
+                        Err(duthub_core::DeviceError::Busy)
+                            if core.device().is_session_closing(&dut_id)
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                        Err(err) => {
+                            return Err(IpcError::new(ErrorCode::Io, err.to_string()));
+                        }
+                    }
+                };
                 core.refresh_mcp_snapshot();
-                Ok::<String, IpcError>(id)
+                Ok(opened)
             })
             .await
             .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))??;
-            Ok(json!({ "sessionId": session_id, "dutId": dut_for_reply }))
+            Ok(json!({
+                "sessionId": opened.session_id,
+                "dutId": dut_for_reply,
+                "seq": opened.start_seq,
+            }))
         }
         Method::SessionClose => {
             let dut_id = req_str(&params, "dutId")?.to_owned();

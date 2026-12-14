@@ -520,55 +520,8 @@ pub fn render_mcp_settings(
                     .child(i18n::label("mcpSettingsTitle")),
             ),
         )
-        .child(mcp_steps_strip(p))
         .child(mcp_service_panel(w, p, window, cx))
         .child(mcp_credentials_panel(w, p, window, cx))
-}
-
-fn mcp_steps_strip(p: &'static Palette) -> Div {
-    let steps = [
-        ("1", i18n::label("mcpStepEnable")),
-        ("2", i18n::label("mcpStepGrant")),
-        ("3", i18n::label("mcpStepConnect")),
-    ];
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(16.))
-        .px(px(14.))
-        .py(px(9.))
-        .mb(px(12.))
-        .rounded(px(10.))
-        .border_1()
-        .border_color(p.border)
-        .bg(p.surface)
-        .children(steps.into_iter().map(|(num, text)| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(7.))
-                .child(
-                    div()
-                        .size(px(18.))
-                        .rounded(px(9.))
-                        .bg(p.accent)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight(700.0))
-                        .text_color(p.accent_contrast)
-                        .child(num),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight(550.0))
-                        .text_color(p.text)
-                        .child(SharedString::from(text.to_owned())),
-                )
-        }))
 }
 
 fn mcp_service_panel(
@@ -627,63 +580,6 @@ fn mcp_service_panel(
     let mut body = div().flex().flex_col();
 
     if access.enabled {
-        let lan_ready = access.lan_access && lan_ip.is_some();
-        let endpoint_url = listener_endpoint_label(access.http_port, lan_ip.as_deref());
-        let copy_url = endpoint_url.clone();
-        let scope_pill = if lan_ready {
-            pill(i18n::label("mcpScopeLan"), p)
-                .text_color(p.accent)
-                .border_color(p.accent)
-        } else {
-            pill(i18n::label("mcpScopeLocal"), p)
-        };
-        body = body.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(p.border)
-                .bg(p.bg)
-                .px(px(12.))
-                .py(px(10.))
-                .mb(px(6.))
-                .child(scope_pill)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(12.5))
-                        .font_family(MONO_FONT)
-                        .text_color(p.text)
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .child(SharedString::from(endpoint_url)),
-                )
-                .child(
-                    icon_btn("aa-copy-endpoint", "copy", p)
-                        .w(px(28.))
-                        .h(px(28.))
-                        .tooltip(i18n::label("copySelection"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            copy_text(cx, &copy_url);
-                            this.status_toast = Some(i18n::label("addressCopied").to_owned());
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    btn("settings-mcp-export-skill", "SKILL.md", BtnVariant::Tiny, p).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            if let Ok(md) = this.core.mcp_export_skill(None) {
-                                copy_text(cx, &md);
-                                this.status_toast = Some(i18n::label("mcpSkillCopied").to_owned());
-                            }
-                            cx.notify();
-                        }),
-                    ),
-                ),
-        );
         if access.lan_access && lan_ip.is_none() {
             body = body.child(div().pb(px(6.)).child(subtle(i18n::label("mcpLanNoIp"), p)));
         }
@@ -701,18 +597,6 @@ fn mcp_service_panel(
                 ),
             );
         }
-    } else {
-        body = body.child(
-            div()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(p.line)
-                .bg(p.bg)
-                .px(px(12.))
-                .py(px(10.))
-                .mb(px(6.))
-                .child(subtle(i18n::label("mcpServiceStopped"), p)),
-        );
     }
 
     body = body
@@ -899,7 +783,23 @@ fn mcp_service_panel(
                 })),
         );
 
-    let header = panel_head("link", i18n::label("mcpServicePanelTitle"), p).child(status_badge);
+    let skill_btn = btn("settings-mcp-export-skill", "SKILL.md", BtnVariant::Tiny, p).on_click(
+        cx.listener(|this, _, _, cx| {
+            if let Ok(md) = this.core.mcp_export_skill(None) {
+                copy_text(cx, &md);
+                this.status_toast = Some(i18n::label("mcpSkillCopied").to_owned());
+            }
+            cx.notify();
+        }),
+    );
+    let header = panel_head("link", i18n::label("mcpServicePanelTitle"), p).child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(skill_btn)
+            .child(status_badge),
+    );
     settings_panel_with_header(header, body, p)
 }
 
@@ -1239,16 +1139,51 @@ fn aa_credential_card(
     if duts_list.is_empty() {
         card = card.child(subtle(i18n::label("agentAccessNoSavedDuts"), p));
     } else {
+        let all_dut_ids: Vec<String> = duts_list.iter().map(|(id, _)| id.clone()).collect();
+        let all_duts_selected =
+            !all_dut_ids.is_empty() && all_dut_ids.iter().all(|id| all_actions_granted(cred, id));
         let mut matrix = div().flex().flex_col().mt(px(2.));
         let mut header = div().flex().items_center().gap(px(4.)).py(px(2.));
-        header = header.child(
-            div()
-                .w(px(110.))
-                .flex_none()
-                .text_size(px(10.5))
-                .text_color(p.faint)
-                .child(i18n::label("agentAccessDutActionHeader")),
-        );
+        header = header
+            .child(
+                div()
+                    .w(px(110.))
+                    .flex_none()
+                    .text_size(px(10.5))
+                    .text_color(p.faint)
+                    .child(i18n::label("agentAccessDutActionHeader")),
+            )
+            .child(
+                div()
+                    .w(px(64.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.))
+                    .child(
+                        grant_check(format!("aa-g-all-{cred_id}"), all_duts_selected, p).on_click(
+                            cx.listener({
+                                let updated = cred.clone();
+                                let dut_ids = all_dut_ids;
+                                move |this, _, _, cx| {
+                                    let mut next_cred = updated.clone();
+                                    toggle_all_duts_grants(&mut next_cred, &dut_ids);
+                                    let _ = this.core.mcp_credential_upsert(&next_cred);
+                                    this.refresh_config();
+                                    this.refresh_mcp();
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(p.faint)
+                            .child(i18n::label("mcpSelectAll")),
+                    ),
+            );
         for (_, label_key) in GRANT_ACTIONS {
             header = header.child(
                 div()
@@ -1268,14 +1203,31 @@ fn aa_credential_card(
                 .py(px(3.))
                 .border_t_1()
                 .border_color(p.line);
-            row = row.child(
-                div()
-                    .w(px(110.))
-                    .flex_none()
-                    .text_size(px(11.5))
-                    .text_color(p.text)
-                    .child(SharedString::from(dut_name.clone())),
-            );
+            let row_all_selected = all_actions_granted(cred, dut_id);
+            let updated_row = cred.clone();
+            let target_row_dut = dut_id.clone();
+            row = row
+                .child(
+                    div()
+                        .w(px(110.))
+                        .flex_none()
+                        .text_size(px(11.5))
+                        .text_color(p.text)
+                        .child(SharedString::from(dut_name.clone())),
+                )
+                .child(
+                    div().w(px(64.)).flex_none().flex().justify_center().child(
+                        grant_check(format!("aa-g-{cred_id}-{dut_id}-all"), row_all_selected, p)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let mut next_cred = updated_row.clone();
+                                toggle_dut_all_grants(&mut next_cred, &target_row_dut);
+                                let _ = this.core.mcp_credential_upsert(&next_cred);
+                                this.refresh_config();
+                                this.refresh_mcp();
+                                cx.notify();
+                            })),
+                    ),
+                );
             let granted = |action: DutAction| {
                 cred.grants
                     .iter()
@@ -1309,6 +1261,56 @@ fn aa_credential_card(
     }
 
     card
+}
+
+fn all_actions_granted(cred: &AgentCredential, dut_id: &str) -> bool {
+    cred.grants
+        .iter()
+        .find(|g| g.dut_id == dut_id)
+        .is_some_and(|g| {
+            GRANT_ACTIONS
+                .iter()
+                .all(|(action, _)| g.actions.contains(action))
+        })
+}
+
+fn toggle_dut_all_grants(cred: &mut AgentCredential, dut_id: &str) {
+    if all_actions_granted(cred, dut_id) {
+        cred.grants.retain(|g| g.dut_id != dut_id);
+        return;
+    }
+    let full_actions: Vec<DutAction> = GRANT_ACTIONS.iter().map(|(a, _)| *a).collect();
+    if let Some(grant) = cred.grants.iter_mut().find(|g| g.dut_id == dut_id) {
+        grant.actions = full_actions;
+    } else {
+        cred.grants.push(DutGrant {
+            dut_id: dut_id.to_owned(),
+            actions: full_actions,
+        });
+    }
+}
+
+fn toggle_all_duts_grants(cred: &mut AgentCredential, dut_ids: &[String]) {
+    if dut_ids.is_empty() {
+        return;
+    }
+    let all_selected = dut_ids.iter().all(|id| all_actions_granted(cred, id));
+    if all_selected {
+        cred.grants
+            .retain(|g| !dut_ids.iter().any(|id| id == &g.dut_id));
+        return;
+    }
+    let full_actions: Vec<DutAction> = GRANT_ACTIONS.iter().map(|(a, _)| *a).collect();
+    for dut_id in dut_ids {
+        if let Some(grant) = cred.grants.iter_mut().find(|g| g.dut_id == *dut_id) {
+            grant.actions.clone_from(&full_actions);
+        } else {
+            cred.grants.push(DutGrant {
+                dut_id: dut_id.clone(),
+                actions: full_actions.clone(),
+            });
+        }
+    }
 }
 
 fn toggle_grant_action(cred: &mut AgentCredential, dut_id: &str, action: DutAction) {
@@ -1826,5 +1828,54 @@ impl Workbench {
                 self.status_toast = Some(format!("Credential create failed: {err}"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_cred() -> AgentCredential {
+        AgentCredential {
+            id: "cred-test".into(),
+            listener_id: None,
+            agent_name: "Default".into(),
+            token: String::new(),
+            enabled: true,
+            grants: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn toggle_dut_all_grants_fills_partial_then_clears() {
+        let mut cred = empty_cred();
+        toggle_grant_action(&mut cred, "dut-1", DutAction::Read);
+        assert!(!all_actions_granted(&cred, "dut-1"));
+
+        toggle_dut_all_grants(&mut cred, "dut-1");
+        assert!(all_actions_granted(&cred, "dut-1"));
+        assert_eq!(cred.grants[0].actions.len(), GRANT_ACTIONS.len());
+
+        toggle_dut_all_grants(&mut cred, "dut-1");
+        assert!(!all_actions_granted(&cred, "dut-1"));
+        assert_eq!(cred.grants, Vec::new());
+    }
+
+    #[test]
+    fn toggle_all_duts_grants_fills_and_clears_listed_duts_only() {
+        let mut cred = empty_cred();
+        toggle_dut_all_grants(&mut cred, "dut-other");
+        toggle_grant_action(&mut cred, "dut-a", DutAction::Read);
+
+        let listed = vec!["dut-a".to_owned(), "dut-b".to_owned()];
+        toggle_all_duts_grants(&mut cred, &listed);
+        assert!(all_actions_granted(&cred, "dut-a"));
+        assert!(all_actions_granted(&cred, "dut-b"));
+        assert!(all_actions_granted(&cred, "dut-other"));
+
+        toggle_all_duts_grants(&mut cred, &listed);
+        assert!(!all_actions_granted(&cred, "dut-a"));
+        assert!(!all_actions_granted(&cred, "dut-b"));
+        assert!(all_actions_granted(&cred, "dut-other"));
     }
 }

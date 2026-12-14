@@ -125,6 +125,10 @@ impl Registry {
         self.sessions.contains_key(dut_id) || self.closing.contains_key(dut_id)
     }
 
+    pub(crate) fn is_closing(&self, dut_id: &str) -> bool {
+        self.closing.contains_key(dut_id)
+    }
+
     pub(crate) fn begin_close(&mut self, dut_id: &str) -> Option<SessionHandle> {
         let handle = self.sessions.remove(dut_id)?;
         self.closing.insert(dut_id.to_owned(), handle.abort.id());

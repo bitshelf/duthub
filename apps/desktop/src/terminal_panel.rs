@@ -26,9 +26,9 @@ use crate::terminal_selection::{
     RowHit, SelectionGranularity, TerminalSelection, TextPoint, hit_test_row,
 };
 use crate::terminal_view::{
-    TerminalBuffer, arrow_escape_prefix, prepare_paste_bytes, render_chunk_line_item,
-    render_snapshot_row_item, serial_backspace_byte, serial_enter_bytes, terminal_col_for_x,
-    terminal_grid_for, terminal_row_height, terminal_selection_bg,
+    TerminalBuffer, TerminalListItem, arrow_escape_prefix, prepare_paste_bytes,
+    render_chunk_line_item, render_snapshot_row_item, serial_backspace_byte, serial_enter_bytes,
+    terminal_col_for_x, terminal_grid_for, terminal_row_height, terminal_selection_bg,
 };
 use crate::theme::{self, Palette};
 use crate::workbench::Workbench;
@@ -133,13 +133,9 @@ impl Workbench {
             cx,
             |this| {
                 let state = this.active_tab_dut.as_deref().and_then(|id| {
-                    this.terminals.get(id).map(|b| {
-                        (
-                            id.to_owned(),
-                            b.seq,
-                            crate::find::extract_searchable_rows(b).len(),
-                        )
-                    })
+                    this.terminals
+                        .get(id)
+                        .map(|b| (id.to_owned(), b.seq, b.list_item_count()))
                 });
                 (&this.find, state)
             },
@@ -171,6 +167,16 @@ impl Workbench {
                 (height > 0.0 && count > 0.0).then(|| px(height / count))
             });
         measured.unwrap_or(fallback)
+    }
+
+    pub(crate) fn reset_terminal_scroll(&mut self) {
+        let base_handle = {
+            let mut state = self.terminal_scroll.0.borrow_mut();
+            state.deferred_scroll_to_item = None;
+            state.last_item_size = None;
+            state.base_handle.clone()
+        };
+        base_handle.set_offset(Point::default());
     }
 
     pub(crate) fn scroll_terminal_on_input(&mut self) {
@@ -632,7 +638,12 @@ impl Workbench {
                 .compact()
                 .label(i18n::label("resetTerminal"))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let _ = this.core.session_reset(&reset_dut);
+                    if this.core.session_reset(&reset_dut).is_ok() {
+                        if let Some(buf) = this.terminals.get_mut(&reset_dut) {
+                            buf.reset_display();
+                        }
+                        this.reset_terminal_scroll();
+                    }
                     cx.notify();
                 })),
         )
@@ -779,12 +790,6 @@ impl Workbench {
                     return Vec::new();
                 };
                 let selection = buf.selection;
-                let tail_chunks = if buf.disconnected_reason.is_some() && !buf.chunks.is_empty() {
-                    buf.chunks.len().min(4)
-                } else {
-                    0
-                };
-                let rows_len = buf.displayed_rows_len();
                 let mut items = Vec::with_capacity(range.end.saturating_sub(range.start));
                 for idx in range {
                     let sel_range = selection.and_then(|sel| {
@@ -793,23 +798,11 @@ impl Workbench {
                             .map_or(0, |text| text.chars().count());
                         sel.row_range(idx, len)
                     });
-                    if rows_len > 0 {
-                        if idx < tail_chunks {
-                            let start = buf.chunks.len().saturating_sub(4);
-                            items.push(render_chunk_line_item(
-                                &buf.chunks[start + idx],
-                                sel_range,
-                                selection_bg,
-                                this.find.row(idx),
-                                row_height,
-                                font_size,
-                                p,
-                            ));
-                        } else if let Some(row) = buf.displayed_row(idx - tail_chunks) {
-                            let cursor = buf.displayed_cursor(idx - tail_chunks);
+                    match buf.list_item(idx) {
+                        Some(TerminalListItem::SnapshotRow { row, cursor_char }) => {
                             items.push(render_snapshot_row_item(
                                 row,
-                                cursor,
+                                cursor_char,
                                 &this.compiled_highlight_rules,
                                 sel_range,
                                 selection_bg,
@@ -819,24 +812,32 @@ impl Workbench {
                                 p,
                             ));
                         }
-                    } else if let Some(chunk) = buf.chunks.get(idx) {
-                        items.push(render_chunk_line_item(
-                            chunk,
-                            sel_range,
-                            selection_bg,
-                            this.find.row(idx),
-                            row_height,
-                            font_size,
-                            p,
-                        ));
-                    } else if idx == 0 && !buf.screen_text.trim().is_empty() {
-                        items.push(
-                            div()
-                                .h(row_height)
-                                .text_color(p.term_fg)
-                                .child(buf.screen_text.clone())
-                                .into_any_element(),
-                        );
+                        Some(TerminalListItem::Chunk(chunk)) => {
+                            items.push(render_chunk_line_item(
+                                chunk,
+                                sel_range,
+                                selection_bg,
+                                this.find.row(idx),
+                                row_height,
+                                font_size,
+                                p,
+                            ));
+                        }
+                        Some(TerminalListItem::PlainLine(line)) => {
+                            items.push(
+                                div()
+                                    .h(row_height)
+                                    .overflow_hidden()
+                                    .pr(px(19.))
+                                    .line_height(row_height)
+                                    .text_size(font_size)
+                                    .whitespace_nowrap()
+                                    .text_color(p.term_fg)
+                                    .child(SharedString::from(line.to_owned()))
+                                    .into_any_element(),
+                            );
+                        }
+                        None => {}
                     }
                 }
                 items
@@ -953,7 +954,12 @@ impl Workbench {
                     cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
                         cx.stop_propagation();
                         this.terminal_ctx = None;
-                        let _ = this.core.session_reset(&dut_reset);
+                        if this.core.session_reset(&dut_reset).is_ok() {
+                            if let Some(buf) = this.terminals.get_mut(&dut_reset) {
+                                buf.reset_display();
+                            }
+                            this.reset_terminal_scroll();
+                        }
                         cx.notify();
                     }),
                 ),
@@ -1009,6 +1015,7 @@ impl Workbench {
                             buf.scrollback_pending = None;
                             buf.selection = None;
                         }
+                        this.reset_terminal_scroll();
                         cx.notify();
                     }),
                 ),

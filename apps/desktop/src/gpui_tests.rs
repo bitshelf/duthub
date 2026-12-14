@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
+use duthub_core::alerts::{AlertItem, AlertLevel, AlertSource, AlertText};
 use duthub_core::heartbeat::HeartbeatConfig;
 use duthub_core::ipc::{GarbledStats, ScreenRow, ScreenSnapshot};
 use duthub_core::model::{
@@ -13,7 +14,7 @@ use duthub_core::model::{
 use gpui_kit::base::Root;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle, px, size};
+use gpui_kit::{AppContext as _, Entity, Point, TestAppContext, WindowHandle, px, size};
 use rand::RngExt as _;
 use rand::rngs::StdRng;
 use tempfile::TempDir;
@@ -146,6 +147,115 @@ fn dut_tabs_open_switch_and_close_via_ui(cx: &mut TestAppContext) {
     });
     assert_eq!(open_tabs, vec!["dut-b".to_owned()]);
     assert_eq!(active_tab, Some("dut-b".to_owned()));
+}
+
+#[gpui_kit::test]
+fn closing_and_reopening_dut_tab_resets_terminal_buffer_and_scroll(cx: &mut TestAppContext) {
+    use duthub_core::ipc::ChunkStyle;
+
+    let harness = open_test_workbench(cx);
+
+    harness.workbench.update(cx, |wb, cx| {
+        wb.duts = vec![sample_dut("dut-a", "Board Alpha")];
+        let mut buf = TerminalBuffer::new();
+        buf.push_chunk(10, "p\r\nrintenv\r\n", ChunkStyle::Normal);
+        buf.update_snapshot(
+            12,
+            ScreenSnapshot {
+                rows: (0..40)
+                    .map(|i| ScreenRow {
+                        text: format!("old-line-{i}"),
+                        fg: None,
+                        bg: None,
+                    })
+                    .collect(),
+                cursor_row: Some(39),
+                cursor_char: Some(0),
+                application_cursor: false,
+                bracketed_paste: false,
+                garbled: GarbledStats::default(),
+            },
+        );
+        wb.terminals.insert("dut-a".to_owned(), buf);
+        wb.open_dut_tab("dut-a", false);
+        wb.terminal_scroll
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(Point::new(px(0.), px(-240.)));
+        cx.notify();
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("tab-close-dut-a", cx);
+    })
+    .expect("close dut-a tab");
+
+    harness.workbench.read_with(cx, |wb, _| {
+        let buf = wb.terminals.get("dut-a").expect("buffer entry retained");
+        assert!(buf.snapshot.is_none());
+        assert_eq!(buf.chunks, [] as [duthub_proto::dto::SerialChunkDto; 0]);
+        assert!(!buf.has_screen_output);
+        assert_eq!(buf.min_seq, 12);
+        assert_eq!(
+            wb.terminal_scroll.0.borrow().base_handle.offset(),
+            Point::default()
+        );
+    });
+
+    harness.workbench.update(cx, |wb, cx| {
+        wb.open_dut_tab("dut-a", false);
+        let buf = wb.terminals.get_mut("dut-a").expect("buffer exists");
+        // Stale events from the closed session must be fenced.
+        buf.push_chunk(11, "stale-old-chunk", ChunkStyle::Dim);
+        buf.update_snapshot(
+            12,
+            ScreenSnapshot {
+                rows: vec![ScreenRow {
+                    text: "stale-old-row".to_owned(),
+                    fg: None,
+                    bg: None,
+                }],
+                ..ScreenSnapshot::default()
+            },
+        );
+        buf.push_chunk(13, "Connecting to COM4 @ 115200...", ChunkStyle::Dim);
+        buf.push_chunk(14, "Connected.", ChunkStyle::Dim);
+        // Empty resize snapshot right after reopen must not resurrect stale data.
+        buf.update_snapshot(15, ScreenSnapshot::default());
+        assert_eq!(buf.list_item_count(), 2);
+        cx.notify();
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("terminal-viewport").visible());
+    })
+    .expect("render reopened terminal viewport");
+
+    harness.workbench.update(cx, |wb, cx| {
+        let buf = wb.terminals.get_mut("dut-a").expect("buffer exists");
+        buf.update_snapshot(
+            16,
+            ScreenSnapshot {
+                rows: vec![ScreenRow {
+                    text: "fresh-prompt# ".to_owned(),
+                    fg: None,
+                    bg: None,
+                }],
+                ..ScreenSnapshot::default()
+            },
+        );
+        buf.reset_display();
+        assert_eq!(buf.list_item_count(), 0);
+        cx.notify();
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .expect("render reset terminal viewport");
 }
 
 #[gpui_kit::test]
@@ -393,8 +503,14 @@ fn terminal_tab_keeps_focus_instead_of_cycling_controls(cx: &mut TestAppContext)
 fn float_window_opens_without_reentrant_borrow_and_syncs_palette(cx: &mut TestAppContext) {
     let harness = open_test_workbench(cx);
 
-    let (float_entity, float_window_handle) = harness.workbench.update(cx, |wb, cx| {
+    harness.workbench.update(cx, |wb, cx| {
+        wb.frame_pump
+            .set_placement(crate::capture_ui::MonitorPlacement::Floating);
         wb.open_float_window(cx);
+    });
+    cx.run_until_parked();
+
+    let (float_entity, float_window_handle) = harness.workbench.update(cx, |wb, _| {
         let float_entity = wb
             .frame_pump
             .float_handle()
@@ -437,6 +553,56 @@ fn float_window_opens_without_reentrant_borrow_and_syncs_palette(cx: &mut TestAp
         wb.sync_brand_theme(cx);
         assert!(wb.float_window.is_none());
     });
+}
+
+#[gpui_kit::test]
+fn alert_dialog_opens_while_settings_overlay_is_active(cx: &mut TestAppContext) {
+    let harness = open_test_workbench(cx);
+
+    harness.workbench.update(cx, |wb, cx| {
+        wb.open_settings_page(SettingsPage::Mcp);
+        cx.notify();
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("settings-overlay-root").visible());
+        assert!(!window.has_active_dialog(cx));
+    })
+    .expect("open settings overlay before alert arrives");
+
+    harness.workbench.update(cx, |wb, cx| {
+        wb.alerts.push(AlertItem {
+            id: 42,
+            text: AlertText::raw("Serial Disconnected", "Port COM3 disconnected unexpectedly"),
+            source: AlertSource::Serial,
+            level: AlertLevel::Warning,
+            at: 1,
+            dut_id: "dut-a".to_owned(),
+            repeat: 0,
+        });
+        cx.notify();
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("settings-overlay-root").visible());
+        assert!(
+            window.has_active_dialog(cx),
+            "notify alert dialog should appear without closing Settings"
+        );
+        assert!(window.find("alert-ack").visible());
+        assert!(window.find("alert-suppress").visible());
+        window.click("alert-suppress", cx);
+    })
+    .expect("verify alert dialog renders above Settings and can be dismissed");
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("settings-overlay-root").visible());
+        assert!(!window.has_active_dialog(cx));
+    })
+    .expect("verify Settings remains open after acknowledging alert");
 }
 
 #[gpui_kit::test]

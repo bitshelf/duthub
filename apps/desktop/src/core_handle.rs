@@ -724,7 +724,7 @@ impl CoreHandle {
             .unwrap_or_default())
     }
 
-    /// Open a serial (or demo) session on the target daemon.
+    /// Open a serial (or demo) session on the target daemon and return its session ID.
     pub fn session_open(
         &self,
         dut_id: &str,
@@ -733,6 +733,20 @@ impl CoreHandle {
         baud: Option<u32>,
         demo: bool,
     ) -> Result<String> {
+        self.session_open_with_seq(dut_id, name, port, baud, demo)
+            .map(|(session_id, _)| session_id)
+    }
+
+    /// Open a serial (or demo) session and return `(session_id, start_seq)`.
+    /// Older daemons that omit `seq` default the watermark to `0`.
+    pub fn session_open_with_seq(
+        &self,
+        dut_id: &str,
+        name: Option<&str>,
+        port: Option<&str>,
+        baud: Option<u32>,
+        demo: bool,
+    ) -> Result<(String, u64)> {
         let mut params = json!({ "dutId": dut_id, "demo": demo });
         if let Some(n) = name {
             params["name"] = json!(n);
@@ -744,11 +758,13 @@ impl CoreHandle {
             params["baud"] = json!(b);
         }
         let val = self.call(Method::SessionOpen, params)?;
-        Ok(val
+        let session_id = val
             .get("sessionId")
             .and_then(Value::as_str)
             .unwrap_or_default()
-            .to_owned())
+            .to_owned();
+        let start_seq = val.get("seq").and_then(Value::as_u64).unwrap_or(0);
+        Ok((session_id, start_seq))
     }
 
     /// Close a serial session on the target daemon.
