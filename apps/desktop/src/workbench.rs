@@ -3,9 +3,9 @@
 //! Zero direct hardware, serial, MCP, or Agent ownership: every operation is
 //! dispatched as a typed RPC to the connected local or SSH-remote `duthubd`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use duthub_core::alerts::{AlertItem, AlertLevel, AlertSource};
@@ -34,7 +34,7 @@ use gpui_kit::{
     AnyWindowHandle, AppContext, Context, DragMoveEvent, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled,
-    UniformListScrollHandle, Window, WindowControlArea, div, img, px,
+    TestSupportExt, UniformListScrollHandle, Window, WindowControlArea, div, img, px,
 };
 use serde_json::Value;
 use tokio::sync::broadcast;
@@ -108,11 +108,15 @@ pub struct Workbench {
     pub(crate) agent_sessions: Vec<AgentSessionSummaryDto>,
     pub(crate) agent_transcript: Vec<TranscriptEntryDto>,
     pub(crate) adb_devices: Vec<Value>,
+    adb_refresh_pending: bool,
+    adb_refresh_inflight: bool,
+    target_generation: u64,
     pub(crate) tools_status: Vec<ToolStatusDto>,
     alerts: Vec<AlertItem>,
     pub(crate) active_alert_dialog: Option<(String, AlertSource)>,
     pub(crate) pending_toasts: Vec<String>,
-    pub(crate) holding_relay: Option<(String, String)>,
+    pub(crate) active_relay_holds: BTreeMap<(String, String), u8>,
+    pub(crate) manual_control: bool,
     pub(crate) status_toast: Option<String>,
     // Full-window Settings overlay
     pub(crate) settings_overlay: Option<SettingsPage>,
@@ -144,7 +148,8 @@ pub struct Workbench {
     hidden_to_tray: bool,
     pub(crate) quitting: bool,
     menu_open: bool,
-    pub(crate) media_recording_active: bool,
+    exit_completed: Option<Arc<AtomicBool>>,
+    watchdog_armed: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for Workbench {
@@ -208,11 +213,15 @@ impl Workbench {
             agent_sessions: Vec::new(),
             agent_transcript: Vec::new(),
             adb_devices: Vec::new(),
+            adb_refresh_pending: false,
+            adb_refresh_inflight: false,
+            target_generation: 0,
             tools_status: Vec::new(),
             alerts: initial_alerts,
             active_alert_dialog: None,
             pending_toasts: Vec::new(),
-            holding_relay: None,
+            active_relay_holds: BTreeMap::new(),
+            manual_control: false,
             status_toast: None,
             settings_overlay: None,
             settings_ui: SettingsUiState::default(),
@@ -241,10 +250,13 @@ impl Workbench {
             hidden_to_tray: false,
             quitting: false,
             menu_open: false,
-            media_recording_active: false,
+            exit_completed: None,
+            watchdog_armed: Arc::new(AtomicBool::new(false)),
         };
-        view.refresh_all();
+        crate::terminal_panel::ensure_terminal_keybindings(cx);
+        view.refresh_startup_critical();
         view.sync_brand_theme(cx);
+        view.spawn_startup_hydration(cx);
 
         // Task A: Wake the UI immediately whenever daemon events (including serial echo) arrive.
         cx.spawn(async move |weak, cx| {
@@ -252,11 +264,15 @@ impl Workbench {
                 event_notify.notified().await;
                 let keep_going = weak
                     .update(cx, |this, cx| {
+                        if this.quitting {
+                            return false;
+                        }
                         if this.drain_daemon_events(cx) {
                             cx.notify();
                         }
+                        !this.quitting
                     })
-                    .is_ok();
+                    .unwrap_or(false);
                 if !keep_going {
                     break;
                 }
@@ -272,11 +288,15 @@ impl Workbench {
                     .await;
                 let keep_going = weak
                     .update(cx, |this, cx| {
+                        if this.quitting {
+                            return false;
+                        }
                         if this.poll_housekeeping(cx) {
                             cx.notify();
                         }
+                        !this.quitting
                     })
-                    .is_ok();
+                    .unwrap_or(false);
                 if !keep_going {
                     break;
                 }
@@ -285,6 +305,12 @@ impl Workbench {
         .detach();
 
         view
+    }
+
+    #[must_use]
+    pub(crate) fn with_exit_completed(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.exit_completed = Some(flag);
+        self
     }
 
     pub(crate) fn palette(&self) -> &'static Palette {
@@ -322,7 +348,7 @@ impl Workbench {
     }
 
     pub(crate) fn open_settings_page(&mut self, page: SettingsPage) {
-        self.release_active_hold();
+        self.release_all_holds();
         // Deferred dropdown popups paint above this overlay, so dismiss them before covering the workbench.
         self.form.close_dropdown();
         self.switcher.close();
@@ -338,8 +364,12 @@ impl Workbench {
             SettingsPage::Mcp => {
                 self.refresh_mcp();
             }
-            SettingsPage::UsbDebug | SettingsPage::ToolDownloads => {
-                self.refresh_usb_and_tools();
+            SettingsPage::UsbDebug => {
+                self.refresh_tools_status();
+                self.request_adb_refresh();
+            }
+            SettingsPage::ToolDownloads => {
+                self.refresh_tools_status();
             }
             SettingsPage::Relay => {
                 self.refresh_node_summary();
@@ -354,11 +384,22 @@ impl Workbench {
     }
 
     pub(crate) fn close_settings(&mut self) {
-        self.release_active_hold();
+        self.release_all_holds();
         self.form.close_dropdown();
         self.settings_overlay = None;
         self.clear_settings_search();
         self.host_form_open = false;
+        self.focus_pending = true;
+    }
+
+    fn toggle_host_switcher(&mut self) {
+        // Dismiss deferred dropdowns and any open settings overlay so they
+        // never stay active alongside the switcher popover.
+        self.form.close_dropdown();
+        self.switcher.toggle();
+        if self.switcher.open && self.settings_overlay.is_some() {
+            self.close_settings();
+        }
         self.focus_pending = true;
     }
 
@@ -378,15 +419,114 @@ impl Workbench {
 
     /// Refresh all state from the connected `duthubd`.
     pub fn refresh_all(&mut self) {
+        self.refresh_startup_critical();
+        self.refresh_ports_only();
+        self.refresh_mcp();
+        self.refresh_agent();
+        self.refresh_tools_status();
+    }
+
+    /// Synchronously hydrate only first-frame critical workbench state on startup.
+    /// Secondary panels (ports, MCP, agent, tool downloads) are loaded off-thread so
+    /// the main window opens without waiting on slow I/O or tool discovery.
+    fn refresh_startup_critical(&mut self) {
         self.refresh_config();
-        self.refresh_sessions_and_ports();
+        self.refresh_sessions_only();
         if let Some(dut_id) = self.active_tab_dut.clone() {
             self.refresh_screen_for(&dut_id);
         }
-        self.refresh_mcp();
         self.refresh_node_summary();
-        self.refresh_agent();
-        self.refresh_usb_and_tools();
+        self.refresh_lease_status();
+    }
+
+    fn refresh_lease_status(&mut self) {
+        if self.is_live() {
+            let query_dut = self
+                .active_tab_dut
+                .as_deref()
+                .or_else(|| self.duts.first().map(|d| d.id.as_str()))
+                .unwrap_or("global");
+            if let Ok(lease) = self.core.lease_status(query_dut) {
+                self.manual_control = lease.manual_control;
+            }
+        } else {
+            self.manual_control = false;
+        }
+    }
+
+    fn spawn_startup_hydration(&mut self, cx: &mut Context<Self>) {
+        if !self.is_live() || self.quitting {
+            return;
+        }
+        let core = self.core.clone();
+        let generation = self.target_generation;
+        let selected_dut = self.selected_dut_id.clone();
+        cx.spawn(async move |weak, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let ports = core.ports_list().ok();
+                    let mcp_status = core.mcp_status().ok();
+                    let mcp_export = core.mcp_export_config(None).ok();
+                    let agent_sessions = core.agent_session_list().ok();
+                    let agent_transcript = selected_dut
+                        .as_deref()
+                        .and_then(|dut| core.agent_transcript(dut).ok());
+                    let tools_status = core.tools_status().ok();
+                    (
+                        ports,
+                        mcp_status,
+                        mcp_export,
+                        agent_sessions,
+                        agent_transcript,
+                        tools_status,
+                    )
+                })
+                .await;
+            let _ =
+                weak.update(cx, |this, cx| {
+                    if this.quitting || this.target_generation != generation {
+                        return;
+                    }
+                    let (
+                        ports,
+                        mcp_status,
+                        mcp_export,
+                        agent_sessions,
+                        agent_transcript,
+                        tools_status,
+                    ) = loaded;
+                    if let Some(ports) = ports {
+                        this.ports = ports;
+                    }
+                    if mcp_status.is_some() {
+                        this.mcp_status = mcp_status;
+                    }
+                    if mcp_export.is_some() {
+                        this.mcp_export = mcp_export;
+                    }
+                    if !this
+                        .settings
+                        .agent_access
+                        .agents
+                        .iter()
+                        .any(|cred| this.settings.agent_access.is_generic_credential(cred))
+                    {
+                        this.refresh_config();
+                    }
+                    if let Some(list) = agent_sessions {
+                        this.agent_sessions = list;
+                    }
+                    if let Some(entries) = agent_transcript {
+                        this.agent_transcript = entries;
+                    }
+                    if let Some(tools) = tools_status {
+                        this.tools_status = tools;
+                    }
+                    cx.notify();
+                });
+        })
+        .detach();
     }
 
     pub(crate) fn refresh_config(&mut self) {
@@ -432,7 +572,7 @@ impl Workbench {
         }
     }
 
-    fn refresh_sessions_and_ports(&mut self) {
+    fn refresh_sessions_only(&mut self) {
         if let Ok(sessions) = self.core.session_list() {
             for s in &sessions {
                 if !self.open_tabs.contains(&s.dut_id) && self.duts.iter().any(|d| d.id == s.dut_id)
@@ -442,9 +582,17 @@ impl Workbench {
             }
             self.sessions = sessions;
         }
+    }
+
+    fn refresh_ports_only(&mut self) {
         if let Ok(ports) = self.core.ports_list() {
             self.ports = ports;
         }
+    }
+
+    fn refresh_sessions_and_ports(&mut self) {
+        self.refresh_sessions_only();
+        self.refresh_ports_only();
     }
 
     fn refresh_screen_for(&mut self, dut_id: &str) {
@@ -476,11 +624,18 @@ impl Workbench {
 
     pub(crate) fn refresh_mcp(&mut self) {
         self.conn.dut_mcp_export_cache.clear();
+        self.settings_ui.global_mcp_export_cache.clear();
         self.mcp_status = self.core.mcp_status().ok();
-        self.mcp_export = self
-            .core
-            .mcp_export_config(self.selected_dut_id.as_deref())
-            .ok();
+        self.mcp_export = self.core.mcp_export_config(None).ok();
+        if !self
+            .settings
+            .agent_access
+            .agents
+            .iter()
+            .any(|cred| self.settings.agent_access.is_generic_credential(cred))
+        {
+            self.refresh_config();
+        }
     }
 
     pub(crate) fn refresh_agent(&mut self) {
@@ -494,13 +649,44 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn refresh_usb_and_tools(&mut self) {
-        if let Ok(devs) = self.core.adb_list_devices() {
-            self.adb_devices = devs;
-        }
+    pub(crate) fn refresh_tools_status(&mut self) {
         if let Ok(tools) = self.core.tools_status() {
             self.tools_status = tools;
         }
+    }
+
+    pub(crate) fn request_adb_refresh(&mut self) {
+        self.adb_refresh_pending = true;
+    }
+
+    fn spawn_adb_refresh_if_pending(&mut self, cx: &mut Context<Self>) {
+        if !self.adb_refresh_pending
+            || self.adb_refresh_inflight
+            || !self.is_live()
+            || self.quitting
+        {
+            return;
+        }
+        self.adb_refresh_pending = false;
+        self.adb_refresh_inflight = true;
+        let core = self.core.clone();
+        let generation = self.target_generation;
+        cx.spawn(async move |weak, cx| {
+            let devs = cx
+                .background_executor()
+                .spawn(async move { core.adb_list_devices() })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.adb_refresh_inflight = false;
+                if this.target_generation == generation
+                    && let Ok(devs) = devs
+                {
+                    this.adb_devices = devs;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn poll_housekeeping(&mut self, cx: &mut Context<Self>) -> bool {
@@ -546,6 +732,7 @@ impl Workbench {
         changed |= self.drain_daemon_events(cx);
 
         if self.is_live() {
+            self.spawn_adb_refresh_if_pending(cx);
             self.tick_prewarm(cx);
             self.sync_float_notice(cx);
             self.tick_side_panel_tasks(cx);
@@ -555,7 +742,7 @@ impl Workbench {
             || self.self_test
             || self.frame_pump.key().is_some()
             || self.side_panel.visible.is_some()
-            || self.holding_relay.is_some()
+            || !self.active_relay_holds.is_empty()
     }
 
     fn drain_daemon_events(&mut self, cx: &mut Context<Self>) -> bool {
@@ -760,7 +947,7 @@ impl Workbench {
             self.refresh_agent();
         }
         if need_tools && self.settings_overlay == Some(SettingsPage::ToolDownloads) {
-            self.refresh_usb_and_tools();
+            self.refresh_tools_status();
         }
         changed
     }
@@ -906,7 +1093,8 @@ impl Workbench {
     }
 
     pub(crate) fn switch_to_local(&mut self, cx: &mut Context<Self>) {
-        self.release_active_hold();
+        self.release_all_holds();
+        self.manual_control = false;
         self.switcher.close();
         self.remote_modal = None;
         self.active_remote_entry = None;
@@ -929,6 +1117,8 @@ impl Workbench {
                 self.conn.reset_for_target_switch();
                 self.settings_ui.reset_for_target_switch();
                 self.active_alert_dialog = None;
+                self.target_generation = self.target_generation.wrapping_add(1);
+                self.adb_devices.clear();
                 self.refresh_all();
                 self.frame_pump.set_notice(None);
                 self.status_toast = Some(i18n::label("remoteLocalTarget").to_owned());
@@ -941,7 +1131,8 @@ impl Workbench {
 
     /// Restart the local `duthubd` server in place (no Stop Server action exposed).
     pub(crate) fn restart_local_server(&mut self, cx: &mut Context<Self>) {
-        self.release_active_hold();
+        self.release_all_holds();
+        self.manual_control = false;
         self.switcher.close();
         self.remote_modal = None;
         self.active_remote_entry = None;
@@ -962,6 +1153,8 @@ impl Workbench {
                 self.open_tabs.clear();
                 self.active_tab_dut = None;
                 self.terminals.clear();
+                self.target_generation = self.target_generation.wrapping_add(1);
+                self.adb_devices.clear();
                 self.refresh_all();
                 self.frame_pump.set_notice(None);
                 self.status_toast = Some(i18n::label("localServerRestarted").to_owned());
@@ -977,7 +1170,8 @@ impl Workbench {
         entry: RemoteHostEntry,
         cx: &mut Context<Self>,
     ) {
-        self.release_active_hold();
+        self.release_all_holds();
+        self.manual_control = false;
         self.switcher.close();
         let cached = Self::load_cached_secret(&entry);
         if let Some(creds) = resolve_non_interactive_credentials(&entry, cached) {
@@ -1024,6 +1218,8 @@ impl Workbench {
                 self.conn.reset_for_target_switch();
                 self.settings_ui.reset_for_target_switch();
                 self.active_alert_dialog = None;
+                self.target_generation = self.target_generation.wrapping_add(1);
+                self.adb_devices.clear();
                 self.refresh_all();
                 self.frame_pump.set_notice(None);
                 self.status_toast = Some(format!("Connected to {}", entry.label));
@@ -1177,7 +1373,7 @@ impl Workbench {
     }
 
     pub(crate) fn open_dut_tab(&mut self, dut_id: &str, auto_connect: bool) {
-        self.release_active_hold();
+        self.release_all_holds();
         self.switcher.close();
         self.settings_overlay = None;
         self.clear_settings_search();
@@ -1206,7 +1402,7 @@ impl Workbench {
     }
 
     fn close_dut_tab(&mut self, dut_id: &str) {
-        self.release_active_hold();
+        self.release_all_holds();
         if self.is_dut_open(dut_id) {
             let _ = self.core.session_close(dut_id);
         }
@@ -1267,8 +1463,14 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn start_hold_channel(&mut self, dut_id: &str, binding: &'static str, channel: u8) {
-        if !self.is_live() || self.holding_relay.is_some() {
+    #[must_use]
+    pub(crate) fn is_relay_binding_held(&self, dut_id: &str, binding: &str) -> bool {
+        self.active_relay_holds
+            .contains_key(&(dut_id.to_owned(), binding.to_owned()))
+    }
+
+    pub(crate) fn start_hold_channel(&mut self, dut_id: &str, binding: &str, channel: u8) {
+        if !self.is_live() || self.is_relay_binding_held(dut_id, binding) {
             return;
         }
         // The daemon resolves the hold target from saved configuration, so an
@@ -1277,10 +1479,18 @@ impl Workbench {
             self.status_toast = Some(i18n::label("relaySaveBeforeTest").to_owned());
             return;
         }
+        if self
+            .active_relay_holds
+            .iter()
+            .any(|((d, _), ch)| d == dut_id && *ch == channel)
+        {
+            self.status_toast = Some(i18n::label("relayChannelAlreadyHeld").to_owned());
+            return;
+        }
         match self.core.relay_hold_start_channel(dut_id, channel) {
             Ok(()) => {
-                self.holding_relay = Some((dut_id.to_owned(), binding.to_owned()));
-                self.conn.holding_relay_binding = Some((dut_id.to_owned(), binding));
+                self.active_relay_holds
+                    .insert((dut_id.to_owned(), binding.to_owned()), channel);
             }
             Err(err) => {
                 self.status_toast = Some(format!("{}: {err}", i18n::label("relayWorkerFailed")));
@@ -1302,11 +1512,24 @@ impl Workbench {
             .is_some_and(|saved| saved.relay != selected.relay)
     }
 
-    pub(crate) fn release_active_hold(&mut self) {
-        self.conn.holding_relay_binding = None;
-        if let Some((dut_id, role)) = self.holding_relay.take()
-            && let Err(err) = self.core.relay_hold_stop(&dut_id, &role)
-        {
+    pub(crate) fn stop_hold_channel(&mut self, dut_id: &str, binding: &str) {
+        let Some(channel) = self
+            .active_relay_holds
+            .remove(&(dut_id.to_owned(), binding.to_owned()))
+        else {
+            return;
+        };
+        if let Err(err) = self.core.relay_hold_stop_channel(dut_id, channel) {
+            self.status_toast = Some(format!("{}: {err}", i18n::label("relayWorkerFailed")));
+        }
+    }
+
+    pub(crate) fn release_all_holds(&mut self) {
+        if self.active_relay_holds.is_empty() {
+            return;
+        }
+        self.active_relay_holds.clear();
+        if let Err(err) = self.core.relay_hold_stop_all() {
             self.status_toast = Some(format!("{}: {err}", i18n::label("relayWorkerFailed")));
         }
     }
@@ -1343,7 +1566,7 @@ impl Workbench {
     }
 
     pub(crate) fn show_dut_connections(&mut self, dut_id: &str, cx: &mut Context<Self>) {
-        self.release_active_hold();
+        self.release_all_holds();
         self.switcher.close();
         self.settings_overlay = None;
         self.clear_settings_search();
@@ -1426,6 +1649,64 @@ impl Workbench {
             )
     }
 
+    /// Return the `.mcp.json` export for a global MCP credential, fetching once on miss.
+    pub(crate) fn ensure_global_mcp_export_cached(
+        &mut self,
+        cred_id: &str,
+    ) -> Option<ExportedClientConfigDto> {
+        if let Some(cached) = self.settings_ui.global_mcp_export_cache.get(cred_id) {
+            return Some(cached.clone());
+        }
+        let dto = self.core.mcp_export_config_for_credential(cred_id).ok()?;
+        self.settings_ui
+            .global_mcp_export_cache
+            .insert(cred_id.to_owned(), dto.clone());
+        Some(dto)
+    }
+
+    fn pick_random_free_mcp_port(
+        &self,
+        current_draft: Option<u16>,
+        current_port: Option<u16>,
+        ignore_listener: Option<&str>,
+        loopback_only: bool,
+    ) -> Option<u16> {
+        for _ in 0..128 {
+            let bytes = uuid::Uuid::new_v4().into_bytes();
+            let raw = u16::from_le_bytes([bytes[0], bytes[1]]);
+            let candidate = 10_000 + (raw % 50_000);
+            if Some(candidate) == current_draft || Some(candidate) == current_port {
+                continue;
+            }
+            if !mcp_port_configured(&self.settings, &self.duts, candidate, ignore_listener)
+                && self.mcp_port_is_free(candidate, loopback_only)
+            {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn randomize_global_mcp_port(&mut self) {
+        let current_draft = self
+            .settings_input_value(In::AgentAccessPort)
+            .trim()
+            .parse::<u16>()
+            .ok();
+        let current_port = Some(self.settings.agent_access.http_port);
+        let loopback_only = !self.settings.agent_access.lan_access;
+        if let Some(port) =
+            self.pick_random_free_mcp_port(current_draft, current_port, None, loopback_only)
+        {
+            self.form
+                .drafts
+                .insert(In::AgentAccessPort, port.to_string());
+            self.form.reset_field(In::AgentAccessPort);
+        } else {
+            self.status_toast = Some(i18n::label("mcpRandomPortFailed").to_owned());
+        }
+    }
+
     pub(crate) fn randomize_dut_mcp_port(&mut self, dut_id: &str) {
         if self
             .settings
@@ -1444,25 +1725,11 @@ impl Workbench {
             .ok();
         let ignore_id = listener.as_ref().map(|l| l.id.as_str());
         let current_port = listener.as_ref().map(|l| l.port);
-        let mut chosen = None;
-        for _ in 0..128 {
-            let bytes = uuid::Uuid::new_v4().into_bytes();
-            let raw = u16::from_le_bytes([bytes[0], bytes[1]]);
-            let candidate = 10_000 + (raw % 50_000);
-            if Some(candidate) == current_draft || Some(candidate) == current_port {
-                continue;
-            }
-            if !mcp_port_configured(&self.settings, &self.duts, candidate, ignore_id)
-                && self.mcp_port_is_free(
-                    candidate,
-                    self.dut_mcp_loopback_only(dut_id) || !self.settings.agent_access.lan_access,
-                )
-            {
-                chosen = Some(candidate);
-                break;
-            }
-        }
-        if let Some(port) = chosen {
+        let loopback_only =
+            self.dut_mcp_loopback_only(dut_id) || !self.settings.agent_access.lan_access;
+        if let Some(port) =
+            self.pick_random_free_mcp_port(current_draft, current_port, ignore_id, loopback_only)
+        {
             self.form.drafts.insert(In::DutMcpPort, port.to_string());
             self.form.reset_field(In::DutMcpPort);
         } else {
@@ -1591,7 +1858,7 @@ impl Workbench {
         match self.core.tools_install(tool_id, force) {
             Ok(()) => {
                 self.status_toast = Some(format!("Started downloading {tool_id}"));
-                self.refresh_usb_and_tools();
+                self.refresh_tools_status();
             }
             Err(err) => {
                 self.status_toast = Some(format!("Tool install failed: {err}"));
@@ -1614,12 +1881,21 @@ impl Workbench {
         }
     }
 
-    fn run_close_steps(&mut self, steps: &[CloseStep], cx: &mut Context<Self>) -> bool {
+    fn run_close_steps(
+        &mut self,
+        steps: &[CloseStep],
+        destroy_main_now: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let mut allow_destroy = false;
         for step in steps {
             match step {
                 CloseStep::ReleaseRelay => {
-                    self.release_active_hold();
+                    if self.quitting && !self.core.target().is_remote {
+                        self.active_relay_holds.clear();
+                    } else {
+                        self.release_all_holds();
+                    }
                 }
                 CloseStep::CloseFloat => {
                     self.close_float_window(cx);
@@ -1628,10 +1904,12 @@ impl Workbench {
                     self.release_prewarm();
                     self.release_monitor(None, cx);
                     self.close_tool_panel(None, cx);
-                    for dut_id in self.open_tabs.clone() {
-                        let _ = self.core.session_close(&dut_id);
+                    if self.core.target().is_remote || !self.quitting {
+                        for dut_id in self.open_tabs.clone() {
+                            let _ = self.core.session_close(&dut_id);
+                        }
                     }
-                    self.media_recording_active = false;
+                    self.side_panel.recording_sources.clear();
                 }
                 CloseStep::HideWindow => {
                     if let Some(tray) = self.tray.as_ref()
@@ -1641,11 +1919,10 @@ impl Workbench {
                         allow_destroy = false;
                     } else {
                         self.quitting = true;
-                        for dut_id in self.open_tabs.clone() {
-                            let _ = self.core.session_close(&dut_id);
-                        }
+                        let _ = self.run_close_steps(close_plan(CloseDisposition::Quit), false, cx);
+                        cx.quit();
                         if !self.self_test {
-                            self.core.shutdown_local_daemon();
+                            self.arm_exit_watchdog();
                         }
                         allow_destroy = true;
                     }
@@ -1655,8 +1932,11 @@ impl Workbench {
                     if !self.self_test {
                         self.core.shutdown_local_daemon();
                     }
-                    if let Some(tray) = self.tray.as_ref() {
+                    if let Some(tray) = self.tray.take() {
                         tray.remove();
+                    }
+                    if destroy_main_now && let Some(main) = self.main_window.take() {
+                        let _ = main.update(cx, |_, window, _| window.remove_window());
                     }
                     allow_destroy = true;
                 }
@@ -1665,22 +1945,62 @@ impl Workbench {
         allow_destroy
     }
 
+    fn arm_exit_watchdog(&self) {
+        let Some(exit_completed) = self.exit_completed.as_ref().map(Arc::clone) else {
+            return;
+        };
+        if self.watchdog_armed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("duthub-exit-watchdog".to_owned())
+            .spawn(move || {
+                const EXIT_TIMEOUT: Duration = Duration::from_secs(3);
+                const POLL_STEP: Duration = Duration::from_millis(50);
+                let deadline = Instant::now() + EXIT_TIMEOUT;
+                while Instant::now() < deadline {
+                    if exit_completed.load(Ordering::Acquire) {
+                        return;
+                    }
+                    std::thread::sleep(POLL_STEP);
+                }
+                if !exit_completed.load(Ordering::Acquire) {
+                    tracing::warn!(
+                        "desktop UI did not exit within 3s after quit; forcing process exit"
+                    );
+                    std::process::exit(0);
+                }
+            });
+    }
+
     fn quit_application(&mut self, cx: &mut Context<Self>) {
         if self.quitting {
             return;
         }
         self.quitting = true;
-        let _ = self.run_close_steps(close_plan(CloseDisposition::Quit), cx);
+        let _ = self.run_close_steps(close_plan(CloseDisposition::Quit), true, cx);
         cx.quit();
+        if !self.self_test {
+            self.arm_exit_watchdog();
+        }
     }
 
     fn handle_window_should_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.self_test || self.quitting {
-            let _ = self.run_close_steps(close_plan(CloseDisposition::Quit), cx);
+        if self.quitting {
+            return true;
+        }
+        if self.self_test {
+            self.quitting = true;
+            let _ = self.run_close_steps(close_plan(CloseDisposition::Quit), false, cx);
             return true;
         }
         let disposition = close_disposition(self.tray.is_some(), self.quitting);
-        self.run_close_steps(close_plan(disposition), cx)
+        let allow = self.run_close_steps(close_plan(disposition), false, cx);
+        if disposition == CloseDisposition::Quit {
+            cx.quit();
+            self.arm_exit_watchdog();
+        }
+        allow
     }
 
     fn activate_switcher_item(&mut self, item: SwitcherItem, cx: &mut Context<Self>) {
@@ -1714,10 +2034,7 @@ impl Workbench {
 
         // Global shortcut: Ctrl+Shift+K toggles the Herdr-style Local/Remote switcher.
         if ctrl && shift && key.eq_ignore_ascii_case("k") {
-            // Dismiss deferred dropdowns before the switcher popover covers them.
-            self.form.close_dropdown();
-            self.switcher.toggle();
-            self.focus_pending = true;
+            self.toggle_host_switcher();
             return;
         }
 
@@ -1770,7 +2087,7 @@ impl Workbench {
         if self.conn.open && key == "escape" {
             self.form.close_dropdown();
             if !self.conn.dirty && !window.has_active_dialog(cx) {
-                self.release_active_hold();
+                self.release_all_holds();
                 self.conn.open = false;
                 self.conn.editing_new_connection = false;
                 self.conn.new_connection = None;
@@ -1867,6 +2184,7 @@ impl Workbench {
             tabs_row = tabs_row.child(
                 div()
                     .id(SharedString::from(format!("tab-{dut_id}")))
+                    .test_support()
                     .h(px(28.0))
                     .px(px(10.0))
                     .rounded(px(6.0))
@@ -1889,6 +2207,7 @@ impl Workbench {
                     .child(
                         div()
                             .id(SharedString::from(format!("tab-close-{dut_id}")))
+                            .test_support()
                             .w(px(16.0))
                             .h(px(16.0))
                             .rounded(px(4.0))
@@ -1932,6 +2251,7 @@ impl Workbench {
                 // Hamburger menu -> Settings / Tools / Agent dropdown
                 div()
                     .id("tb-menu")
+                    .test_support()
                     .w(px(28.0))
                     .h(px(26.0))
                     .rounded(px(6.0))
@@ -1956,6 +2276,7 @@ impl Workbench {
                 // Herdr-style compact 2-line target switcher trigger (Screenshot 3 red arrow!)
                 div()
                     .id("tb-host-switcher")
+                    .test_support()
                     .h(px(30.0))
                     .px(px(8.0))
                     .rounded(px(6.0))
@@ -1989,9 +2310,7 @@ impl Workbench {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                            this.form.close_dropdown();
-                            this.switcher.toggle();
-                            this.focus_pending = true;
+                            this.toggle_host_switcher();
                             cx.notify();
                         }),
                     ),
@@ -2020,6 +2339,7 @@ impl Workbench {
                 // '+' New Connection button
                 div()
                     .id("tb-plus")
+                    .test_support()
                     .w(px(26.0))
                     .h(px(26.0))
                     .rounded(px(6.0))
@@ -2040,7 +2360,7 @@ impl Workbench {
                     ),
             )
             .child(div().flex_1())
-            .when(self.media_recording_active, |el| {
+            .when(self.side_panel.is_any_recording(), |el| {
                 el.child(
                     div()
                         .px(px(6.0))
@@ -2111,6 +2431,7 @@ impl Workbench {
         let item = |id: &'static str, icon_name: &'static str, text: &'static str| {
             div()
                 .id(id)
+                .test_support()
                 .flex()
                 .items_center()
                 .gap(px(10.0))
@@ -2126,6 +2447,7 @@ impl Workbench {
         };
         div()
             .id("ws-menu-popup")
+            .test_support()
             .absolute()
             .top(px(42.0))
             .left(px(8.0))
@@ -2353,6 +2675,7 @@ impl Workbench {
                 .child(
                     div()
                         .id(SharedString::from(format!("sw-item-{idx}")))
+                        .test_support()
                         .px(px(10.0))
                         .py(px(7.0))
                         .rounded(px(6.0))
@@ -2392,6 +2715,7 @@ impl Workbench {
 
         div()
             .id("switcher-backdrop")
+            .test_support()
             .absolute()
             .inset_0()
             .bg(gpui_kit::Rgba {
@@ -2414,6 +2738,7 @@ impl Workbench {
             .child(
                 div()
                     .id("switcher-card")
+                    .test_support()
                     .w(px(460.0))
                     .rounded(px(10.0))
                     .bg(p.surface)
@@ -2456,6 +2781,7 @@ impl Workbench {
                         // Footer: Add Remote Host... + Ctrl+Shift+K badge
                         div()
                             .id("sw-add-remote")
+                            .test_support()
                             .px(px(12.0))
                             .py(px(9.0))
                             .border_t_1()
@@ -2527,6 +2853,7 @@ impl Workbench {
             cards = cards.child(
                 div()
                     .id(SharedString::from(format!("home-card-{}", dut.id)))
+                    .test_support()
                     .w(px(196.0))
                     .p(px(14.0))
                     .rounded(px(10.0))
@@ -2983,6 +3310,7 @@ impl Workbench {
             let color = if primary { p.accent_contrast } else { p.muted };
             div()
                 .id(id)
+                .test_support()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -3469,11 +3797,11 @@ impl Render for Workbench {
             self.focus_pending = false;
             window.focus(&self.focus, cx);
         }
-        if self.holding_relay.is_some()
-            && (!window.is_window_active()
-                || (!self.conn.open && self.settings_overlay != Some(SettingsPage::Relay)))
+        if !self.active_relay_holds.is_empty()
+            && !self.conn.open
+            && self.settings_overlay != Some(SettingsPage::Relay)
         {
-            self.release_active_hold();
+            self.release_all_holds();
         }
         if let Some(scoped_id) = self.conn.scoped_dut_id.as_deref()
             && !self.conn.editing_new_connection
@@ -3629,7 +3957,19 @@ impl Render for Workbench {
 
         div()
             .id("workbench-root")
+            .test_support()
             .track_focus(&self.focus)
+            .key_context(crate::terminal_panel::TERMINAL_KEY_CONTEXT)
+            .on_action(
+                cx.listener(|this, _: &crate::terminal_panel::TerminalTab, window, cx| {
+                    this.handle_terminal_tab_action(false, window, cx);
+                }),
+            )
+            .on_action(cx.listener(
+                |this, _: &crate::terminal_panel::TerminalBackTab, window, cx| {
+                    this.handle_terminal_tab_action(true, window, cx);
+                },
+            ))
             .relative()
             .size_full()
             .bg(p.bg)
@@ -3649,7 +3989,6 @@ impl Render for Workbench {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _w, cx| {
-                    this.release_active_hold();
                     this.finish_terminal_selection(cx);
                     this.finish_shell_selection(cx);
                     cx.notify();
@@ -3658,7 +3997,6 @@ impl Render for Workbench {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _w, cx| {
-                    this.release_active_hold();
                     this.finish_terminal_selection(cx);
                     this.finish_shell_selection(cx);
                     cx.notify();
@@ -3675,6 +4013,7 @@ impl Render for Workbench {
                 el.child(
                     div()
                         .id("menu-backdrop")
+                        .test_support()
                         .absolute()
                         .inset_0()
                         .on_mouse_down(

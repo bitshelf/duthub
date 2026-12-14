@@ -34,3 +34,6 @@ pub mod theme;
 pub mod tray;
 pub mod tray_ui;
 pub mod workbench;
+
+#[cfg(test)]
+mod gpui_tests;

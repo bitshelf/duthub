@@ -45,6 +45,18 @@ const EXTRA_ICONS: &[(&str, &str)] = &[
         "info",
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>"##,
     ),
+    (
+        "camera",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>"##,
+    ),
+    (
+        "keyboard",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M8 16h8"/></svg>"##,
+    ),
+    (
+        "mouse",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="3" width="12" height="18" rx="6"/><path d="M12 7v4"/></svg>"##,
+    ),
 ];
 
 /// `icon("menu")` → gpui svg element (color controlled by `.text_color()`, size controlled by
@@ -150,6 +162,8 @@ mod tests {
         assert!(lookup("chevron-down").is_some());
         assert!(lookup("chevron-right").is_some());
         assert!(lookup("pin").is_some());
+        assert!(lookup("keyboard").is_some());
+        assert!(lookup("mouse").is_some());
         assert!(lookup("not-exist").is_none());
         // Every SVG carries a root stroke so GPUI can tint it via text_color.
         for (name, doc) in ICONS.iter().chain(EXTRA_ICONS.iter()) {
