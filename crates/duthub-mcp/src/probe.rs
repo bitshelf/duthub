@@ -73,9 +73,9 @@ pub fn list_tool_names(
         return Err(ProbeError::Invalid("timeout must be greater than 0".into()));
     }
 
-    // Plain HTTP loopback does not need TLS. Installing ring selects it for
+    // Plain HTTP loopback does not need TLS. Installing aws-lc-rs selects it for
     // https endpoints ahead of reqwest's built-in provider, matching the bridge.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

@@ -22,7 +22,7 @@ thiserror.workspace = true
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-openssl = { version = "0.10", features = ["vendored"] }
+openssl = { version = "0.10.82", features = ["vendored"] }
 
 [dev-dependencies]
 tempfile.workspace = true

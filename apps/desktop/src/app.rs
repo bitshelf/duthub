@@ -162,30 +162,30 @@ pub fn run_desktop_app(args: &[String], embedded_daemon: bool) -> ExitCode {
         let frames_in_view = frames_for_app.clone();
         let core_in_view = core_for_app.clone();
         let alerts_in_view = initial_alerts.clone();
-        let opened = gpui_kit::open_window(options, cx, move |_window, cx| {
+        let opening = gpui_kit::open_window(options, cx, move |_window, cx| {
             cx.new(|cx| {
                 Workbench::new(cx, core_in_view, alerts_in_view, frames_in_view, self_test)
             })
         });
 
-        if let Err(err) = opened {
-            eprintln!("duthub-desktop: failed to open main window: {err:#}");
-            if self_test {
-                let _ = core_for_app.daemon_shutdown();
+        let frames = frames_for_app.clone();
+        let core_shutdown = core_for_app.clone();
+        let cleanup_dir = self_test_dir.clone();
+        let failed_flag = failed_for_app.clone();
+        cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
+            if let Err(err) = opening.await {
+                eprintln!("duthub-desktop: failed to open main window: {err:#}");
+                if self_test {
+                    let _ = core_shutdown.daemon_shutdown();
+                }
+                failed_flag.store(true, Ordering::Release);
+                cx.update(|cx| cx.quit());
+                return;
             }
-            failed_for_app.store(true, Ordering::Release);
-            cx.quit();
-            return;
-        }
-        tracing::info!("main GPUI window opened");
-        cx.activate(true);
+            tracing::info!("main GPUI window opened");
+            cx.update(|cx| cx.activate(true));
 
-        if self_test {
-            let frames = frames_for_app.clone();
-            let core_shutdown = core_for_app.clone();
-            let cleanup_dir = self_test_dir.clone();
-            let failed_flag = failed_for_app.clone();
-            cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
+            if self_test {
                 cx.background_executor()
                     .timer(Duration::from_millis(900))
                     .await;
@@ -198,9 +198,7 @@ pub fn run_desktop_app(args: &[String], embedded_daemon: bool) -> ExitCode {
                     let _ = std::fs::remove_dir_all(dir);
                 }
                 if rendered == 0 || screen_seq == 0 {
-                    eprintln!(
-                        "SELF-TEST FAILED: frames={rendered} screen_seq={screen_seq}"
-                    );
+                    eprintln!("SELF-TEST FAILED: frames={rendered} screen_seq={screen_seq}");
                     failed_flag.store(true, Ordering::Release);
                     cx.update(|cx| cx.quit());
                     return;
@@ -210,9 +208,9 @@ pub fn run_desktop_app(args: &[String], embedded_daemon: bool) -> ExitCode {
                     env!("CARGO_PKG_VERSION")
                 );
                 cx.update(|cx| cx.quit());
-            })
-            .detach();
-        }
+            }
+        })
+        .detach();
     });
 
     // Guarantee the local companion daemon and all hardware resources (serial COM
