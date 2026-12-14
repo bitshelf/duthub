@@ -114,11 +114,8 @@ fn com8_reset_boot_live() {
             node: RELAY_PORT.into(),
             driver: "CH340".into(),
             channels: duthub_core::model::RelayChannels {
-                power: None,
                 reset: Some(1),
-                recovery: None,
-                maskrom: None,
-                power_key: None,
+                ..duthub_core::model::RelayChannels::default()
             },
         },
         mcp: duthub_core::model::McpConfig::StreamableHttp {

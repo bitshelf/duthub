@@ -143,6 +143,17 @@ impl AgentAccessSettings {
             .iter()
             .find(|cred| cred.listener_id.as_deref() == Some(listener_id))
     }
+
+    /// Return whether `cred` belongs to the global MCP endpoint (main or extra non-DUT listener).
+    #[must_use]
+    pub fn is_generic_credential(&self, cred: &AgentCredential) -> bool {
+        cred.listener_id.as_deref().is_none_or(|id| {
+            self.listeners
+                .iter()
+                .find(|listener| listener.id == id)
+                .is_none_or(|listener| listener.dut_id.is_none())
+        })
+    }
 }
 
 impl Default for AgentAccessSettings {

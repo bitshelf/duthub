@@ -29,6 +29,7 @@ enum CliAction {
         config_dir: Option<PathBuf>,
         workdir: Option<PathBuf>,
         idle_secs: u64,
+        parent_pid: Option<u32>,
         no_protocol_servers: bool,
     },
     Bridge {
@@ -50,6 +51,7 @@ fn parse_args(iter: impl IntoIterator<Item = String>) -> Result<CliAction, Strin
     let mut config_dir: Option<PathBuf> = None;
     let mut workdir: Option<PathBuf> = None;
     let mut idle_secs: u64 = 0;
+    let mut parent_pid: Option<u32> = None;
     let mut no_protocol_servers = false;
     let mut is_bridge = false;
     let mut allow_autostart = true;
@@ -80,6 +82,15 @@ fn parse_args(iter: impl IntoIterator<Item = String>) -> Result<CliAction, Strin
                     .parse::<u64>()
                     .map_err(|err| format!("invalid --idle-secs value {raw:?}: {err}"))?;
             }
+            "--parent-pid" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--parent-pid requires a PID integer".to_owned())?;
+                parent_pid = Some(
+                    raw.parse::<u32>()
+                        .map_err(|err| format!("invalid --parent-pid value {raw:?}: {err}"))?,
+                );
+            }
             "--no-autostart" => allow_autostart = false,
             "--no-protocol-servers" => no_protocol_servers = true,
             "--status" => is_status = true,
@@ -106,6 +117,7 @@ fn parse_args(iter: impl IntoIterator<Item = String>) -> Result<CliAction, Strin
         config_dir,
         workdir,
         idle_secs,
+        parent_pid,
         no_protocol_servers,
     })
 }
@@ -153,14 +165,16 @@ pub fn run_cli(args: impl IntoIterator<Item = String>) -> ExitCode {
         }
     };
 
-    rt.block_on(run_action(action))
+    let code = rt.block_on(run_action(action));
+    rt.shutdown_timeout(Duration::from_secs(2));
+    code
 }
 
 async fn run_action(action: CliAction) -> ExitCode {
     match action {
         CliAction::Help => {
             println!(
-                "duthubd {}\nUsage:\n  duthubd [--daemon] [--workdir <dir>] [--idle-secs <n>]\n  duthubd --status [--workdir <dir>]\n  duthubd --stop [--workdir <dir>]\n  duthubd bridge [--workdir <dir>] [--no-autostart]",
+                "duthubd {}\nUsage:\n  duthubd [--daemon] [--workdir <dir>] [--idle-secs <n>] [--parent-pid <pid>]\n  duthubd --status [--workdir <dir>]\n  duthubd --stop [--workdir <dir>]\n  duthubd bridge [--workdir <dir>] [--no-autostart]",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
@@ -211,6 +225,7 @@ async fn run_action(action: CliAction) -> ExitCode {
             config_dir,
             workdir,
             idle_secs,
+            parent_pid,
             no_protocol_servers,
         } => {
             let (cfg, work_dir, artifact_root) =
@@ -220,6 +235,7 @@ async fn run_action(action: CliAction) -> ExitCode {
                 work_dir,
                 artifact_root,
                 idle_secs,
+                parent_pid,
                 !no_protocol_servers,
             )
             .await
@@ -265,6 +281,7 @@ async fn run_daemon(
     work_dir: PathBuf,
     artifact_root: PathBuf,
     idle_secs: u64,
+    parent_pid: Option<u32>,
     start_protocol_servers: bool,
 ) -> Result<(), DaemonExit> {
     std::fs::create_dir_all(&config_dir)
@@ -276,7 +293,27 @@ async fn run_daemon(
     let _instance_guard = duthub_platform::single_instance::acquire(&instance_name)
         .map_err(|_| DaemonExit::AlreadyRunning)?;
 
-    let _job_guard = duthub_platform::job::contain_current_process().ok();
+    let parent_watch = match parent_pid {
+        Some(pid) => duthub_platform::parent_watch::ParentExitWatcher::watch(pid)
+            .context("failed to watch parent UI process")
+            .map_err(DaemonExit::Fatal)?,
+        None => None,
+    };
+    if parent_pid.is_some() && parent_watch.is_none() {
+        tracing::info!(
+            ?parent_pid,
+            "parent UI process already exited before daemon startup completed"
+        );
+        return Ok(());
+    }
+    let job_guard = duthub_platform::job::contain_current_process().ok();
+    let (parent_cancel, mut parent_wait) = match parent_watch {
+        Some((watcher, cancel)) => (
+            Some(cancel),
+            Some(tokio::task::spawn_blocking(move || watcher.wait())),
+        ),
+        None => (None, None),
+    };
 
     let secrets = default_secret_store(&config_dir);
     duthub_core::keys::install_default_secret_store(secrets.clone());
@@ -365,6 +402,21 @@ async fn run_daemon(
             () = wait_for_termination_signal() => {
                 break;
             }
+            parent_exited = async {
+                match parent_wait.as_mut() {
+                    Some(handle) => matches!(handle.await, Ok(true)),
+                    None => std::future::pending::<bool>().await,
+                }
+            } => {
+                if parent_exited {
+                    tracing::info!(
+                        ?parent_pid,
+                        "parent UI process exited; shutting down companion daemon"
+                    );
+                    break;
+                }
+                parent_wait = None;
+            }
             _ = idle_tick.tick(), if idle_secs > 0 => {
                 let clients = ctx.connected_clients.load(Ordering::Acquire);
                 if clients == 0 && !core.has_active_work() {
@@ -379,10 +431,25 @@ async fn run_daemon(
         }
     }
 
-    let core_for_shutdown = core.clone();
-    let _ = tokio::task::spawn_blocking(move || core_for_shutdown.shutdown()).await;
+    drop(parent_cancel);
     remove_daemon_record(&config_dir);
     drop(listener);
+    let core_for_shutdown = core.clone();
+    let shutdown_done = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || core_for_shutdown.shutdown()),
+    )
+    .await;
+    if shutdown_done.is_err() {
+        tracing::warn!("daemon shutdown exceeded 5s timeout; forcing process exit");
+        if let Some(job) = job_guard {
+            job.leak_until_process_exit();
+        }
+        std::process::exit(0);
+    }
+    if let Some(job) = job_guard {
+        job.leak_until_process_exit();
+    }
     Ok(())
 }
 

@@ -117,10 +117,7 @@ mod real_probe_tests {
                 driver: "CH340".into(),
                 channels: RelayChannels {
                     power: Some(1),
-                    reset: None,
-                    recovery: None,
-                    maskrom: None,
-                    power_key: None,
+                    ..RelayChannels::default()
                 },
             },
             mcp: McpConfig::StreamableHttp {

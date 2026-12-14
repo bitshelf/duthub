@@ -369,6 +369,7 @@ pub fn spawn_http_listener_on(
             if let Err(error) = result {
                 eprintln!("[mcp] HTTP listener stopped: {error}");
             }
+            rt.shutdown_timeout(Duration::from_millis(250));
         })
         .map_err(|e| format!("failed to spawn the MCP HTTP thread: {e}"))?;
     Ok(ListenerHandle {
@@ -508,7 +509,7 @@ async fn serve_listener(
                         _ = conn.as_mut() => {}
                         _ = conn_close.changed() => {
                             conn.as_mut().graceful_shutdown();
-                            let _ = tokio::time::timeout(Duration::from_secs(2), conn).await;
+                            let _ = tokio::time::timeout(Duration::from_millis(300), conn).await;
                         }
                     }
                 });
@@ -518,7 +519,7 @@ async fn serve_listener(
         }
     }
 
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+    let _ = tokio::time::timeout(Duration::from_millis(300), async {
         while conns.join_next().await.is_some() {}
     })
     .await;

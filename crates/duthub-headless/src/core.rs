@@ -30,7 +30,10 @@ use duthub_core::ipc::{
 };
 use duthub_core::keys::SecretStore;
 use duthub_core::lease::{ControlLeaseManager, WriteIdentity};
-use duthub_core::model::{AlertSettings, DutConfig, DutsFile, RelayConfig, SettingsFile};
+use duthub_core::model::{
+    AlertSettings, DEFAULT_AUX_CAPTURE_DESC, DEFAULT_CAMERA_CAPTURE_DESC,
+    DEFAULT_HDMI_CAPTURE_DESC, DutConfig, DutsFile, RelayChannels, RelayConfig, SettingsFile,
+};
 use duthub_core::node::{DutNode, DutNodeSummary, NodeRecipe, RecipeStep, ResourceConflict};
 use duthub_core::util::{lock_unpoisoned, unix_ms, write_unpoisoned};
 use duthub_core::{ApprovalManager, ControlBackend};
@@ -42,7 +45,9 @@ use duthub_device::{DeviceService, SerialLogOptions};
 use duthub_hid::{HidBackend, MockHidBackend};
 use duthub_mcp::auth_http::AccessContext;
 use duthub_mcp::snapshot::{SnapshotDut, SnapshotLine, StateSnapshot};
-use duthub_mcp::state::{McpState, RelayBrief, RelayChannelsBrief, SerialBindInfo};
+use duthub_mcp::state::{
+    CaptureBrief, McpState, RelayBrief, RelayChannelsBrief, RelayKeyBrief, SerialBindInfo,
+};
 use duthub_media::{
     DeviceWatchEvent, DeviceWatchService, MediaManager, RealDeviceProbe, Source as MediaSource,
     WatchedMedia, WatchedUsb,
@@ -540,9 +545,10 @@ impl DaemonCore {
         });
 
         // Ensure every enabled DUT has a dedicated MCP listener and its
-        // daemon-owned Bearer credential before subsystems bind sockets or
-        // expose snapshots.
+        // daemon-owned Bearer credential, and ensure at least one global MCP
+        // credential exists before subsystems bind sockets or expose snapshots.
         core.ensure_dut_mcp_endpoints(&duts);
+        core.ensure_global_mcp_credential();
         let settings = core.config.settings();
 
         // Apply initial config to every subsystem.
@@ -1357,7 +1363,8 @@ impl DaemonCore {
         self.relay_probe
             .set_channels(&board_probe_channels(&duts.relay_boards, &duts.duts));
         self.relay_watch.sync_boards(&duts.relay_boards);
-        lock_unpoisoned(&self.media).reconcile_bindings(&duts.duts);
+        let teardown = { lock_unpoisoned(&self.media).reconcile_bindings(&duts.duts) };
+        drop(teardown);
         self.probes.reconcile_duts(duts);
         let settings = self.config.settings();
         if self.protocol_servers_started.load(Ordering::Acquire) {
@@ -1472,10 +1479,10 @@ impl DaemonCore {
                     let brief_channels = RelayChannelsBrief {
                         power: channels.power,
                         reset: channels.reset,
-                        recovery: channels.recovery,
-                        maskrom: channels.maskrom,
                         power_key: channels.power_key,
+                        download: channels.download,
                     };
+                    let keys = build_relay_key_briefs(channels);
                     let capabilities = brief_channels.capabilities();
                     Some(RelayBrief {
                         mode: "usb_serial".into(),
@@ -1488,6 +1495,7 @@ impl DaemonCore {
                         driver: Some(driver.clone()),
                         power_outlet: None,
                         channels: brief_channels,
+                        keys,
                         capabilities,
                     })
                 }
@@ -1499,6 +1507,7 @@ impl DaemonCore {
                     driver: None,
                     power_outlet: Some(outlets.power),
                     channels: RelayChannelsBrief::default(),
+                    keys: Vec::new(),
                     capabilities: vec!["power".into()],
                 }),
                 RelayConfig::UsbBoard { board_id, .. } => Some(RelayBrief {
@@ -1509,9 +1518,11 @@ impl DaemonCore {
                     driver: None,
                     power_outlet: None,
                     channels: RelayChannelsBrief::default(),
+                    keys: Vec::new(),
                     capabilities: Vec::new(),
                 }),
             };
+            let captures = build_capture_briefs(&dut.media);
             snap_duts.push(SnapshotDut {
                 dut_id: dut.id.clone(),
                 name: dut.name.clone(),
@@ -1525,6 +1536,7 @@ impl DaemonCore {
                 adb_serial: (dut.adb.tool != "hdc" && !dut.adb.serial.trim().is_empty())
                     .then(|| dut.adb.serial.clone()),
                 relay: relay_brief,
+                captures,
                 mcp_label: None,
                 lines,
             });
@@ -1689,7 +1701,8 @@ impl DaemonCore {
         let duts = self.config.duts();
 
         // 1. Media capture demand ledger & op queue.
-        lock_unpoisoned(&self.media).tick(&duts.duts);
+        let teardown = { lock_unpoisoned(&self.media).tick(&duts.duts) };
+        drop(teardown);
 
         // 2. Heartbeat probes and alert drain.
         let _ = self.heartbeat.tick();
@@ -1936,7 +1949,8 @@ impl DaemonCore {
         self.holds.release_all();
 
         // Step 3: Stop media recordings & ffmpeg subprocesses.
-        lock_unpoisoned(&self.media).stop_all();
+        let teardown = { lock_unpoisoned(&self.media).stop_all() };
+        drop(teardown);
 
         // Step 4: Stop OpenOCD probe sessions.
         self.probes.shutdown();
@@ -1978,7 +1992,15 @@ impl DaemonCore {
             task.abort();
         }
         if let Some(handle) = lock_unpoisoned(&self.watch_thread).take() {
-            let _ = handle.join();
+            // Wait briefly for the 500 ms watch loop to exit on its own, without
+            // blocking daemon shutdown on a multi-second device probe (`ffmpeg`/`adb`).
+            let watch_deadline = Instant::now() + Duration::from_millis(300);
+            while !handle.is_finished() && Instant::now() < watch_deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
         }
     }
 
@@ -2107,6 +2129,65 @@ impl DaemonCore {
         }
     }
 
+    /// Ensure at least one global MCP credential exists with a non-empty Bearer token.
+    ///
+    /// Newly created default credentials follow the deny-by-default model (`grants` starts
+    /// empty until the operator checks DUT actions). Returns `true` when settings changed.
+    pub fn ensure_global_mcp_credential(&self) -> bool {
+        let mut changed = false;
+        let updated = self.config.update_settings_internal(|settings| {
+            let mut mutated = false;
+            let has_generic = settings
+                .agent_access
+                .agents
+                .iter()
+                .any(|cred| settings.agent_access.is_generic_credential(cred));
+            if has_generic {
+                let listeners = settings.agent_access.listeners.clone();
+                for cred in &mut settings.agent_access.agents {
+                    let is_generic = cred.listener_id.as_deref().is_none_or(|id| {
+                        listeners
+                            .iter()
+                            .find(|listener| listener.id == id)
+                            .is_none_or(|listener| listener.dut_id.is_none())
+                    });
+                    if is_generic && cred.token.trim().is_empty() {
+                        cred.token = generate_token();
+                        mutated = true;
+                    }
+                }
+            } else {
+                settings.agent_access.agents.push(AgentCredential {
+                    id: format!(
+                        "cred-default-{}",
+                        &uuid::Uuid::new_v4().simple().to_string()[..8]
+                    ),
+                    listener_id: None,
+                    agent_name: "Default".to_owned(),
+                    token: generate_token(),
+                    enabled: true,
+                    grants: Vec::new(),
+                });
+                mutated = true;
+            }
+            changed = mutated;
+            mutated
+        });
+        match updated {
+            Ok(revisions) if changed => {
+                let saved = self.config.settings();
+                self.apply_settings_side_effects(&saved);
+                self.emit_config_changed(ConfigKind::Settings, revisions);
+                true
+            }
+            Ok(_) => false,
+            Err(error) => {
+                tracing::warn!(%error, "failed to provision default global MCP credential");
+                false
+            }
+        }
+    }
+
     /// Underlying A2A runtime handle so async callers can drop mutex guards before awaiting.
     #[must_use]
     pub fn a2a_inner(&self) -> Option<Arc<duthub_a2a::listener::A2aRuntime>> {
@@ -2161,8 +2242,8 @@ fn allocate_mcp_port_from(
     })
 }
 
-/// Resolve a symbolic relay role (`power`, `reset`, `recovery`, `maskrom`, `power_key`)
-/// or numeric channel string (`1`..`8`) against a DUT's resolved relay config.
+/// Resolve a symbolic relay role (`power`, `reset`, `power_key`, `download`),
+/// custom key id/name, or numeric channel string (`1`..`8`) against a DUT's resolved relay config.
 #[must_use]
 pub fn resolve_relay_channel(
     dut: &DutConfig,
@@ -2182,11 +2263,69 @@ pub fn resolve_relay_channel(
     match trimmed.to_ascii_lowercase().as_str() {
         "power" => channels.power,
         "reset" => channels.reset,
-        "recovery" | "loader" => channels.recovery,
-        "maskrom" => channels.maskrom,
         "power_key" | "powerkey" | "power-key" => channels.power_key,
-        _ => None,
+        "download" => channels.download,
+        _ => channels.find_custom_key(trimmed).and_then(|k| k.channel),
     }
+}
+
+fn build_relay_key_briefs(channels: &RelayChannels) -> Vec<RelayKeyBrief> {
+    let mut keys = Vec::new();
+    for (id, name, ch) in [
+        ("power", "Power", channels.power),
+        ("reset", "Reset", channels.reset),
+        ("powerKey", "Power Key", channels.power_key),
+        ("download", "Download", channels.download),
+    ] {
+        if let Some(channel) = ch {
+            keys.push(RelayKeyBrief {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                description: channels.builtin_description(id).to_owned(),
+                channel,
+                builtin: true,
+            });
+        }
+    }
+    for custom in &channels.custom_keys {
+        if let Some(channel) = custom.channel {
+            let name = if custom.name.trim().is_empty() {
+                custom.id.clone()
+            } else {
+                custom.name.trim().to_owned()
+            };
+            keys.push(RelayKeyBrief {
+                id: custom.id.clone(),
+                name,
+                description: custom.description.trim().to_owned(),
+                channel,
+                builtin: false,
+            });
+        }
+    }
+    keys
+}
+
+fn build_capture_briefs(media: &duthub_core::model::DutMediaConfig) -> Vec<CaptureBrief> {
+    if !media.is_enabled() {
+        return Vec::new();
+    }
+    MediaSource::sources(media)
+        .map(|src| {
+            let input = src.input(media);
+            let default_desc = match src {
+                MediaSource::Hdmi => DEFAULT_HDMI_CAPTURE_DESC,
+                MediaSource::Camera => DEFAULT_CAMERA_CAPTURE_DESC,
+                MediaSource::Device(_) => DEFAULT_AUX_CAPTURE_DESC,
+            };
+            CaptureBrief {
+                key: src.key().into_owned(),
+                name: src.named_label(media).to_owned(),
+                description: input.effective_description(default_desc).to_owned(),
+                has_video: input.has_video(),
+            }
+        })
+        .collect()
 }
 
 fn is_serial_connected_notice(text: &str) -> bool {
@@ -2346,9 +2485,8 @@ mod tests {
                 channels: RelayChannels {
                     power: Some(1),
                     reset: Some(2),
-                    recovery: Some(3),
-                    maskrom: None,
-                    power_key: None,
+                    download: Some(3),
+                    ..RelayChannels::default()
                 },
             },
             mcp: McpConfig::StreamableHttp { url: String::new() },
@@ -2372,7 +2510,7 @@ mod tests {
         let summary = core.describe_node("board-a").expect("describe node");
         assert_eq!(summary.dut_id, "board-a");
         assert!(summary.recipes.contains(&NodeRecipe::Reboot));
-        assert!(summary.recipes.contains(&NodeRecipe::RebootIntoLoader));
+        assert!(summary.recipes.contains(&NodeRecipe::RebootIntoDownload));
 
         let hid_res = core
             .mcp_state()
@@ -2658,5 +2796,62 @@ mod tests {
             "Could not connect to COM8: Access is denied"
         ));
         assert!(!is_serial_connected_notice(""));
+    }
+
+    #[test]
+    fn ensure_global_mcp_credential_provisions_default_and_is_idempotent() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let core = DaemonCore::start(test_options(tmp.path())).expect("start core");
+
+        let settings = core.config().settings();
+        let generics: Vec<&AgentCredential> = settings
+            .agent_access
+            .agents
+            .iter()
+            .filter(|cred| settings.agent_access.is_generic_credential(cred))
+            .collect();
+        assert_eq!(
+            generics.len(),
+            1,
+            "startup should provision one default global credential"
+        );
+        assert!(generics[0].token.starts_with("dth-"));
+        assert!(generics[0].enabled);
+        assert!(
+            generics[0].grants.is_empty(),
+            "default credential must remain deny-by-default"
+        );
+
+        let first_id = generics[0].id.clone();
+        assert!(
+            !core.ensure_global_mcp_credential(),
+            "repeating provisioning when a valid global credential exists must be a no-op"
+        );
+        let after = core.config().settings();
+        let generics_after: Vec<&AgentCredential> = after
+            .agent_access
+            .agents
+            .iter()
+            .filter(|cred| after.agent_access.is_generic_credential(cred))
+            .collect();
+        assert_eq!(generics_after.len(), 1);
+        assert_eq!(generics_after[0].id, first_id);
+
+        // Deleting the last global credential must immediately re-provision a fresh one.
+        let _ = core
+            .mcp_credential_delete(&first_id)
+            .expect("delete credential");
+        let after_delete = core.config().settings();
+        let generics_reprovisioned: Vec<&AgentCredential> = after_delete
+            .agent_access
+            .agents
+            .iter()
+            .filter(|cred| after_delete.agent_access.is_generic_credential(cred))
+            .collect();
+        assert_eq!(generics_reprovisioned.len(), 1);
+        assert_ne!(generics_reprovisioned[0].id, first_id);
+        assert!(generics_reprovisioned[0].token.starts_with("dth-"));
+
+        core.shutdown();
     }
 }

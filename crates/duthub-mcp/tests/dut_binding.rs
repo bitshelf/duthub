@@ -89,6 +89,7 @@ impl McpState for FixtureState {
             },
             adb_serial: Some(adb.into()),
             relay: None,
+            captures: Vec::new(),
             mcp_label: None,
             session_lines: Some(2),
         })

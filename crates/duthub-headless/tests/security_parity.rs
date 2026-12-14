@@ -111,9 +111,7 @@ fn sample_dut(id: &str) -> DutConfig {
         channels: RelayChannels {
             power: Some(2),
             reset: Some(3),
-            recovery: None,
-            maskrom: None,
-            power_key: None,
+            ..RelayChannels::default()
         },
     };
     dut

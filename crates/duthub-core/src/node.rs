@@ -14,17 +14,20 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::agent_access::DutAction;
-use crate::model::{DutConfig, DutsFile, RelayConfig};
+use crate::model::{
+    DEFAULT_AUX_CAPTURE_DESC, DEFAULT_CAMERA_CAPTURE_DESC, DEFAULT_HDMI_CAPTURE_DESC, DutConfig,
+    DutsFile, RelayConfig,
+};
 
 /// Logical role of a relay channel wired to a DUT.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RelayRole {
     Power,
     Reset,
-    Recovery,
-    Maskrom,
     PowerKey,
+    Download,
+    Custom(String),
 }
 
 /// One resolved hardware resource bound to a [`DutNode`].
@@ -44,6 +47,8 @@ pub enum NodeResource {
         node: String,
         driver: String,
         channel: u8,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        description: String,
     },
     SnmpPower {
         address: String,
@@ -55,6 +60,10 @@ pub enum NodeResource {
     },
     Capture {
         source: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        name: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        description: String,
         input: String,
     },
     OpenOcd {
@@ -80,8 +89,7 @@ pub enum NodeCapability {
     UartConsole,
     Power,
     Reset,
-    EnterLoader,
-    EnterMaskrom,
+    EnterDownload,
     AdbShell,
     VideoCapture,
     Flash,
@@ -95,8 +103,7 @@ pub enum NodeCapability {
 #[non_exhaustive]
 pub enum NodeRecipe {
     Reboot,
-    RebootIntoLoader,
-    RebootIntoMaskrom,
+    RebootIntoDownload,
 }
 
 impl NodeRecipe {
@@ -104,8 +111,7 @@ impl NodeRecipe {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Reboot => "reboot",
-            Self::RebootIntoLoader => "reboot_into_loader",
-            Self::RebootIntoMaskrom => "reboot_into_maskrom",
+            Self::RebootIntoDownload => "reboot_into_download",
         }
     }
 
@@ -113,8 +119,7 @@ impl NodeRecipe {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
             "reboot" => Some(Self::Reboot),
-            "reboot_into_loader" => Some(Self::RebootIntoLoader),
-            "reboot_into_maskrom" => Some(Self::RebootIntoMaskrom),
+            "reboot_into_download" => Some(Self::RebootIntoDownload),
             _ => None,
         }
     }
@@ -127,8 +132,7 @@ impl NodeRecipe {
 pub enum RecipeStep {
     PowerCycle,
     Reset,
-    EnterLoader,
-    EnterMaskrom,
+    EnterDownload,
 }
 
 impl RecipeStep {
@@ -138,7 +142,7 @@ impl RecipeStep {
         match self {
             Self::PowerCycle => DutAction::Power,
             Self::Reset => DutAction::Reset,
-            Self::EnterLoader | Self::EnterMaskrom => DutAction::Relay,
+            Self::EnterDownload => DutAction::Relay,
         }
     }
 }
@@ -249,12 +253,11 @@ impl<'a> DutNode<'a> {
                 channels,
                 ..
             } => {
-                for (role, channel) in [
-                    (RelayRole::Power, channels.power),
-                    (RelayRole::Reset, channels.reset),
-                    (RelayRole::Recovery, channels.recovery),
-                    (RelayRole::Maskrom, channels.maskrom),
-                    (RelayRole::PowerKey, channels.power_key),
+                for (role, role_key, channel) in [
+                    (RelayRole::Power, "power", channels.power),
+                    (RelayRole::Reset, "reset", channels.reset),
+                    (RelayRole::PowerKey, "powerKey", channels.power_key),
+                    (RelayRole::Download, "download", channels.download),
                 ] {
                     if let Some(ch) = channel {
                         out.push(NodeResource::Relay {
@@ -263,6 +266,24 @@ impl<'a> DutNode<'a> {
                             node: node.clone(),
                             driver: driver.clone(),
                             channel: ch,
+                            description: channels.builtin_description(role_key).to_owned(),
+                        });
+                    }
+                }
+                for key in &channels.custom_keys {
+                    if let Some(ch) = key.channel {
+                        let key_label = if key.name.trim().is_empty() {
+                            key.id.clone()
+                        } else {
+                            key.name.trim().to_owned()
+                        };
+                        out.push(NodeResource::Relay {
+                            role: RelayRole::Custom(key_label),
+                            board_id: board_id.clone(),
+                            node: node.clone(),
+                            driver: driver.clone(),
+                            channel: ch,
+                            description: key.description.trim().to_owned(),
                         });
                     }
                 }
@@ -288,14 +309,54 @@ impl<'a> DutNode<'a> {
         if self.dut.media.hdmi.has_video() {
             out.push(NodeResource::Capture {
                 source: "hdmi".to_owned(),
+                name: if self.dut.media.hdmi.name.trim().is_empty() {
+                    "HDMI".to_owned()
+                } else {
+                    self.dut.media.hdmi.name.trim().to_owned()
+                },
+                description: self
+                    .dut
+                    .media
+                    .hdmi
+                    .effective_description(DEFAULT_HDMI_CAPTURE_DESC)
+                    .to_owned(),
                 input: self.dut.media.hdmi.video.clone(),
             });
         }
         if self.dut.media.camera.has_video() {
             out.push(NodeResource::Capture {
                 source: "camera".to_owned(),
+                name: if self.dut.media.camera.name.trim().is_empty() {
+                    "Camera".to_owned()
+                } else {
+                    self.dut.media.camera.name.trim().to_owned()
+                },
+                description: self
+                    .dut
+                    .media
+                    .camera
+                    .effective_description(DEFAULT_CAMERA_CAPTURE_DESC)
+                    .to_owned(),
                 input: self.dut.media.camera.video.clone(),
             });
+        }
+        for (idx, dev) in self.dut.media.devices.iter().enumerate() {
+            if dev.input.has_video() {
+                let name = if dev.input.name.trim().is_empty() {
+                    format!("Capture {}", idx + 1)
+                } else {
+                    dev.input.name.trim().to_owned()
+                };
+                out.push(NodeResource::Capture {
+                    source: format!("capture-{}", dev.id),
+                    name,
+                    description: dev
+                        .input
+                        .effective_description(DEFAULT_AUX_CAPTURE_DESC)
+                        .to_owned(),
+                    input: dev.input.video.clone(),
+                });
+            }
         }
 
         if self.dut.openocd.enabled {
@@ -320,18 +381,15 @@ impl<'a> DutNode<'a> {
         out
     }
 
-    fn relay_flags(&self) -> (bool, bool, bool, bool) {
+    fn relay_flags(&self) -> (bool, bool, bool) {
         match self.file.resolve_relay(&self.dut.relay) {
             RelayConfig::UsbSerial { channels, .. } => (
                 channels.power.is_some(),
                 channels.reset.is_some(),
-                channels.recovery.is_some(),
-                channels.maskrom.is_some(),
+                channels.download.is_some(),
             ),
-            RelayConfig::SnmpPdu { snmp, .. } => {
-                (!snmp.address.trim().is_empty(), false, false, false)
-            }
-            RelayConfig::Disabled | RelayConfig::UsbBoard { .. } => (false, false, false, false),
+            RelayConfig::SnmpPdu { snmp, .. } => (!snmp.address.trim().is_empty(), false, false),
+            RelayConfig::Disabled | RelayConfig::UsbBoard { .. } => (false, false, false),
         }
     }
 
@@ -342,23 +400,23 @@ impl<'a> DutNode<'a> {
         if !self.dut.serial.port.trim().is_empty() {
             caps.push(NodeCapability::UartConsole);
         }
-        let (has_power, has_reset, has_recovery, has_maskrom) = self.relay_flags();
+        let (has_power, has_reset, has_download) = self.relay_flags();
         if has_power {
             caps.push(NodeCapability::Power);
         }
         if has_reset {
             caps.push(NodeCapability::Reset);
         }
-        if has_recovery && (has_reset || has_power) {
-            caps.push(NodeCapability::EnterLoader);
-        }
-        if has_maskrom && (has_reset || has_power) {
-            caps.push(NodeCapability::EnterMaskrom);
+        if has_download && (has_reset || has_power) {
+            caps.push(NodeCapability::EnterDownload);
         }
         if self.dut.adb.mode != "disabled" {
             caps.push(NodeCapability::AdbShell);
         }
-        if self.dut.media.hdmi.has_video() || self.dut.media.camera.has_video() {
+        if self.dut.media.hdmi.has_video()
+            || self.dut.media.camera.has_video()
+            || self.dut.media.devices.iter().any(|d| d.input.has_video())
+        {
             caps.push(NodeCapability::VideoCapture);
         }
         if !self.dut.flash.executable.trim().is_empty()
@@ -383,14 +441,10 @@ impl<'a> DutNode<'a> {
     /// Recipes that can currently be planned on this node.
     #[must_use]
     pub fn recipes(&self) -> Vec<NodeRecipe> {
-        [
-            NodeRecipe::Reboot,
-            NodeRecipe::RebootIntoLoader,
-            NodeRecipe::RebootIntoMaskrom,
-        ]
-        .into_iter()
-        .filter(|recipe| plan_recipe(self, *recipe).is_ok())
-        .collect()
+        [NodeRecipe::Reboot, NodeRecipe::RebootIntoDownload]
+            .into_iter()
+            .filter(|recipe| plan_recipe(self, *recipe).is_ok())
+            .collect()
     }
 
     /// Build a serializable summary snapshot for IPC or MCP `dut_node(describe)`.
@@ -408,7 +462,7 @@ impl<'a> DutNode<'a> {
 
 /// Plan an ordered list of atomic [`RecipeStep`]s for `recipe` on `node`.
 pub fn plan_recipe(node: &DutNode<'_>, recipe: NodeRecipe) -> Result<Vec<RecipeStep>, RecipeError> {
-    let (has_power, has_reset, has_recovery, has_maskrom) = node.relay_flags();
+    let (has_power, has_reset, has_download) = node.relay_flags();
     match recipe {
         NodeRecipe::Reboot => {
             if has_power {
@@ -423,25 +477,14 @@ pub fn plan_recipe(node: &DutNode<'_>, recipe: NodeRecipe) -> Result<Vec<RecipeS
                 })
             }
         }
-        NodeRecipe::RebootIntoLoader => {
-            if has_recovery && (has_reset || has_power) {
-                Ok(vec![RecipeStep::EnterLoader])
+        NodeRecipe::RebootIntoDownload => {
+            if has_download && (has_reset || has_power) {
+                Ok(vec![RecipeStep::EnterDownload])
             } else {
                 Err(RecipeError::Unavailable {
                     dut_id: node.id().to_owned(),
                     recipe: recipe.as_str(),
-                    missing: "relay recovery plus reset or power channel",
-                })
-            }
-        }
-        NodeRecipe::RebootIntoMaskrom => {
-            if has_maskrom && (has_reset || has_power) {
-                Ok(vec![RecipeStep::EnterMaskrom])
-            } else {
-                Err(RecipeError::Unavailable {
-                    dut_id: node.id().to_owned(),
-                    recipe: recipe.as_str(),
-                    missing: "relay maskrom plus reset or power channel",
+                    missing: "relay download plus reset or power channel",
                 })
             }
         }

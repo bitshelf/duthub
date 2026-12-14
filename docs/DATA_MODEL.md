@@ -59,10 +59,10 @@ several desktops pre-warms for every connected client.
 `DutConfig` preserves 100% backward-compatible camelCase serde fields and adds optional node attachments:
 
 - `serial`: UART port, baud, line ending, scrollback, boot reference.
-- `relay`: USB serial / USB board / SNMP PDU channels (`power`, `reset`, `recovery`, `maskrom`, `powerKey`). A relay board `driver` must resolve through `RelayDriverKind` (`CH340` today; empty, `ch340`, and the legacy `usb-serial-relay` fallback map to it, unknown ids are rejected).
+- `relay`: USB serial / USB board / SNMP PDU channels (`power`, `reset`, `powerKey`, `download`, `descriptions`, `customKeys`). A relay board `driver` must resolve through `RelayDriverKind` (`CH340` today; empty, `ch340`, and the legacy `usb-serial-relay` fallback map to it, unknown ids are rejected).
 - `adb`: ADB / HDC device binding.
-- `media`: HDMI / camera capture bindings.
+- `media`: HDMI / camera / custom capture bindings with optional `description`.
 - `openocd`: Optional `OpenOcdConfig` (`enabled`, `host`, `tclPort`, `configFiles`, `interface`).
 - `hid`: Optional `HidConfig` (`enabled`, `backend`, `devicePath`, `vid`, `pid`).
 
-`duthub_core::node::DutNode` aggregates all resources for one board, computes `NodeCapability` flags, validates cross-DUT resource conflicts (`validate_node_resources`), and compiles named compound recipes (`reboot`, `reboot_into_loader`, `reboot_into_maskrom`) into ordered atomic `RecipeStep`s (`plan_recipe`).
+`duthub_core::node::DutNode` aggregates all resources for one board, computes `NodeCapability` flags, validates cross-DUT resource conflicts (`validate_node_resources`), and compiles named compound recipes (`reboot`, `reboot_into_download`) into ordered atomic `RecipeStep`s (`plan_recipe`).
