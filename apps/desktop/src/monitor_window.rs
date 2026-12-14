@@ -349,6 +349,21 @@ impl FloatMonitor {
         true
     }
 
+    /// Update the palette pushed from `Workbench`; returns whether it changed.
+    fn set_palette(&mut self, p: &'static Palette) -> bool {
+        if std::ptr::eq(self.p, p) {
+            return false;
+        }
+        self.p = p;
+        true
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn palette(&self) -> &'static Palette {
+        self.p
+    }
+
     fn toggle_topmost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next_top = !self.topmost;
         if let Err(err) = set_window_topmost(window, next_top) {
@@ -420,10 +435,11 @@ fn float_icon_button(
 
 impl Render for FloatMonitor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self
-            .workbench
-            .upgrade()
-            .map_or(self.p, |wb| wb.read(cx).palette());
+        // Never read `self.workbench` during `render`: `App::open_window` draws the
+        // initial frame synchronously while `Workbench` is still leased by the click
+        // handler that opened the float window. Theme changes are pushed via
+        // `Workbench::sync_float_palette`.
+        let p = self.p;
         let hud_bg = Rgba {
             a: 0.88,
             ..p.surface
@@ -701,6 +717,23 @@ impl Workbench {
         });
     }
 
+    /// Push the active theme palette into the float window without reading
+    /// `Workbench` re-entrantly from `FloatMonitor::render`.
+    pub(crate) fn sync_float_palette(&self, cx: &mut Context<Self>) {
+        if !self.float_window_live(cx) {
+            return;
+        }
+        let Some(float) = self.frame_pump.float_handle() else {
+            return;
+        };
+        let p = self.palette();
+        let _ = float.update(cx, |view, cx| {
+            if view.set_palette(p) {
+                cx.notify();
+            }
+        });
+    }
+
     pub(crate) fn open_float_window(&mut self, cx: &mut Context<Self>) {
         if self.float_window_live(cx) {
             return;
@@ -871,5 +904,16 @@ mod tests {
         let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
         let decoded = decode_jpeg_base64(&b64).expect("decode base64 jpeg");
         assert_eq!((decoded.size(0).width.0, decoded.size(0).height.0), (2, 2));
+    }
+
+    #[test]
+    fn float_monitor_set_palette_tracks_pointer_changes() {
+        let dark = crate::theme::ThemeMode::CatppuccinMocha.palette();
+        let light = crate::theme::ThemeMode::GitHubLight.palette();
+        let mut monitor = FloatMonitor::new(None, None, dark, true, WeakEntity::new_invalid());
+        assert!(!monitor.set_palette(dark));
+        assert!(monitor.set_palette(light));
+        assert!(!monitor.set_palette(light));
+        assert!(std::ptr::eq(monitor.palette(), light));
     }
 }
