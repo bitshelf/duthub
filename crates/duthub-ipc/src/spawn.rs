@@ -32,6 +32,18 @@ pub fn spawn_detached_daemon_with_config(
     workdir: Option<&Path>,
     idle_secs: u64,
 ) -> io::Result<u32> {
+    spawn_detached_daemon_with_parent(daemon_exe, config_dir, workdir, idle_secs, None)
+}
+
+/// Spawn `duthubd` detached, optionally binding its lifetime to `parent_pid`
+/// via `--parent-pid` so an abnormal UI exit triggers graceful daemon shutdown.
+pub fn spawn_detached_daemon_with_parent(
+    daemon_exe: &Path,
+    config_dir: Option<&Path>,
+    workdir: Option<&Path>,
+    idle_secs: u64,
+    parent_pid: Option<u32>,
+) -> io::Result<u32> {
     let mut cmd = Command::new(daemon_exe);
     cmd.arg("--daemon");
     if let Some(cfg) = config_dir {
@@ -41,6 +53,9 @@ pub fn spawn_detached_daemon_with_config(
         cmd.arg("--workdir").arg(dir);
     }
     cmd.arg("--idle-secs").arg(idle_secs.to_string());
+    if let Some(pid) = parent_pid {
+        cmd.arg("--parent-pid").arg(pid.to_string());
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -116,6 +131,35 @@ pub async fn ensure_local_daemon(
     locale: &str,
     timeout: Duration,
 ) -> Result<IpcClient, IpcError> {
+    ensure_local_daemon_with_parent(
+        config_dir,
+        daemon_exe,
+        explicit_workdir,
+        idle_secs,
+        None,
+        client_name,
+        locale,
+        timeout,
+    )
+    .await
+}
+
+/// Ensure a local `duthubd` is running for `config_dir`, optionally binding a
+/// newly spawned companion daemon to `parent_pid`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors ensure_local_daemon with an explicit parent_pid lifetime binding"
+)]
+pub async fn ensure_local_daemon_with_parent(
+    config_dir: &Path,
+    daemon_exe: &Path,
+    explicit_workdir: Option<&Path>,
+    idle_secs: u64,
+    parent_pid: Option<u32>,
+    client_name: &str,
+    locale: &str,
+    timeout: Duration,
+) -> Result<IpcClient, IpcError> {
     if let Some(client) = try_connect_existing(config_dir, client_name, locale).await? {
         return Ok(client);
     }
@@ -127,13 +171,19 @@ pub async fn ensure_local_daemon(
     }
     let default_cfg = daemon_exe.parent().map(|p| p.join(".duthub"));
     let cfg_override = (default_cfg.as_deref() != Some(config_dir)).then_some(config_dir);
-    spawn_detached_daemon_with_config(daemon_exe, cfg_override, explicit_workdir, idle_secs)
-        .map_err(|err| {
-            IpcError::new(
-                ErrorCode::Io,
-                format!("failed to spawn {}: {err}", daemon_exe.display()),
-            )
-        })?;
+    spawn_detached_daemon_with_parent(
+        daemon_exe,
+        cfg_override,
+        explicit_workdir,
+        idle_secs,
+        parent_pid,
+    )
+    .map_err(|err| {
+        IpcError::new(
+            ErrorCode::Io,
+            format!("failed to spawn {}: {err}", daemon_exe.display()),
+        )
+    })?;
 
     let deadline = Instant::now() + timeout;
     loop {

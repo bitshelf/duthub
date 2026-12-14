@@ -28,9 +28,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW,
     SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SetForegroundWindow, SetTimer, ShowWindowAsync, SystemParametersInfoW, TPM_BOTTOMALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CONTEXTMENU,
-    WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
-    WNDCLASS_STYLES, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CANCELMODE,
+    WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASS_STYLES, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{BOOL, GUID, PCWSTR};
 
@@ -102,8 +102,10 @@ struct Shared {
     tray_tid: AtomicU32,
     taskbar_created_msg: AtomicU32,
     icon_added: AtomicBool,
+    version_4: AtomicBool,
     alerting: AtomicBool,
     balloons_sent: AtomicU32,
+    quit_requested: AtomicBool,
     removed: AtomicBool,
     tooltip: Mutex<String>,
     /// Popup-menu labels `(show, quit)`, read on every popup so a language
@@ -120,8 +122,10 @@ impl Shared {
             tray_tid: AtomicU32::new(0),
             taskbar_created_msg: AtomicU32::new(0),
             icon_added: AtomicBool::new(false),
+            version_4: AtomicBool::new(false),
             alerting: AtomicBool::new(false),
             balloons_sent: AtomicU32::new(0),
+            quit_requested: AtomicBool::new(false),
             removed: AtomicBool::new(false),
             tooltip: Mutex::new(tooltip),
             menu_labels: Mutex::new(menu_labels),
@@ -512,6 +516,21 @@ impl TrayHandle {
             return;
         }
         if self.enabled {
+            let tray_hwnd = self.shared.tray_hwnd.load(Ordering::SeqCst);
+            if tray_hwnd != 0 {
+                // Cancel any open modal `TrackPopupMenuEx` loop before draining commands
+                // so the tray thread can exit promptly even if a popup menu is active.
+                // SAFETY: `tray_hwnd` is the tray host window; `PostMessageW` is
+                // thread-safe and returns cleanly if the window was already destroyed.
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(tray_hwnd as *mut c_void)),
+                        WM_CANCELMODE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
             if let Some(sender) = self.commands.as_ref() {
                 let (reply, answer) = mpsc::sync_channel(1);
                 if sender.send(TrayCommand::Remove { reply }).is_ok() {
@@ -804,7 +823,7 @@ unsafe fn tray_setup(
 
     // SAFETY: `hinst` is the valid module handle for this executable; returned
     // `HICON`s are stored in `TrayCtx` and destroyed in `tray_run`.
-    let Some(base_icon) = (unsafe { load_icon(hinst, RESOURCE_APP_ICON) }) else {
+    let Some(base_icon) = (unsafe { load_icon(hinst, RESOURCE_APP_ICON, true) }) else {
         // SAFETY: CreateWindowExW returned this window on the current thread.
         // No tray context has been published, and this is the only owner.
         unsafe {
@@ -845,7 +864,7 @@ unsafe fn tray_setup(
 ///
 /// `hinst` must be a valid module handle for the current process. The caller
 /// takes ownership of the returned `HICON` and must release it with `DestroyIcon`.
-unsafe fn load_icon(hinst: HINSTANCE, resource_id: u16) -> Option<HICON> {
+unsafe fn load_icon(hinst: HINSTANCE, resource_id: u16, log_error: bool) -> Option<HICON> {
     // MAKEINTRESOURCEW: the low word carries the resource id, no string table.
     let name = PCWSTR(resource_id as usize as *const u16);
     // SAFETY: `hinst` is guaranteed valid by the caller and `name` is an integer
@@ -853,7 +872,9 @@ unsafe fn load_icon(hinst: HINSTANCE, resource_id: u16) -> Option<HICON> {
     match unsafe { LoadIconMetric(Some(hinst), name, LIM_SMALL) } {
         Ok(icon) => Some(icon),
         Err(err) => {
-            eprintln!("[tray] LoadIconMetric({resource_id}) failed: {err}");
+            if log_error {
+                eprintln!("[tray] LoadIconMetric({resource_id}) failed: {err}");
+            }
             None
         }
     }
@@ -870,8 +891,10 @@ unsafe fn load_icon(hinst: HINSTANCE, resource_id: u16) -> Option<HICON> {
 /// `hinst` must be a valid module handle for the current process. The caller
 /// takes ownership of the returned `HICON` and must release it with `DestroyIcon`.
 unsafe fn load_alert_icon(hinst: HINSTANCE) -> Option<HICON> {
+    // Resource ID 2 is optional until a dedicated alert icon is embedded;
+    // avoid noisy startup stderr logs when absent.
     // SAFETY: `hinst` is guaranteed valid by the caller.
-    unsafe { load_icon(hinst, RESOURCE_ALERT_ICON) }
+    unsafe { load_icon(hinst, RESOURCE_ALERT_ICON, false) }
 }
 
 /// Runs the tray thread's Win32 message loop until `WM_QUIT`, then tears down
@@ -1054,11 +1077,20 @@ impl TrayCtx {
     fn on_icon_callback(&self, wparam: WPARAM, event: u32) {
         match event {
             NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP => self.push_event(TrayEvent::Show),
-            WM_CONTEXTMENU | WM_RBUTTONUP => {
+            WM_CONTEXTMENU => {
                 // Use the anchor the shell sent: for a keyboard-invoked menu
                 // it is the icon's corner, while the mouse may be anywhere.
                 let anchor = tray_ui::callback_anchor(event, wparam.0);
                 self.show_menu(anchor);
+            }
+            WM_RBUTTONUP => {
+                // Under `NOTIFYICON_VERSION_4`, right-clicking delivers both
+                // `WM_RBUTTONUP` and `WM_CONTEXTMENU`. Only fall back to
+                // `WM_RBUTTONUP` when `NIM_SETVERSION(4)` failed.
+                if !self.shared.version_4.load(Ordering::SeqCst) {
+                    let anchor = tray_ui::callback_anchor(event, wparam.0);
+                    self.show_menu(anchor);
+                }
             }
             NIN_BALLOONUSERCLICK => {
                 self.stop_flash();
@@ -1070,6 +1102,11 @@ impl TrayCtx {
     }
 
     fn show_menu(&self, anchor: Option<(i32, i32)>) {
+        if self.shared.removed.load(Ordering::SeqCst)
+            || self.shared.quit_requested.load(Ordering::SeqCst)
+        {
+            return;
+        }
         if self.menu_active.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -1121,6 +1158,9 @@ impl TrayCtx {
                 let _ = Shell_NotifyIconW(NIM_SETFOCUS, &raw const nid);
             }
         } else if let Some(event) = usize::try_from(command.0).ok().and_then(menu_command_event) {
+            if event == TrayEvent::Quit {
+                self.shared.quit_requested.store(true, Ordering::SeqCst);
+            }
             self.push_event(event);
         }
         self.menu_active.store(false, Ordering::SeqCst);
@@ -1215,9 +1255,8 @@ impl TrayCtx {
         let mut version = self.nid_with_flags(NIF_GUID);
         version.Anonymous.uVersion = NOTIFYICON_VERSION_4;
         // SAFETY: `version` is initialized with `cbSize` and `NIF_GUID` for the call.
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_SETVERSION, &raw const version);
-        }
+        let v4_ok = unsafe { Shell_NotifyIconW(NIM_SETVERSION, &raw const version) }.as_bool();
+        self.shared.version_4.store(v4_ok, Ordering::SeqCst);
         true
     }
 
