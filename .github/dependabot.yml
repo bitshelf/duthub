@@ -1,0 +1,30 @@
+# Dependabot configuration with release-age cooldown to avoid unvetted releases.
+version: 2
+
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+      semver-minor-days: 7
+      semver-patch-days: 7
+    labels:
+      - "dependencies"
+
+  # Renovate manages routine Cargo version updates; limit Dependabot version PRs
+  # to zero here so security alerts remain enabled without duplicate PRs.
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+      semver-minor-days: 7
+      semver-patch-days: 7
+    labels:
+      - "dependencies"
