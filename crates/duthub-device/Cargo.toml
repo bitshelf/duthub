@@ -9,11 +9,11 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-alacritty_terminal.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 duthub-core = { path = "../duthub-core" }
 fancy-regex.workspace = true
+ghostty-vt.workspace = true
 portable-pty = "0.9"
 serde_json.workspace = true
 strsim = "0.11.1"
@@ -27,4 +27,5 @@ default = []
 real-hardware = ["dep:tokio-serial"]
 
 [dev-dependencies]
+base64.workspace = true
 tempfile.workspace = true

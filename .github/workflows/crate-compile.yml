@@ -19,6 +19,17 @@ jobs:
           toolchain: nightly-2026-11-26
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - name: Cache Zig
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/zig
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-${{ hashFiles('tools/xtask/src/main.rs') }}
+      - name: Setup Zig
+        shell: pwsh
+        run: |
+          cargo xtask setup-zig
+          $zigDir = Join-Path $env:GITHUB_WORKSPACE ".tools\zig\current"
+          $zigDir | Out-File -FilePath $env:GITHUB_PATH -Append
       - name: Locate Windows SDK fxc.exe for GPUI shaders
         shell: pwsh
         run: |
@@ -48,6 +59,15 @@ jobs:
           toolchain: nightly-2026-11-26
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - name: Cache Zig
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/zig
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-${{ hashFiles('tools/xtask/src/main.rs') }}
+      - name: Setup Zig
+        run: |
+          cargo xtask setup-zig
+          echo "${GITHUB_WORKSPACE}/.tools/zig/current" >> "$GITHUB_PATH"
       - name: Install Linux system dependencies
         run: sudo bash scripts/linux-deps.sh
       - name: Format check
@@ -66,6 +86,15 @@ jobs:
           toolchain: nightly-2026-11-26
           targets: aarch64-unknown-linux-musl
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - name: Cache Zig
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/zig
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-${{ hashFiles('tools/xtask/src/main.rs') }}
+      - name: Setup Zig
+        run: |
+          cargo xtask setup-zig
+          echo "${GITHUB_WORKSPACE}/.tools/zig/current" >> "$GITHUB_PATH"
       - name: Install aarch64-linux-musl cross toolchain
         uses: taiki-e/setup-cross-toolchain-action@2c4f1f98ffaee85d11b5409fb11d468fa847abf2 # v1.45.0
         with:

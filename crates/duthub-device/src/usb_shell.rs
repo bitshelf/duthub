@@ -1,6 +1,6 @@
 //! Headless PTY host for USB debug shells (`adb shell` / `hdc shell`).
 //!
-//! Owns the PTY master, child process, and `alacritty_terminal` emulator grid
+//! Owns the PTY master, child process, and `libghostty-vt` emulator grid
 //! inside `duthubd` so thin clients (GPUI / TUI) only receive [`ScreenSnapshot`]
 //! updates and forward keystrokes.
 
@@ -8,15 +8,15 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::Instant;
 
-use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use duthub_core::ipc::ScreenSnapshot;
 use duthub_core::model::AdbConfig;
 use duthub_core::util::lock_unpoisoned;
 use duthub_core::{DeviceError, DeviceResult};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use crate::term::{create_term, snapshot_screen};
+use crate::term::{SCROLLBACK_HISTORY, TermGrid, TerminalEmulator};
 
 /// Command arguments derived from a saved [`AdbConfig`] for spawning a USB shell.
 #[must_use]
@@ -133,31 +133,32 @@ impl UsbShellSession {
         let _ = std::thread::Builder::new()
             .name("duthub-usb-shell-rx".to_owned())
             .spawn(move || {
-                let mut term = create_term();
-                term.resize(crate::term::TermGrid {
-                    cols: initial_cols,
-                    rows: initial_rows,
-                });
+                let mut term = TerminalEmulator::with_grid(
+                    TermGrid::new(initial_cols, initial_rows),
+                    SCROLLBACK_HISTORY,
+                );
                 let mut applied = size;
-                let mut parser: Processor<StdSyncHandler> = Processor::new();
                 let mut buf = [0u8; 4096];
                 while !read_stop.load(Ordering::Relaxed) {
                     let desired = *lock_unpoisoned(&read_resize);
                     if desired.rows != applied.rows || desired.cols != applied.cols {
-                        term.resize(crate::term::TermGrid {
-                            cols: usize::from(desired.cols),
-                            rows: usize::from(desired.rows),
-                        });
+                        term.resize(TermGrid::new(
+                            usize::from(desired.cols),
+                            usize::from(desired.rows),
+                        ));
                         applied = desired;
-                        let snap = snapshot_screen(&term);
+                        let snap = term.snapshot();
                         publish_screen_snapshot(&dirty_out, &current_out, snap);
                     }
                     match reader.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            parser.advance(&mut term, &buf[..n]);
-                            let snap = snapshot_screen(&term);
-                            publish_screen_snapshot(&dirty_out, &current_out, snap);
+                            term.feed(&buf[..n]);
+                            term.flush_expired_sync(Instant::now());
+                            if !term.is_sync_active() {
+                                let snap = term.snapshot();
+                                publish_screen_snapshot(&dirty_out, &current_out, snap);
+                            }
                         }
                     }
                 }

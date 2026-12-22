@@ -68,13 +68,13 @@ missing_panics_doc = "allow"
 too_many_lines = "allow"
 
 [workspace.dependencies]
-alacritty_terminal = "0.26"
 anyhow = "1.0.105"
 async-trait = "0.1.92"
 axum = "0.8.9"
 base64 = "0.23.1"
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 fancy-regex = "0.21.0"
+ghostty-vt = { version = "=0.9.0", default-features = false, features = ["kitty-graphics"] }
 gpui-kit = "1.0.0"
 mxc-sdk = { version = "1.2.0", default-features = false }
 reqwest = { version = "0.13.5", default-features = false }

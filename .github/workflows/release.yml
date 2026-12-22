@@ -22,6 +22,19 @@ jobs:
 
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
 
+      - name: Cache Zig
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/zig
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-${{ hashFiles('tools/xtask/src/main.rs') }}
+
+      - name: Setup Zig
+        shell: pwsh
+        run: |
+          cargo xtask setup-zig
+          $zigDir = Join-Path $env:GITHUB_WORKSPACE ".tools\zig\current"
+          $zigDir | Out-File -FilePath $env:GITHUB_PATH -Append
+
       - name: Locate fxc.exe for GPUI shaders
         shell: pwsh
         run: |
@@ -63,6 +76,17 @@ jobs:
 
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
 
+      - name: Cache Zig
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/zig
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-${{ hashFiles('tools/xtask/src/main.rs') }}
+
+      - name: Setup Zig
+        run: |
+          cargo xtask setup-zig
+          echo "${GITHUB_WORKSPACE}/.tools/zig/current" >> "$GITHUB_PATH"
+
       - name: Install x86_64 musl toolchain
         run: |
           sudo apt-get update
@@ -78,6 +102,12 @@ jobs:
           bin="target/x86_64-unknown-linux-musl/release/duthubd"
           if readelf -l "$bin" | grep -q "INTERP"; then
             echo "ERROR: $bin is dynamically linked" >&2
+            exit 1
+          fi
+          NEEDED=$(readelf -d "$bin" 2>/dev/null | grep '(NEEDED)' || true)
+          if [ -n "$NEEDED" ]; then
+            echo "ERROR: $bin has shared library dependencies:" >&2
+            echo "$NEEDED" >&2
             exit 1
           fi
 
@@ -112,6 +142,17 @@ jobs:
           toolchain: nightly-2026-11-26
 
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+
+      - name: Cache Zig
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/zig
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-${{ hashFiles('tools/xtask/src/main.rs') }}
+
+      - name: Setup Zig
+        run: |
+          cargo xtask setup-zig
+          echo "${GITHUB_WORKSPACE}/.tools/zig/current" >> "$GITHUB_PATH"
 
       - name: Install Linux desktop system libraries
         run: sudo bash scripts/linux-deps.sh

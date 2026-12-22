@@ -27,6 +27,11 @@ pub const BUNDLED_LICENSES: &[BundledLicense] = &[
         license: "ISC / MIT",
         text: include_str!("../../../assets/licenses/lucide.txt"),
     },
+    BundledLicense {
+        component: "libghostty-vt",
+        license: "MIT",
+        text: include_str!("../../../assets/licenses/libghostty-vt.txt"),
+    },
 ];
 
 #[cfg(test)]

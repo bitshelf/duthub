@@ -14,6 +14,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # nightly-2026-11-26
         with:
           toolchain: nightly-2026-11-26
+      - name: Cache Zig
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/zig
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-${{ hashFiles('tools/xtask/src/main.rs') }}
+      - name: Setup Zig
+        run: |
+          cargo xtask setup-zig
+          echo "${GITHUB_WORKSPACE}/.tools/zig/current" >> "$GITHUB_PATH"
       - name: Compile and smoke-run Divan benchmarks
         run: |
           cargo bench -p duthub-bench --bench hot_paths -- --max-time 0.5
@@ -27,6 +36,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # nightly-2026-11-26
         with:
           toolchain: nightly-2026-11-26
+      - name: Cache Zig
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/zig
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-${{ hashFiles('tools/xtask/src/main.rs') }}
+      - name: Setup Zig
+        run: |
+          cargo xtask setup-zig
+          echo "${GITHUB_WORKSPACE}/.tools/zig/current" >> "$GITHUB_PATH"
       - name: Install cargo-codspeed
         run: cargo install cargo-codspeed --locked
       - name: Run CodSpeed instrumented benchmarks

@@ -17,7 +17,6 @@ fancy-regex.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-alacritty_terminal.workspace = true
 divan = { package = "codspeed-divan-compat", version = "6.1.0" }
 duthub-ipc = { path = "../duthub-ipc" }
 duthub-proto = { path = "../duthub-proto" }

@@ -14,7 +14,7 @@
 This workspace enforces strict unidirectional layering across 26 crates. Violations are rejected mechanically by `apps/desktop/tests/dependency_graph.rs` and `apps/desktop/tests/architecture_invariants.rs` on both `x86_64-pc-windows-msvc` and `x86_64-unknown-linux-gnu`:
 
 1. **Pure Domain & Wire Crates (`crates/duthub-core`, `crates/duthub-proto`)**:
-   - Runtime-free and UI-free: never depend on `mio`, `axum`, `reqwest`, `russh`, `gpui-kit`, `duthub-platform`, `alacritty_terminal`, `portable-pty`, `serialport`, or `tokio-serial`.
+   - Runtime-free and UI-free: never depend on `mio`, `axum`, `reqwest`, `russh`, `gpui-kit`, `duthub-platform`, `ghostty-vt`, `ghostty-vt-sys`, `alacritty_terminal`, `portable-pty`, `serialport`, or `tokio-serial`.
    - `crates/duthub-proto/Cargo.toml` must never declare `tokio` as a direct dependency.
    - Public types follow Rust API Guidelines: typed errors (`thiserror`), minimal visibility, `Debug` (redacted for credentials/tokens), `#[must_use]`, and `#[non_exhaustive]`.
 2. **Library Crates (`crates/*`)**:

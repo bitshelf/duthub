@@ -1,6 +1,6 @@
-//! Terminal emulation for the serial viewport.
+//! Terminal emulation for the serial viewport backed by `libghostty-vt`.
 //!
-//! Real sessions feed raw bytes to the terminal emulator's ANSI processor.
+//! Real sessions feed raw bytes to the terminal emulator's VT processor.
 //! The device controls echo, prompts, and cursor movement.
 //! The desktop does not synthesize local TX echo.
 //! Extract visible rows and a bounded history from the terminal grid.
@@ -8,15 +8,18 @@
 //! - Scrollback defaults to 500,000 rows and grows lazily as output arrives.
 //!   Live snapshots use a separate row budget.
 
-use std::time::Instant;
+use std::fmt;
+use std::ops::RangeInclusive;
+use std::time::{Duration, Instant};
 
-use alacritty_terminal::event::VoidListener;
-use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line};
-use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::color::Colors as DynColors;
-use alacritty_terminal::term::{Config, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb, StdSyncHandler};
+use ghostty_vt::fmt::{Format, Formatter, FormatterOptions};
+use ghostty_vt::render::{CellIterator, Overscan, RenderState, RowIterator};
+use ghostty_vt::screen::{Cell as VtCell, CellWide, Screen};
+use ghostty_vt::style::{Palette, RgbColor};
+use ghostty_vt::terminal::{
+    ClipboardWritePolicy, Event, Mode, Options as TerminalOptions, ScrollViewport, Terminal,
+};
+use tokio::sync::{mpsc, oneshot};
 
 use duthub_core::ipc::{ScreenRow, ScreenSnapshot};
 
@@ -34,6 +37,14 @@ pub const HISTORY_PAGE_ROWS: usize = 4_000;
 /// Initial session grid. The UI sends a resize after measuring the viewport.
 pub const DEFAULT_COLS: usize = 100;
 pub const DEFAULT_ROWS: usize = 30;
+/// Maximum duration to hold frame publication during Mode 2026 synchronized output.
+pub const SYNC_UPDATE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Maximum continuation bytes saved to preserve an unfinished device sequence across annotations.
+const CONTINUATION_MAX_BYTES: usize = 64 * 1024;
+/// Maximum bytes buffered by the APC handler for untrusted streams.
+const APC_MAX_BYTES: usize = 4 * 1024;
+/// Bounded command queue depth for [`VtActor`].
+const VT_ACTOR_QUEUE_CAPACITY: usize = 256;
 
 /// Grid dimensions supplied to the terminal constructor and resize operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,269 +60,574 @@ impl TermGrid {
     }
 }
 
-impl Dimensions for TermGrid {
-    fn total_lines(&self) -> usize {
-        self.rows
-    }
-    fn screen_lines(&self) -> usize {
-        self.rows
-    }
-    fn columns(&self) -> usize {
-        self.cols
-    }
+/// Bounded scrollback history page returned by history read operations.
+#[derive(Debug)]
+pub struct TerminalHistoryPage {
+    pub screen: ScreenSnapshot,
+    pub skip: usize,
+    pub earlier: usize,
 }
 
-/// Create a terminal for a hardware session and discard emulator-generated events.
-#[must_use]
-pub fn create_term() -> Term<VoidListener> {
-    create_term_with_scrollback(SCROLLBACK_HISTORY)
-}
-
-/// Create a terminal with the configured number of scrollback rows.
-#[must_use]
-pub fn create_term_with_scrollback(scrollback_rows: usize) -> Term<VoidListener> {
-    let history = scrollback_rows.clamp(MIN_SCROLLBACK_ROWS, MAX_SCROLLBACK_ROWS);
-    create_term_with_grid(TermGrid::new(DEFAULT_COLS, DEFAULT_ROWS), history)
-}
-
-fn create_term_with_grid(grid: TermGrid, scrolling_history: usize) -> Term<VoidListener> {
-    Term::new(
-        Config {
-            scrolling_history,
-            ..Config::default()
-        },
-        &grid,
-        VoidListener,
-    )
-}
-
-/// Restore the initial screen and input mode while discarding incomplete parser
-/// sequences, preserving the configured scrollback capacity.
-pub fn reset_terminal(term: &mut Term<VoidListener>, parser: &mut Processor<StdSyncHandler>) {
-    use alacritty_terminal::vte::ansi::Handler as _;
-    term.reset_state();
-    *parser = Processor::new();
-}
-
-/// Put a line of duthub's own text on the screen the way the device prints
-/// one, so an annotation shares the device's order and scrollback.
-///
-/// Uses a dedicated local VTE parser and resets SGR attributes so an in-progress
-/// escape sequence from the device is never corrupted and any control characters
-/// supplied in `text` are escaped before reaching the terminal grid.
-/// The line starts at column 0 (moving off a prompt or a countdown that left
-/// the cursor mid-line) and ends with a line feed.
-#[cfg(any(feature = "real-hardware", test))]
-pub(crate) fn print_annotation(term: &mut Term<VoidListener>, text: &str) {
-    let mut local_parser = Processor::<StdSyncHandler>::new();
-    local_parser.advance(term, b"\x1b[0m");
-    if term.grid().cursor.point.column.0 > 0 {
-        local_parser.advance(term, b"\r\n");
-    }
-    let sanitized = crate::demo::single_line_tx(text);
-    local_parser.advance(term, sanitized.as_bytes());
-    local_parser.advance(term, b"\r\n");
-}
-
-/// Commit a pending synchronized update when the ANSI synchronization deadline expires.
-pub fn flush_expired_sync(
-    term: &mut Term<VoidListener>,
-    parser: &mut Processor<StdSyncHandler>,
-    now: Instant,
-) -> bool {
-    if parser
-        .sync_timeout()
-        .sync_timeout()
-        .is_some_and(|deadline| now >= deadline)
-    {
-        parser.stop_sync(term);
-        return true;
-    }
-    false
-}
-
-/// The first 16 colors in the standard xterm palette.
-const BASE16: [Rgb; 16] = [
-    Rgb {
+/// The first 16 colors in the standard palette.
+const BASE16: [RgbColor; 16] = [
+    RgbColor {
         r: 0x2e,
         g: 0x34,
         b: 0x36,
     }, // black
-    Rgb {
+    RgbColor {
         r: 0xcc,
         g: 0x66,
         b: 0x66,
     }, // red
-    Rgb {
+    RgbColor {
         r: 0xb5,
         g: 0xbd,
         b: 0x68,
     }, // green
-    Rgb {
+    RgbColor {
         r: 0xf0,
         g: 0xc6,
         b: 0x74,
     }, // yellow
-    Rgb {
+    RgbColor {
         r: 0x81,
         g: 0xa2,
         b: 0xbe,
     }, // blue
-    Rgb {
+    RgbColor {
         r: 0xb2,
         g: 0x94,
         b: 0xbb,
     }, // magenta
-    Rgb {
+    RgbColor {
         r: 0x8a,
         g: 0xbe,
         b: 0xb7,
     }, // cyan
-    Rgb {
+    RgbColor {
         r: 0xc5,
         g: 0xc8,
         b: 0xc6,
     }, // white
-    Rgb {
+    RgbColor {
         r: 0x66,
         g: 0x5e,
         b: 0x54,
     }, // bright black
-    Rgb {
+    RgbColor {
         r: 0xd5,
         g: 0x4e,
         b: 0x53,
     }, // bright red
-    Rgb {
+    RgbColor {
         r: 0xb9,
         g: 0xca,
         b: 0x4a,
     }, // bright green
-    Rgb {
+    RgbColor {
         r: 0xe7,
         g: 0xc5,
         b: 0x47,
     }, // bright yellow
-    Rgb {
+    RgbColor {
         r: 0x7a,
         g: 0xa6,
         b: 0xda,
     }, // bright blue
-    Rgb {
+    RgbColor {
         r: 0xc3,
         g: 0x97,
         b: 0xd8,
     }, // bright magenta
-    Rgb {
+    RgbColor {
         r: 0x70,
         g: 0xc0,
         b: 0xb1,
     }, // bright cyan
-    Rgb {
+    RgbColor {
         r: 0xf4,
         g: 0xf5,
         b: 0xf5,
     }, // bright white
 ];
 
-/// Six intensities along each axis of the ANSI color cube.
-const CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
-
-/// Convert an ANSI color to RGB. Unspecified foreground and background use the UI theme.
-/// OSC 4, 10, and 11 colors override the standard palette when provided.
-fn resolve_color(color: Color, dyn_colors: &DynColors, is_fg: bool) -> Option<u32> {
-    let rgb = match color {
-        Color::Named(named) => {
-            if let Some(rgb) = dyn_colors[named] {
-                return Some(rgb_to_u32(rgb));
-            }
-            match named {
-                NamedColor::Foreground
-                | NamedColor::BrightForeground
-                | NamedColor::DimForeground
-                    if is_fg =>
-                {
-                    return None;
-                }
-                NamedColor::Background if !is_fg => return None,
-                NamedColor::Black | NamedColor::DimBlack | NamedColor::Background => BASE16[0],
-                NamedColor::Red | NamedColor::DimRed => BASE16[1],
-                NamedColor::Green | NamedColor::DimGreen => BASE16[2],
-                NamedColor::Yellow | NamedColor::DimYellow => BASE16[3],
-                NamedColor::Blue | NamedColor::DimBlue => BASE16[4],
-                NamedColor::Magenta | NamedColor::DimMagenta => BASE16[5],
-                NamedColor::Cyan | NamedColor::DimCyan => BASE16[6],
-                NamedColor::Cursor
-                | NamedColor::White
-                | NamedColor::DimWhite
-                | NamedColor::Foreground
-                | NamedColor::BrightForeground
-                | NamedColor::DimForeground => BASE16[7],
-                NamedColor::BrightBlack => BASE16[8],
-                NamedColor::BrightRed => BASE16[9],
-                NamedColor::BrightGreen => BASE16[10],
-                NamedColor::BrightYellow => BASE16[11],
-                NamedColor::BrightBlue => BASE16[12],
-                NamedColor::BrightMagenta => BASE16[13],
-                NamedColor::BrightCyan => BASE16[14],
-                NamedColor::BrightWhite => BASE16[15],
-            }
-        }
-        Color::Spec(rgb) => rgb,
-        Color::Indexed(idx) => {
-            if let Some(rgb) = dyn_colors[usize::from(idx)] {
-                return Some(rgb_to_u32(rgb));
-            }
-            match idx {
-                0..=15 => BASE16[usize::from(idx)],
-                16..=231 => {
-                    let i = usize::from(idx) - 16;
-                    Rgb {
-                        r: CUBE_LEVELS[i / 36],
-                        g: CUBE_LEVELS[(i % 36) / 6],
-                        b: CUBE_LEVELS[i % 6],
-                    }
-                }
-                232..=255 => {
-                    let level = 8 + (idx - 232) * 10;
-                    Rgb {
-                        r: level,
-                        g: level,
-                        b: level,
-                    }
-                }
-            }
-        }
-    };
-    Some(rgb_to_u32(rgb))
+fn base16_palette() -> Palette {
+    let mut palette = Palette::default();
+    palette.0[..16].copy_from_slice(&BASE16);
+    palette
 }
 
-fn rgb_to_u32(rgb: Rgb) -> u32 {
+fn clamp_dim(dim: usize) -> u16 {
+    u16::try_from(dim.max(1)).unwrap_or(u16::MAX)
+}
+
+fn rgb_to_u32(rgb: RgbColor) -> u32 {
     (u32::from(rgb.r) << 16) | (u32::from(rgb.g) << 8) | u32::from(rgb.b)
 }
 
-/// Keep the visible grid and cap the amount of history in the snapshot.
-/// Use the first explicit cell color on each row and normally trim trailing blanks.
-/// The cursor is a row and character offset, or is absent when hidden.
-/// Keep trailing blanks up to the cursor when it lies beyond the printed text.
-/// This preserves the visible effect of echoed spaces and erasures.
-#[tracing::instrument(name = "serial.snapshot", skip_all)]
-pub fn snapshot_screen(term: &Term<VoidListener>) -> ScreenSnapshot {
-    snapshot_screen_scrollback(term, SNAPSHOT_MAX_ROWS)
+fn configure_terminal_defaults(term: &mut Terminal, scrollback_rows: usize) {
+    term.set_scrollback_max_bytes(None)
+        .expect("clearing scrollback byte cap is valid");
+    term.set_scrollback_max_lines(Some(scrollback_rows))
+        .expect("setting clamped scrollback line cap is valid");
+    term.set_continuation_max_bytes(CONTINUATION_MAX_BYTES)
+        .expect("setting continuation buffer limit is valid");
+    term.set_default_color_palette(Some(base16_palette()))
+        .expect("setting base16 default palette is valid");
+
+    // Security hardening for untrusted serial and PTY streams: disable all
+    // local-file, shared-memory, graphics, glyph, clipboard, and query reports.
+    term.set_kitty_image_storage_limit(0)
+        .expect("disabling kitty graphics storage is valid");
+    term.set_kitty_image_from_file_allowed(false)
+        .expect("disabling kitty file medium is valid");
+    term.set_kitty_image_temp_file_dir(None)
+        .expect("disabling kitty temp file medium is valid");
+    term.set_kitty_image_from_shared_mem_allowed(false)
+        .expect("disabling kitty shared memory medium is valid");
+    term.set_glyph_protocol_enabled(false)
+        .expect("disabling glyph protocol is valid");
+    term.set_clipboard_write_policy(ClipboardWritePolicy::Deny);
+    term.set_apc_max_bytes(Some(APC_MAX_BYTES))
+        .expect("setting APC buffer cap is valid");
+    term.set_title_report(false)
+        .expect("disabling title reports is valid");
+    term.set_size_reports(false);
 }
 
-/// Build a snapshot with a caller-supplied row limit.
-#[tracing::instrument(name = "serial.snapshot", skip_all)]
-pub fn snapshot_screen_scrollback(term: &Term<VoidListener>, max_rows: usize) -> ScreenSnapshot {
-    let grid = term.grid();
-    let bottommost = grid.bottommost_line().0;
-    let topmost = grid.topmost_line().0;
-    let max_rows = i32::try_from(max_rows).unwrap_or(i32::MAX);
-    let start = bottommost
-        .saturating_add(1)
-        .saturating_sub(max_rows)
-        .max(topmost);
-    snapshot_screen_range(term, start..=bottommost, true)
+/// Engine-agnostic terminal emulator wrapping `libghostty-vt`.
+///
+/// The underlying C handles are `!Send` and `!Sync`. For async multi-threaded
+/// Tokio sessions, wrap this in [`VtActor`].
+pub struct TerminalEmulator {
+    term: Terminal,
+    render_state: RenderState,
+    row_iter: RowIterator,
+    cell_iter: CellIterator,
+    scrollback_rows: usize,
+    sync_started: Option<Instant>,
+}
+
+impl fmt::Debug for TerminalEmulator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TerminalEmulator")
+            .field("cols", &self.columns())
+            .field("rows", &self.screen_lines())
+            .field("scrollback_rows", &self.scrollback_rows)
+            .field("sync_active", &self.is_sync_active())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for TerminalEmulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TerminalEmulator {
+    /// Create a terminal emulator with the default grid and scrollback capacity.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_scrollback(SCROLLBACK_HISTORY)
+    }
+
+    /// Create a terminal emulator with the configured number of scrollback rows.
+    #[must_use]
+    pub fn with_scrollback(scrollback_rows: usize) -> Self {
+        Self::with_grid(TermGrid::new(DEFAULT_COLS, DEFAULT_ROWS), scrollback_rows)
+    }
+
+    /// Create a terminal emulator with explicit grid dimensions and scrollback capacity.
+    #[must_use]
+    pub fn with_grid(grid: TermGrid, scrollback_rows: usize) -> Self {
+        let history = scrollback_rows.clamp(MIN_SCROLLBACK_ROWS, MAX_SCROLLBACK_ROWS);
+        let mut term = Terminal::new(TerminalOptions {
+            cols: clamp_dim(grid.cols),
+            rows: clamp_dim(grid.rows),
+            max_scrollback: 0,
+        })
+        .expect("initializing libghostty-vt terminal succeeds");
+        configure_terminal_defaults(&mut term, history);
+        let render_state = RenderState::new().expect("creating render state succeeds");
+        let row_iter = RowIterator::new().expect("creating row iterator succeeds");
+        let cell_iter = CellIterator::new().expect("creating cell iterator succeeds");
+        Self {
+            term,
+            render_state,
+            row_iter,
+            cell_iter,
+            scrollback_rows: history,
+            sync_started: None,
+        }
+    }
+
+    /// Feed raw device/PTY bytes into the terminal emulator and drain queued events.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.term.vt_write(bytes);
+        self.drain_events(Instant::now());
+    }
+
+    /// Resize the terminal grid, reflowing primary screen content.
+    pub fn resize(&mut self, grid: TermGrid) {
+        let _ = self
+            .term
+            .resize(clamp_dim(grid.cols), clamp_dim(grid.rows), 0, 0);
+        self.sync_started = None;
+        self.drain_events(Instant::now());
+    }
+
+    /// Perform a full terminal reset (RIS), preserving dimensions, scrollback cap,
+    /// default palette, and security hardening.
+    pub fn reset(&mut self) {
+        // Cancel any unfinished escape/OSC/DCS/UTF-8 sequence back to ground first.
+        self.term.vt_write(b"\x18");
+        self.term.reset();
+        configure_terminal_defaults(&mut self.term, self.scrollback_rows);
+        self.sync_started = None;
+        self.drain_events(Instant::now());
+    }
+
+    /// Put a line of duthub's own text on the screen the way the device prints
+    /// one, so an annotation shares the device's order and scrollback.
+    ///
+    /// Saves and replays any unfinished VT continuation bytes so an in-progress
+    /// escape sequence from the device is never corrupted, and sanitizes control
+    /// characters before writing to the grid.
+    pub fn print_annotation(&mut self, text: &str) {
+        let saved_cont = self.term.continuation().unwrap_or_default();
+        if !saved_cont.is_empty() {
+            // Cancel an active CSI/OSC/DCS/UTF-8 sequence back to ground without emitting text.
+            self.term.vt_write(b"\x18");
+        }
+        self.term.vt_write(b"\x1b[0m");
+        if self.term.cursor_x().unwrap_or(0) > 0 {
+            self.term.vt_write(b"\r\n");
+        }
+        let sanitized = crate::demo::single_line_tx(text);
+        self.term.vt_write(sanitized.as_bytes());
+        self.term.vt_write(b"\r\n");
+        if !saved_cont.is_empty() {
+            self.term.vt_write(&saved_cont);
+        }
+        self.drain_events(Instant::now());
+    }
+
+    /// Whether Mode 2026 synchronized output is currently holding frame publication.
+    #[must_use]
+    pub fn is_sync_active(&self) -> bool {
+        self.sync_started.is_some()
+    }
+
+    /// Deadline at which an unclosed Mode 2026 render hold will be forcibly released.
+    #[must_use]
+    pub fn sync_deadline(&self) -> Option<Instant> {
+        self.sync_started.map(|start| start + SYNC_UPDATE_TIMEOUT)
+    }
+
+    /// Release a pending synchronized output hold once its deadline expires.
+    pub fn flush_expired_sync(&mut self, now: Instant) -> bool {
+        if self.sync_deadline().is_some_and(|deadline| now >= deadline) {
+            let _ = self.term.set_mode(Mode::SYNC_OUTPUT, false);
+            self.sync_started = None;
+            return true;
+        }
+        false
+    }
+
+    /// Terminal width in columns.
+    #[must_use]
+    pub fn columns(&self) -> usize {
+        usize::from(self.term.cols().unwrap_or(0))
+    }
+
+    /// Visible viewport height in rows.
+    #[must_use]
+    pub fn screen_lines(&self) -> usize {
+        usize::from(self.term.rows().unwrap_or(0))
+    }
+
+    /// Whether the alternate screen buffer is currently active.
+    #[must_use]
+    pub fn in_alt_screen(&self) -> bool {
+        matches!(self.term.active_screen(), Ok(Screen::Alternate))
+    }
+
+    /// Export active screen state formatted as replayable VT sequences.
+    #[must_use]
+    pub fn contents_formatted(&self) -> Vec<u8> {
+        let opts = FormatterOptions::new()
+            .with_format(Format::Vt)
+            .with_cursor(true)
+            .with_modes(true)
+            .with_style(true);
+        Formatter::new(&self.term, opts)
+            .and_then(|mut fmt| fmt.format_alloc())
+            .map_or_default(|bytes| bytes.to_vec())
+    }
+
+    /// Export active screen contents as unwrapped, right-trimmed plain text.
+    #[must_use]
+    pub fn contents_plain(&self) -> String {
+        let opts = FormatterOptions::new()
+            .with_format(Format::Plain)
+            .with_unwrap(true)
+            .with_trim(true);
+        Formatter::new(&self.term, opts)
+            .and_then(|mut fmt| fmt.format_alloc())
+            .map_or_default(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Capture a live snapshot using the default row budget.
+    #[tracing::instrument(name = "serial.snapshot", skip_all)]
+    pub fn snapshot(&mut self) -> ScreenSnapshot {
+        self.snapshot_scrollback(SNAPSHOT_MAX_ROWS)
+    }
+
+    /// Capture a live snapshot with a caller-supplied row limit.
+    #[tracing::instrument(name = "serial.snapshot", skip_all)]
+    pub fn snapshot_scrollback(&mut self, max_rows: usize) -> ScreenSnapshot {
+        self.term.scroll_viewport(ScrollViewport::Bottom);
+        let screen_rows = self.screen_lines();
+        let above = u16::try_from(max_rows.saturating_sub(screen_rows)).unwrap_or(u16::MAX);
+        let _ = self.render_state.set_overscan(Overscan { above, below: 0 });
+        extract_snapshot(
+            &self.term,
+            &mut self.render_state,
+            &mut self.row_iter,
+            &mut self.cell_iter,
+            true,
+            None,
+        )
+    }
+
+    /// Read a bounded history page ending `skip` grid rows before the live screen tail.
+    pub fn snapshot_history(&mut self, skip: usize) -> TerminalHistoryPage {
+        let total = self.term.total_rows().unwrap_or(0);
+        let scrollback = self.term.scrollback_rows().unwrap_or(0);
+        let screen_rows = self.screen_lines();
+        let total_span = total.saturating_sub(1);
+        if total == 0 || skip > total_span {
+            return TerminalHistoryPage {
+                screen: ScreenSnapshot::default(),
+                skip,
+                earlier: 0,
+            };
+        }
+        let end_idx = total_span - skip;
+        let start_idx = end_idx.saturating_add(1).saturating_sub(HISTORY_PAGE_ROWS);
+        let earlier = start_idx;
+        let vp_top = end_idx
+            .saturating_add(1)
+            .saturating_sub(screen_rows)
+            .min(scrollback);
+        let above = u16::try_from(vp_top.saturating_sub(start_idx)).unwrap_or(u16::MAX);
+
+        self.term.scroll_viewport(ScrollViewport::Row(vp_top));
+        let _ = self.render_state.set_overscan(Overscan { above, below: 0 });
+        let screen = extract_snapshot(
+            &self.term,
+            &mut self.render_state,
+            &mut self.row_iter,
+            &mut self.cell_iter,
+            false,
+            Some(&(vp_top, start_idx..=end_idx)),
+        );
+        self.term.scroll_viewport(ScrollViewport::Bottom);
+        let _ = self.render_state.set_overscan(Overscan::default());
+
+        TerminalHistoryPage {
+            screen,
+            skip,
+            earlier,
+        }
+    }
+
+    fn drain_events(&mut self, now: Instant) {
+        for event in self.term.events() {
+            match event {
+                Event::RenderHold(true) => {
+                    self.sync_started.get_or_insert(now);
+                }
+                Event::RenderHold(false) => {
+                    self.sync_started = None;
+                }
+                // Discard all other side-effect events so the queue stays bounded.
+                Event::PtyWrite(_)
+                | Event::Bell
+                | Event::TitleChanged(_)
+                | Event::PwdChanged(_)
+                | Event::ClipboardWrite(_)
+                | Event::DesktopNotification { .. }
+                | Event::ProgressReport { .. } => {}
+            }
+        }
+        if self.term.mode(Mode::SYNC_OUTPUT).unwrap_or(false) {
+            self.sync_started.get_or_insert(now);
+        } else {
+            self.sync_started = None;
+        }
+    }
+}
+
+fn extract_snapshot(
+    term: &Terminal,
+    render_state: &mut RenderState,
+    row_iter: &mut RowIterator,
+    cell_iter: &mut CellIterator,
+    live: bool,
+    abs_filter: Option<&(usize, RangeInclusive<usize>)>,
+) -> ScreenSnapshot {
+    let osc_fore = term.fg_color().ok().flatten();
+    let osc_back = term.bg_color().ok().flatten();
+    let application_cursor = term.mode(Mode::DECCKM).unwrap_or(false);
+    let bracketed_paste = term.mode(Mode::BRACKETED_PASTE).unwrap_or(false);
+
+    let Ok(snapshot) = render_state.update(term) else {
+        return ScreenSnapshot {
+            application_cursor,
+            bracketed_paste,
+            ..ScreenSnapshot::default()
+        };
+    };
+
+    let cols = usize::from(snapshot.cols().unwrap_or(0));
+    let cursor_vp = if live {
+        snapshot
+            .cursor()
+            .ok()
+            .filter(|c| c.visible)
+            .and_then(|c| c.viewport)
+    } else {
+        None
+    };
+
+    let mut rows: Vec<ScreenRow> = Vec::new();
+    let mut cursor_row: Option<u32> = None;
+    let mut cursor_char: Option<u32> = None;
+
+    if let Ok(mut row_it) = row_iter.update(&snapshot) {
+        while let Some(row) = row_it.next() {
+            let vy = row.viewport_y().unwrap_or(0);
+            if let Some((vp_top, wanted)) = abs_filter {
+                let abs_row = i64::try_from(*vp_top).unwrap_or(i64::MAX) + i64::from(vy);
+                if abs_row < 0 || !wanted.contains(&usize::try_from(abs_row).unwrap_or(usize::MAX))
+                {
+                    continue;
+                }
+            }
+
+            let row_idx = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+            let mut cursor_here = cursor_vp.is_some_and(|cv| i32::from(cv.y) == vy);
+            let cursor_col = cursor_vp.map_or(0, |cv| usize::from(cv.x));
+
+            let mut text = String::with_capacity(cols);
+            let mut fg: Option<u32> = None;
+            let mut bg: Option<u32> = None;
+            let mut char_count: u32 = 0;
+            let mut trimmed_bytes: usize = 0;
+            let mut trimmed_chars: u32 = 0;
+
+            if let Ok(mut cell_it) = cell_iter.update(row) {
+                let mut col = 0usize;
+                while let Some(cell) = cell_it.next() {
+                    if cursor_here && col == cursor_col {
+                        cursor_char = Some(char_count);
+                        cursor_row = Some(row_idx);
+                        cursor_here = false;
+                    }
+                    let wide = cell
+                        .raw_cell()
+                        .and_then(VtCell::wide)
+                        .unwrap_or(CellWide::Narrow);
+                    col += 1;
+                    if matches!(wide, CellWide::SpacerTail | CellWide::SpacerHead) {
+                        continue;
+                    }
+
+                    let before = text.len();
+                    let _ = cell.graphemes_utf8(&mut text);
+                    if text.len() == before {
+                        text.push(' ');
+                        char_count = char_count.saturating_add(1);
+                        continue;
+                    }
+
+                    let added = &text[before..];
+                    let added_chars = u32::try_from(added.chars().count()).unwrap_or(u32::MAX);
+                    let is_non_space = added != " ";
+                    let has_visible = added.chars().any(|c| !c.is_whitespace());
+
+                    if (fg.is_none() || bg.is_none()) && is_non_space {
+                        let has_styling = cell.has_styling().unwrap_or(false);
+                        if has_styling || osc_fore.is_some() || osc_back.is_some() {
+                            let inverse = has_styling && cell.style().is_ok_and(|s| s.inverse);
+                            let cell_fore = cell.fg_color().ok().flatten().or(osc_fore);
+                            let cell_back = cell.bg_color().ok().flatten().or(osc_back);
+                            if fg.is_none() {
+                                fg = if inverse { cell_back } else { cell_fore }.map(rgb_to_u32);
+                            }
+                            if bg.is_none() {
+                                bg = if inverse { cell_fore } else { cell_back }.map(rgb_to_u32);
+                            }
+                        }
+                    }
+
+                    char_count = char_count.saturating_add(added_chars);
+                    if has_visible {
+                        trimmed_bytes = text.len();
+                        trimmed_chars = char_count;
+                    }
+                }
+                if cursor_here && cursor_col >= col {
+                    cursor_char = Some(char_count);
+                    cursor_row = Some(row_idx);
+                }
+            }
+
+            if trimmed_bytes < text.len() {
+                let tail_cursor = if cursor_row == Some(row_idx) {
+                    cursor_char
+                } else {
+                    None
+                };
+                text.truncate(trimmed_bytes);
+                // Preserve trailing spaces up to the cursor column so space/backspace
+                // echoes remain visible across frames.
+                if let Some(cc) = tail_cursor
+                    && cc > trimmed_chars
+                {
+                    for _ in 0..(cc - trimmed_chars) {
+                        text.push(' ');
+                    }
+                }
+            }
+
+            // Skip leading blank history rows in live snapshots.
+            if live && rows.is_empty() && text.is_empty() {
+                continue;
+            }
+            rows.push(ScreenRow { text, fg, bg });
+        }
+    }
+
+    let _ = snapshot.clean();
+    if rows.is_empty() {
+        cursor_row = None;
+        cursor_char = None;
+    }
+
+    ScreenSnapshot {
+        rows,
+        cursor_row,
+        cursor_char,
+        application_cursor,
+        bracketed_paste,
+        // Filled by `SessionCtx::emit_screen` from the raw-byte meter; the
+        // snapshot builder itself knows nothing about garbled detection.
+        garbled: duthub_core::ipc::GarbledStats::default(),
+    }
 }
 
 /// Format a rendered VT100 [`ScreenSnapshot`] as plain text for Agent screen inspection.
@@ -327,199 +643,249 @@ pub fn render_screen_text(screen: &ScreenSnapshot) -> String {
     lines.join("\n")
 }
 
-#[derive(Debug)]
-pub struct TerminalHistoryPage {
-    pub screen: ScreenSnapshot,
-    pub skip: usize,
-    pub earlier: usize,
+enum VtCmd {
+    Feed {
+        bytes: Vec<u8>,
+    },
+    FeedAndSnapshot {
+        bytes: Vec<u8>,
+        max_rows: usize,
+        reply: oneshot::Sender<Option<ScreenSnapshot>>,
+    },
+    TickSnapshot {
+        now: Instant,
+        dirty: bool,
+        max_rows: usize,
+        reply: oneshot::Sender<Option<ScreenSnapshot>>,
+    },
+    Resize {
+        grid: TermGrid,
+    },
+    ResetAndSnapshot {
+        max_rows: usize,
+        reply: oneshot::Sender<ScreenSnapshot>,
+    },
+    PrintAnnotation {
+        text: String,
+    },
+    ReadHistory {
+        skip: usize,
+        reply: oneshot::Sender<TerminalHistoryPage>,
+    },
 }
 
-/// Read a bounded page ending `skip` grid rows before the live screen tail.
-#[cfg(any(feature = "real-hardware", test))]
-pub(crate) fn snapshot_terminal_history(
-    term: &Term<VoidListener>,
-    skip: usize,
-) -> TerminalHistoryPage {
-    let grid = term.grid();
-    let top = grid.topmost_line().0;
-    let bottom = grid.bottommost_line().0;
-    let total_span = usize::try_from(bottom - top).unwrap_or(0);
-    if skip > total_span {
-        return TerminalHistoryPage {
-            screen: ScreenSnapshot::default(),
-            skip,
-            earlier: 0,
-        };
-    }
-    let skip_i32 = i32::try_from(skip).unwrap_or(i32::MAX);
-    let end = bottom - skip_i32;
-    let page_rows = i32::try_from(HISTORY_PAGE_ROWS).unwrap_or(i32::MAX);
-    let start = (end + 1 - page_rows).max(top);
-    TerminalHistoryPage {
-        screen: snapshot_screen_range(term, start..=end, false),
-        skip,
-        earlier: usize::try_from(start - top).unwrap_or(0),
+/// `Send` handle owning a [`TerminalEmulator`] on a dedicated OS thread.
+///
+/// Dropping this handle closes the command channel so the worker thread exits
+/// deterministically without blocking an async executor.
+pub struct VtActor {
+    tx: Option<mpsc::Sender<VtCmd>>,
+    #[cfg(test)]
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl fmt::Debug for VtActor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VtActor")
+            .field("active", &self.tx.is_some())
+            .finish_non_exhaustive()
     }
 }
 
-fn snapshot_screen_range(
-    term: &Term<VoidListener>,
-    range: std::ops::RangeInclusive<i32>,
-    live: bool,
-) -> ScreenSnapshot {
-    let grid = term.grid();
-    let cols = grid.columns();
-    let content = term.renderable_content();
-    let cursor = content.cursor.point;
-    let cursor_hidden = !live
-        || matches!(
-            content.cursor.shape,
-            alacritty_terminal::vte::ansi::CursorShape::Hidden
-        );
-
-    let expected_rows = usize::try_from((*range.end() - *range.start() + 1).max(0)).unwrap_or(0);
-    let mut rows: Vec<ScreenRow> = Vec::with_capacity(expected_rows);
-    let mut cursor_row: Option<u32> = None;
-    let mut cursor_char: Option<u32> = None;
-    for line in range {
-        let row = &grid[Line(line)];
-        let row_idx = u32::try_from(rows.len()).unwrap_or(u32::MAX);
-        let mut cursor_here = !cursor_hidden && line == cursor.line.0;
-        let mut text = String::with_capacity(cols);
-        let mut fg: Option<u32> = None;
-        let mut bg: Option<u32> = None;
-        let mut char_count: u32 = 0;
-        let mut trimmed_bytes: usize = 0;
-        let mut trimmed_chars: u32 = 0;
-        for col in 0..cols {
-            let cell = &row[Column(col)];
-            if cursor_here && col == cursor.column.0 {
-                cursor_char = Some(char_count);
-                cursor_row = Some(row_idx);
-                cursor_here = false;
-            }
-            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER) {
-                continue;
-            }
-            let inverse = cell.flags.contains(Flags::INVERSE);
-            if fg.is_none() && cell.c != ' ' {
-                fg = if inverse {
-                    resolve_color(cell.bg, content.colors, false)
-                } else {
-                    resolve_color(cell.fg, content.colors, true)
-                };
-            }
-            if bg.is_none()
-                && cell.c != ' '
-                && !matches!(cell.bg, Color::Named(NamedColor::Background))
-            {
-                bg = if inverse {
-                    resolve_color(cell.fg, content.colors, true)
-                } else {
-                    resolve_color(cell.bg, content.colors, false)
-                };
-            }
-            text.push(cell.c);
-            char_count += 1;
-            if !cell.c.is_whitespace() {
-                trimmed_bytes = text.len();
-                trimmed_chars = char_count;
-            }
-        }
-        if trimmed_bytes < text.len() {
-            let tail_cursor = if cursor_row == Some(row_idx) {
-                cursor_char
-            } else {
-                None
-            };
-            text.truncate(trimmed_bytes);
-            // Preserve trailing spaces up to the cursor column so space/backspace
-            // echoes remain visible across frames.
-            if let Some(cc) = tail_cursor
-                && cc > trimmed_chars
-            {
-                for _ in 0..(cc - trimmed_chars) {
-                    text.push(' ');
+impl VtActor {
+    /// Spawn a dedicated worker thread owning a [`TerminalEmulator`].
+    #[must_use]
+    pub fn spawn(scrollback_rows: usize) -> Self {
+        let (tx, mut rx) = mpsc::channel::<VtCmd>(VT_ACTOR_QUEUE_CAPACITY);
+        let thread = std::thread::Builder::new()
+            .name("duthub-vt".to_owned())
+            .spawn(move || {
+                let mut emu = TerminalEmulator::with_scrollback(scrollback_rows);
+                while let Some(cmd) = rx.blocking_recv() {
+                    match cmd {
+                        VtCmd::Feed { bytes } => emu.feed(&bytes),
+                        VtCmd::FeedAndSnapshot {
+                            bytes,
+                            max_rows,
+                            reply,
+                        } => {
+                            emu.feed(&bytes);
+                            let snap =
+                                (!emu.is_sync_active()).then(|| emu.snapshot_scrollback(max_rows));
+                            let _ = reply.send(snap);
+                        }
+                        VtCmd::TickSnapshot {
+                            now,
+                            dirty,
+                            max_rows,
+                            reply,
+                        } => {
+                            let flushed = emu.flush_expired_sync(now);
+                            let snap = ((dirty || flushed) && !emu.is_sync_active())
+                                .then(|| emu.snapshot_scrollback(max_rows));
+                            let _ = reply.send(snap);
+                        }
+                        VtCmd::Resize { grid } => emu.resize(grid),
+                        VtCmd::ResetAndSnapshot { max_rows, reply } => {
+                            emu.reset();
+                            let _ = reply.send(emu.snapshot_scrollback(max_rows));
+                        }
+                        VtCmd::PrintAnnotation { text } => emu.print_annotation(&text),
+                        VtCmd::ReadHistory { skip, reply } => {
+                            if !reply.is_closed() {
+                                let _ = reply.send(emu.snapshot_history(skip));
+                            }
+                        }
+                    }
                 }
-            }
+            })
+            .expect("spawning duthub-vt worker thread succeeds");
+        #[cfg(not(test))]
+        drop(thread);
+        Self {
+            tx: Some(tx),
+            #[cfg(test)]
+            thread: Some(thread),
         }
-        // Skip leading blank history rows in live snapshots.
-        if live && rows.is_empty() && text.is_empty() {
-            continue;
-        }
-        rows.push(ScreenRow { text, fg, bg });
     }
-    ScreenSnapshot {
-        rows,
-        cursor_row,
-        cursor_char,
-        application_cursor: term.mode().contains(TermMode::APP_CURSOR),
-        bracketed_paste: term.mode().contains(TermMode::BRACKETED_PASTE),
-        // Filled by `SessionCtx::emit_screen` from the raw-byte meter; the
-        // snapshot builder itself knows nothing about garbled detection.
-        garbled: duthub_core::ipc::GarbledStats::default(),
+
+    async fn send(&self, cmd: VtCmd) -> bool {
+        let Some(tx) = &self.tx else {
+            return false;
+        };
+        tx.send(cmd).await.is_ok()
+    }
+
+    /// Feed raw bytes without capturing a snapshot.
+    pub async fn feed(&self, bytes: Vec<u8>) {
+        let _ = self.send(VtCmd::Feed { bytes }).await;
+    }
+
+    /// Feed raw bytes and capture a snapshot unless Mode 2026 is holding output.
+    pub async fn feed_and_snapshot(
+        &self,
+        bytes: Vec<u8>,
+        max_rows: usize,
+    ) -> Option<ScreenSnapshot> {
+        let (reply, rx) = oneshot::channel();
+        if !self
+            .send(VtCmd::FeedAndSnapshot {
+                bytes,
+                max_rows,
+                reply,
+            })
+            .await
+        {
+            return None;
+        }
+        rx.await.ok().flatten()
+    }
+
+    /// Flush expired Mode 2026 holds and emit a snapshot when dirty or newly released.
+    pub async fn tick_snapshot(
+        &self,
+        now: Instant,
+        dirty: bool,
+        max_rows: usize,
+    ) -> Option<ScreenSnapshot> {
+        let (reply, rx) = oneshot::channel();
+        if !self
+            .send(VtCmd::TickSnapshot {
+                now,
+                dirty,
+                max_rows,
+                reply,
+            })
+            .await
+        {
+            return None;
+        }
+        rx.await.ok().flatten()
+    }
+
+    /// Resize the emulator grid.
+    pub async fn resize(&self, grid: TermGrid) {
+        let _ = self.send(VtCmd::Resize { grid }).await;
+    }
+
+    /// Reset the emulator and return a fresh snapshot.
+    pub async fn reset_and_snapshot(&self, max_rows: usize) -> ScreenSnapshot {
+        let (reply, rx) = oneshot::channel();
+        if !self.send(VtCmd::ResetAndSnapshot { max_rows, reply }).await {
+            return ScreenSnapshot::default();
+        }
+        rx.await.unwrap_or_default()
+    }
+
+    /// Print a sanitized local annotation line on the emulator grid.
+    pub async fn print_annotation(&self, text: String) {
+        let _ = self.send(VtCmd::PrintAnnotation { text }).await;
+    }
+
+    /// Request a bounded scrollback history page.
+    pub async fn read_history(&self, skip: usize, reply: oneshot::Sender<TerminalHistoryPage>) {
+        let _ = self.send(VtCmd::ReadHistory { skip, reply }).await;
+    }
+
+    /// Close the channel and wait for the worker thread to exit.
+    #[cfg(test)]
+    pub fn shutdown(mut self) {
+        self.tx = None;
+        if let Some(handle) = self.thread.take() {
+            handle.join().expect("duthub-vt thread exits cleanly");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
-
-    fn feed(term: &mut Term<VoidListener>, bytes: &[u8]) {
-        let mut parser = Processor::<StdSyncHandler>::new();
-        parser.advance(term, bytes);
-    }
+    use base64::Engine as _;
 
     #[test]
     fn history_pages_reach_rows_older_than_the_live_frame() {
-        let mut term = create_term_with_scrollback(SCROLLBACK_HISTORY);
-        let mut parser = Processor::<StdSyncHandler>::new();
+        let mut term = TerminalEmulator::with_scrollback(SCROLLBACK_HISTORY);
         for line in 0..(2 * HISTORY_PAGE_ROWS + 17) {
-            parser.advance(&mut term, format!("{line:05}\r\n").as_bytes());
+            term.feed(format!("{line:05}\r\n").as_bytes());
         }
 
-        let live = snapshot_screen_scrollback(&term, HISTORY_PAGE_ROWS);
+        let live = term.snapshot_scrollback(HISTORY_PAGE_ROWS);
         assert_eq!(live.rows.len(), HISTORY_PAGE_ROWS);
         assert!(!live.rows.iter().any(|row| row.text == "00000"));
 
-        let first = snapshot_terminal_history(&term, live.rows.len());
+        let first = term.snapshot_history(live.rows.len());
         assert_eq!(first.screen.rows.len(), HISTORY_PAGE_ROWS);
         assert!(first.earlier > 0);
         assert_eq!(first.screen.cursor_row, None);
 
-        let oldest = snapshot_terminal_history(&term, first.skip + first.screen.rows.len());
+        let oldest = term.snapshot_history(first.skip + first.screen.rows.len());
         assert_eq!(oldest.screen.rows[0].text, "00000");
         assert_eq!(oldest.earlier, 0);
         assert_eq!(
-            snapshot_terminal_history(&term, SCROLLBACK_HISTORY)
-                .screen
-                .rows,
-            [] as [duthub_core::ipc::ScreenRow; 0]
+            term.snapshot_history(SCROLLBACK_HISTORY).screen.rows,
+            [] as [ScreenRow; 0]
         );
     }
 
     #[test]
     fn serial_prompt_replay_keeps_spaces_and_erases_at_the_cursor() {
-        let mut terminal = create_term_with_scrollback(SCROLLBACK_HISTORY);
-        let mut parser = Processor::<StdSyncHandler>::new();
+        let mut terminal = TerminalEmulator::with_scrollback(SCROLLBACK_HISTORY);
         for _ in 0..(HISTORY_PAGE_ROWS + 32) {
-            parser.advance(&mut terminal, b"previous serial output\r\n");
+            terminal.feed(b"previous serial output\r\n");
         }
-        // COM31 emitted the prompt with bracketed-paste mode changing across RX chunks.
         for chunk in [
             b"\r\n\x1b[?2004l\r".as_slice(),
             b"\x1b[?2004hroot@fixture:~# ",
             b"ab",
         ] {
-            parser.advance(&mut terminal, chunk);
+            terminal.feed(chunk);
         }
         for (key_echo, expected) in [
             (b" ".as_slice(), "root@fixture:~# ab "),
             (b"\x08 \x08".as_slice(), "root@fixture:~# ab"),
         ] {
-            parser.advance(&mut terminal, key_echo);
-            let frame = snapshot_screen_scrollback(&terminal, LIVE_SNAPSHOT_ROW_CAP);
+            terminal.feed(key_echo);
+            let frame = terminal.snapshot_scrollback(LIVE_SNAPSHOT_ROW_CAP);
             assert_eq!(frame.rows.len(), LIVE_SNAPSHOT_ROW_CAP);
             assert_eq!(
                 frame.rows[frame.cursor_row.unwrap() as usize].text,
@@ -536,22 +902,15 @@ mod tests {
     #[test]
     #[ignore = "manual comparison of snapshot budgets on the local machine"]
     fn measure_snapshot_cost_with_long_scrollback() {
-        let mut terminal = create_term_with_scrollback(SCROLLBACK_HISTORY);
-        let mut parser = Processor::<StdSyncHandler>::new();
+        let mut terminal = TerminalEmulator::with_scrollback(SCROLLBACK_HISTORY);
         for line in 0..10_000 {
-            parser.advance(
-                &mut terminal,
-                format!("serial output {line:05}\r\n").as_bytes(),
-            );
+            terminal.feed(format!("serial output {line:05}\r\n").as_bytes());
         }
         for rows in [HISTORY_PAGE_ROWS, LIVE_SNAPSHOT_ROW_CAP] {
             let mut samples: Vec<_> = (0..64)
                 .map(|_| {
                     let started = Instant::now();
-                    std::hint::black_box(snapshot_screen_scrollback(
-                        std::hint::black_box(&terminal),
-                        rows,
-                    ));
+                    std::hint::black_box(terminal.snapshot_scrollback(rows));
                     started.elapsed()
                 })
                 .collect();
@@ -566,28 +925,21 @@ mod tests {
 
     #[test]
     fn reset_recovers_from_fullscreen_state_and_an_unfinished_escape_sequence() {
-        let mut term = create_term_with_grid(TermGrid::new(82, 19), SCROLLBACK_HISTORY);
-        let mut parser = Processor::<StdSyncHandler>::new();
-        parser.advance(
-            &mut term,
-            b"old shell\r\n\x1b[?1049h\x1b[?25l\x1b[?1h\x1b[?2004h\x1b[31mtop",
-        );
-        assert!(term.mode().contains(TermMode::ALT_SCREEN));
-        let before = snapshot_screen(&term);
+        let mut term = TerminalEmulator::with_grid(TermGrid::new(82, 19), SCROLLBACK_HISTORY);
+        term.feed(b"old shell\r\n\x1b[?1049h\x1b[?25l\x1b[?1h\x1b[?2004h\x1b[31mtop");
+        assert!(term.in_alt_screen());
+        let before = term.snapshot();
         assert!(before.application_cursor && before.bracketed_paste);
         assert!(before.cursor_row.is_none());
-        parser.advance(&mut term, b"\x1b]0;unfinished title");
+        term.feed(b"\x1b]0;unfinished title");
 
-        reset_terminal(&mut term, &mut parser);
+        term.reset();
         assert_eq!((term.columns(), term.screen_lines()), (82, 19));
-        assert!(!term.mode().contains(TermMode::ALT_SCREEN));
-        assert_eq!(
-            snapshot_screen(&term).rows,
-            [] as [duthub_core::ipc::ScreenRow; 0]
-        );
+        assert!(!term.in_alt_screen());
+        assert_eq!(term.snapshot().rows, [] as [ScreenRow; 0]);
 
-        parser.advance(&mut term, b"fresh shell");
-        let after = snapshot_screen(&term);
+        term.feed(b"fresh shell");
+        let after = term.snapshot();
         assert!(!after.application_cursor && !after.bracketed_paste);
         assert_eq!(after.rows[0].text, "fresh shell");
         assert_eq!(after.rows[0].fg, None);
@@ -595,32 +947,25 @@ mod tests {
         assert_eq!(after.cursor_char, Some(11));
     }
 
-    /// An Agent's write is printed between the device's own lines: under a
-    /// prompt that left the cursor mid-line, or on the current empty line.
     #[test]
     fn annotation_takes_its_own_line_and_leaves_the_cursor_at_column_zero() {
-        let mut term = create_term_with_grid(TermGrid::new(80, 6), SCROLLBACK_HISTORY);
-        let mut parser = Processor::<StdSyncHandler>::new();
-        parser.advance(&mut term, b"root@board:~# ");
-        print_annotation(&mut term, "[TX] uname -a\\r");
-        let first = snapshot_screen(&term);
-        // A trailing space is only kept on the cursor row; the annotation
-        // moved the cursor to the next line.
+        let mut term = TerminalEmulator::with_grid(TermGrid::new(80, 6), SCROLLBACK_HISTORY);
+        term.feed(b"root@board:~# ");
+        term.print_annotation("[TX] uname -a\\r");
+        let first = term.snapshot();
         assert_eq!(first.rows[0].text, "root@board:~#");
         assert_eq!(first.rows[1].text, "[TX] uname -a\\r");
         assert_eq!((first.cursor_row, first.cursor_char), (Some(2), Some(0)));
 
-        // The device echoes the command on the line below the annotation.
-        parser.advance(&mut term, b"uname -a\r\nLinux board\r\n");
-        print_annotation(&mut term, "[TX] ^C");
-        let second = snapshot_screen(&term);
+        term.feed(b"uname -a\r\nLinux board\r\n");
+        term.print_annotation("[TX] ^C");
+        let second = term.snapshot();
         assert_eq!(
             second
                 .rows
                 .iter()
                 .map(|row| row.text.as_str())
                 .collect::<Vec<_>>(),
-            // The last row is the empty line the cursor now rests on.
             [
                 "root@board:~#",
                 "[TX] uname -a\\r",
@@ -635,81 +980,91 @@ mod tests {
 
     #[test]
     fn annotation_does_not_corrupt_in_progress_device_csi() {
-        let mut term = create_term_with_grid(TermGrid::new(80, 6), SCROLLBACK_HISTORY);
-        let mut device_parser = Processor::<StdSyncHandler>::new();
-        // Device emits half of a CSI color sequence before the Agent writes.
-        device_parser.advance(&mut term, b"\x1b[31");
-        print_annotation(&mut term, "[TX] help\\r");
-        device_parser.advance(&mut term, b"mred\r\n");
+        let mut term = TerminalEmulator::with_grid(TermGrid::new(80, 6), SCROLLBACK_HISTORY);
+        term.feed(b"\x1b[31");
+        term.print_annotation("[TX] help\\r");
+        term.feed(b"mred\r\n");
 
-        let screen = snapshot_screen(&term);
+        let screen = term.snapshot();
         assert_eq!(screen.rows[0].text, "[TX] help\\r");
         assert_eq!(screen.rows[1].text, "red");
         assert!(screen.rows[1].fg.is_some());
     }
 
     #[test]
-    fn annotation_cannot_inject_ansi_clear_screen() {
-        let mut term = create_term_with_grid(TermGrid::new(80, 6), SCROLLBACK_HISTORY);
-        let mut device_parser = Processor::<StdSyncHandler>::new();
-        device_parser.advance(&mut term, b"boot ok\r\n");
-        print_annotation(&mut term, "[TX] \x1b[2J");
+    fn annotation_does_not_corrupt_in_progress_device_osc() {
+        let mut term = TerminalEmulator::with_grid(TermGrid::new(80, 6), SCROLLBACK_HISTORY);
+        term.feed(b"\x1b]0;win");
+        term.print_annotation("[TX] ls");
+        term.feed(b"title\x07ok\r\n");
 
-        let screen = snapshot_screen(&term);
+        let screen = term.snapshot();
+        let texts: Vec<&str> = screen
+            .rows
+            .iter()
+            .map(|r| r.text.as_str())
+            .filter(|t| !t.is_empty())
+            .collect();
+        assert_eq!(texts, ["[TX] ls", "ok"]);
+    }
+
+    #[test]
+    fn annotation_cannot_inject_ansi_clear_screen() {
+        let mut term = TerminalEmulator::with_grid(TermGrid::new(80, 6), SCROLLBACK_HISTORY);
+        term.feed(b"boot ok\r\n");
+        term.print_annotation("[TX] \x1b[2J");
+
+        let screen = term.snapshot();
         assert_eq!(screen.rows[0].text, "boot ok");
         assert_eq!(screen.rows[1].text, "[TX] ^[[2J");
     }
 
     #[test]
     fn synchronized_output_recovers_when_the_end_sequence_is_missing() {
-        let mut term = create_term();
-        let mut parser = Processor::<StdSyncHandler>::new();
-        parser.advance(&mut term, b"first\r\n\x1b[?2026hbuffered");
-        let deadline = parser.sync_timeout().sync_timeout().unwrap();
-        assert!(!flush_expired_sync(
-            &mut term,
-            &mut parser,
-            deadline
-                .checked_sub(std::time::Duration::from_millis(1))
-                .unwrap(),
-        ));
+        let mut term = TerminalEmulator::new();
+        term.feed(b"first\r\n\x1b[?2026hbuffered");
+        assert!(term.is_sync_active());
+        let deadline = term.sync_deadline().expect("sync deadline is armed");
         assert!(
-            snapshot_screen(&term)
-                .rows
-                .iter()
-                .all(|row| row.text != "buffered")
+            !term.flush_expired_sync(
+                deadline
+                    .checked_sub(Duration::from_millis(1))
+                    .expect("sub 1ms")
+            )
         );
+        assert!(term.is_sync_active());
 
-        assert!(flush_expired_sync(&mut term, &mut parser, deadline));
-        assert!(!flush_expired_sync(&mut term, &mut parser, deadline));
-        parser.advance(&mut term, b"\r\nnext");
-        let snapshot = snapshot_screen(&term);
+        assert!(term.flush_expired_sync(deadline));
+        assert!(!term.is_sync_active());
+        assert!(!term.flush_expired_sync(deadline));
+        term.feed(b"\r\nnext");
+        let snapshot = term.snapshot();
         let lines: Vec<_> = snapshot.rows.iter().map(|row| row.text.as_str()).collect();
         assert_eq!(&lines[..3], ["first", "buffered", "next"]);
+
+        // ESU clears sync hold immediately.
+        term.feed(b"\x1b[?2026hhold");
+        assert!(term.is_sync_active());
+        term.feed(b"\x1b[?2026l");
+        assert!(!term.is_sync_active());
     }
 
     #[test]
     fn snapshots_include_terminal_input_modes() {
-        let mut term = create_term();
-        feed(&mut term, b"\x1b[?1h\x1b[?2004h");
-        let screen = snapshot_screen(&term);
+        let mut term = TerminalEmulator::new();
+        term.feed(b"\x1b[?1h\x1b[?2004h");
+        let screen = term.snapshot();
         assert!(screen.application_cursor && screen.bracketed_paste);
-        feed(&mut term, b"\x1b[?1l\x1b[?2004l");
-        let screen = snapshot_screen(&term);
+        term.feed(b"\x1b[?1l\x1b[?2004l");
+        let screen = term.snapshot();
         assert!(!screen.application_cursor && !screen.bracketed_paste);
     }
 
-    /// Feed a raw serial byte stream through the ANSI processor.
-    /// The grid should contain device echo and interpreted ANSI formatting.
     #[test]
     fn term_simulator_renders_remote_echo_and_sgr_colors() {
-        let mut term = create_term();
-        // Simulate shell echo with CRLF, red text, and cursor positioning.
-        feed(
-            &mut term,
-            b"root@rk3576:~# echo hi\r\nhi\r\n\x1b[31mred\x1b[0m",
-        );
-        let snap = snapshot_screen(&term);
+        let mut term = TerminalEmulator::new();
+        term.feed(b"root@rk3576:~# echo hi\r\nhi\r\n\x1b[31mred\x1b[0m");
+        let snap = term.snapshot();
         assert!(
             snap.rows
                 .iter()
@@ -734,14 +1089,11 @@ mod tests {
         );
     }
 
-    /// The emulator handles cursor positioning and line or display erasure.
-    /// ED2 moves cleared content into scrollback.
-    /// Check the new visible text and cursor without expecting the old history to vanish.
     #[test]
     fn term_simulator_handles_clear_and_cursor_positioning() {
-        let mut term = create_term();
-        feed(&mut term, b"line-one\r\nline-two\r\n\x1b[2J\x1b[Hfresh");
-        let snap = snapshot_screen(&term);
+        let mut term = TerminalEmulator::new();
+        term.feed(b"line-one\r\nline-two\r\n\x1b[2J\x1b[Hfresh");
+        let snap = term.snapshot();
         let fresh_idx = snap
             .rows
             .iter()
@@ -751,17 +1103,15 @@ mod tests {
         assert_eq!(snap.cursor_char, Some(5), "cursor should follow \"fresh\"");
     }
 
-    /// When the viewport fills, retain older rows in the snapshot's bounded history.
     #[test]
     fn term_simulator_keeps_scrollback_history() {
-        let mut term = create_term();
+        let mut term = TerminalEmulator::new();
         let mut stream = Vec::new();
         for i in 0..DEFAULT_ROWS + 20 {
             stream.extend_from_slice(format!("row-{i:04}\r\n").as_bytes());
         }
-        feed(&mut term, &stream);
-        let snap = snapshot_screen(&term);
-        // The snapshot contains scrollback rows as well as the current viewport.
+        term.feed(&stream);
+        let snap = term.snapshot();
         assert!(
             snap.rows.len() > DEFAULT_ROWS,
             "snapshot must include scrollback history rows"
@@ -779,28 +1129,22 @@ mod tests {
         );
     }
 
-    /// Verify indexed and true-color RGB on separate rows.
     #[test]
     fn indexed_and_spec_colors_resolve() {
-        let mut term = create_term();
-        // Use color index 196 for red and an explicit RGB value for the second row.
-        feed(
-            &mut term,
-            b"\x1b[38;5;196mA\x1b[0m\r\n\x1b[38;2;18;255;52mB",
-        );
-        let snap = snapshot_screen(&term);
+        let mut term = TerminalEmulator::new();
+        term.feed(b"\x1b[38;5;196mA\x1b[0m\r\n\x1b[38;2;18;255;52mB");
+        let snap = term.snapshot();
         let row = snap.rows.iter().find(|r| r.text.contains('A')).unwrap();
         assert_eq!(row.fg, Some(0x00ff_0000), "indexed 196 -> color cube red");
         let row = snap.rows.iter().find(|r| r.text.contains('B')).unwrap();
         assert_eq!(row.fg, Some(0x0012_ff34), "SGR 38;2 direct RGB");
     }
 
-    /// Omit the cursor from the snapshot when the device hides it.
     #[test]
     fn hidden_cursor_is_absent() {
-        let mut term = create_term();
-        feed(&mut term, b"\x1b[?25lhide");
-        let snap = snapshot_screen(&term);
+        let mut term = TerminalEmulator::new();
+        term.feed(b"\x1b[?25lhide");
+        let snap = term.snapshot();
         assert!(
             snap.cursor_row.is_none(),
             "hidden cursor must not report coordinates"
@@ -808,14 +1152,12 @@ mod tests {
         assert!(snap.rows.iter().any(|r| r.text.contains("hide")));
     }
 
-    /// Preserve an echoed space when the cursor moves into trailing blanks.
-    /// Otherwise two successive snapshots could be identical.
     #[test]
     fn trailing_space_before_cursor_stays_in_snapshot() {
-        let mut term = create_term();
-        feed(&mut term, b"abc");
-        feed(&mut term, b" "); // Device echoes space and advances cursor.
-        let snap = snapshot_screen(&term);
+        let mut term = TerminalEmulator::new();
+        term.feed(b"abc");
+        term.feed(b" ");
+        let snap = term.snapshot();
         assert_eq!(snap.rows[0].text, "abc ", "trailing space preserved");
         assert_eq!(
             snap.cursor_char,
@@ -824,23 +1166,20 @@ mod tests {
         );
     }
 
-    /// A backspace-space-backspace sequence erases the tail character.
-    /// Trim the erased cell's text while leaving the cursor at that position.
     #[test]
     fn backspace_echo_keeps_cursor_on_erased_cell() {
-        let mut term = create_term();
-        feed(&mut term, b"abc\x08 \x08");
-        let snap = snapshot_screen(&term);
+        let mut term = TerminalEmulator::new();
+        term.feed(b"abc\x08 \x08");
+        let snap = term.snapshot();
         assert_eq!(snap.rows[0].text, "ab");
         assert_eq!(snap.cursor_char, Some(2));
     }
 
-    /// Trim trailing blanks on rows without the cursor or with the cursor inside the text.
     #[test]
     fn rows_without_cursor_tail_are_trimmed() {
-        let mut term = create_term();
-        feed(&mut term, b"line1  \r\nabc  \x1b[2D");
-        let snap = snapshot_screen(&term);
+        let mut term = TerminalEmulator::new();
+        term.feed(b"line1  \r\nabc  \x1b[2D");
+        let snap = term.snapshot();
         assert_eq!(
             snap.rows[0].text, "line1",
             "non-cursor row trims trailing blanks"
@@ -853,14 +1192,12 @@ mod tests {
         );
     }
 
-    /// Count characters when deciding how much whitespace to keep on a multibyte row.
-    /// A byte offset cannot be compared directly with the cursor's character offset.
     #[test]
     fn multibyte_tail_boundary_uses_char_offsets() {
-        let mut term = create_term();
-        feed(&mut term, "中文".as_bytes());
-        feed(&mut term, b" ");
-        let snap = snapshot_screen(&term);
+        let mut term = TerminalEmulator::new();
+        term.feed("中文".as_bytes());
+        term.feed(b" ");
+        let snap = term.snapshot();
         assert_eq!(snap.rows[0].text, "中文 ");
         assert_eq!(
             snap.cursor_char,
@@ -869,23 +1206,15 @@ mod tests {
         );
     }
 
-    // Snapshots from raw serial receive bytes
-
-    /// Each new terminal row must originate from bytes received from the device.
-    /// An empty stream must not create a welcome line or prompt.
-    /// A device prompt appears on its own when its bytes arrive.
-    /// Local TX annotations remain in the log and never enter the terminal grid.
     #[test]
     fn snapshot_carries_only_device_bytes_without_local_fabrication() {
-        let mut term = create_term();
+        let mut term = TerminalEmulator::new();
         assert!(
-            snapshot_screen(&term).rows.is_empty(),
+            term.snapshot().rows.is_empty(),
             "snapshot must be empty before the device sends any bytes"
         );
-        // Feed only a device prompt with the ANSI green color and trailing space.
-        // The snapshot must contain that prompt without extra local lines.
-        feed(&mut term, b"\x1b[32mroot@board:~#\x1b[0m ");
-        let snap = snapshot_screen(&term);
+        term.feed(b"\x1b[32mroot@board:~#\x1b[0m ");
+        let snap = term.snapshot();
         let texts: Vec<&str> = snap
             .rows
             .iter()
@@ -911,16 +1240,11 @@ mod tests {
         );
     }
 
-    /// Simulate hardware reads split into several byte chunks.
-    /// Each snapshot shows device echo, prompts, ANSI colors, and cursor position.
-    /// Feed the prompt, individual echoed keystrokes, and command output in sequence.
-    /// Each frame reflects the bytes already received.
     #[test]
     fn device_echo_prompt_color_and_cursor_are_carried_by_simulator() {
-        let mut term = create_term();
-        // Feed the green prompt from the device.
-        feed(&mut term, b"\x1b[32mroot@rk3576:~#\x1b[0m ");
-        let snap = snapshot_screen(&term);
+        let mut term = TerminalEmulator::new();
+        term.feed(b"\x1b[32mroot@rk3576:~#\x1b[0m ");
+        let snap = term.snapshot();
         assert_eq!(snap.rows[0].text, "root@rk3576:~# ");
         assert_eq!(
             snap.rows[0].fg,
@@ -934,12 +1258,11 @@ mod tests {
             "cursor stops after prompt space"
         );
 
-        // Feed the two echoed keystrokes as separate reads.
-        feed(&mut term, b"l");
-        let snap = snapshot_screen(&term);
+        term.feed(b"l");
+        let snap = term.snapshot();
         assert_eq!(snap.rows[0].text, "root@rk3576:~# l");
-        feed(&mut term, b"s");
-        let snap = snapshot_screen(&term);
+        term.feed(b"s");
+        let snap = term.snapshot();
         assert_eq!(snap.rows[0].text, "root@rk3576:~# ls");
         assert_eq!(
             snap.cursor_char,
@@ -947,12 +1270,8 @@ mod tests {
             "cursor advances with device echo"
         );
 
-        // Feed red command output and the next prompt while keeping the command line in the grid.
-        feed(
-            &mut term,
-            b"\r\n\x1b[31mERR: not found\x1b[0m\r\n\x1b[32mroot@rk3576:~#\x1b[0m ",
-        );
-        let snap = snapshot_screen(&term);
+        term.feed(b"\r\n\x1b[31mERR: not found\x1b[0m\r\n\x1b[32mroot@rk3576:~#\x1b[0m ");
+        let snap = term.snapshot();
         let texts: Vec<&str> = snap
             .rows
             .iter()
@@ -981,105 +1300,159 @@ mod tests {
         );
     }
 
-    // Cursor positions in trailing whitespace
-
-    /// An echoed space or erase should change the terminal snapshot.
-    /// The device echo is the only visible confirmation that the keystroke took effect.
-    /// Retain an echoed space up to the new cursor position.
-    /// An erase trims the text and leaves the cursor in the erased cell.
     #[test]
     fn space_and_backspace_keystroke_frames_differ_in_snapshot() {
-        let mut term = create_term();
-        feed(&mut term, b"abc");
-        let before_space = snapshot_screen(&term);
+        let mut term = TerminalEmulator::new();
+        term.feed(b"abc");
+        let before_space = term.snapshot();
         assert_eq!(before_space.rows[0].text, "abc");
         assert_eq!(before_space.cursor_char, Some(3));
-        feed(&mut term, b" "); // Device echoes space and advances cursor.
-        let after_space = snapshot_screen(&term);
+        term.feed(b" ");
+        let after_space = term.snapshot();
         assert_eq!(
             after_space.rows[0].text, "abc ",
             "trailing space must be kept up to cursor column"
         );
         assert_eq!(after_space.cursor_char, Some(4));
-        assert_ne!(
-            before_space.rows[0].text, after_space.rows[0].text,
-            "frames before and after space must differ"
-        );
+        assert_ne!(before_space.rows[0].text, after_space.rows[0].text);
         assert_ne!(before_space.cursor_char, after_space.cursor_char);
 
-        // Erase the trailing space, type a visible letter into that cell,
-        // then erase the letter with the same backspace sequence.
-        feed(&mut term, b"\x08 \x08");
-        feed(&mut term, b"d");
-        let before_backspace = snapshot_screen(&term);
+        term.feed(b"\x08 \x08");
+        term.feed(b"d");
+        let before_backspace = term.snapshot();
         assert_eq!(before_backspace.rows[0].text, "abcd");
-        feed(&mut term, b"\x08 \x08");
-        let after_backspace = snapshot_screen(&term);
+        term.feed(b"\x08 \x08");
+        let after_backspace = term.snapshot();
         assert_eq!(after_backspace.rows[0].text, "abc");
-        assert_eq!(
-            after_backspace.cursor_char,
-            Some(3),
-            "cursor stays on erased cell"
-        );
-        assert_ne!(
-            before_backspace.rows[0].text, after_backspace.rows[0].text,
-            "frames before and after backspace must differ"
-        );
+        assert_eq!(after_backspace.cursor_char, Some(3));
+        assert_ne!(before_backspace.rows[0].text, after_backspace.rows[0].text);
     }
 
-    /// When the cursor sits inside trailing blanks, retain the blanks up to its column.
-    /// Continue trimming the rest of the row.
-    /// Both the number of retained blanks and the cursor position affect the visible frame.
     #[test]
     fn cursor_inside_trailing_whitespace_keeps_up_to_cursor_and_trims_beyond() {
-        let mut term = create_term();
-        feed(&mut term, b"ab    "); // Device echoes 4 spaces; cursor advances to end of line.
-        feed(&mut term, b"\x1b[2D"); // Cursor moves left 2 columns into trailing whitespace.
-        let snap = snapshot_screen(&term);
-        assert_eq!(
-            snap.rows[0].text, "ab  ",
-            "keep blanks up to cursor column and trim beyond"
-        );
-        assert_eq!(
-            snap.cursor_char,
-            Some(4),
-            "cursor rests inside trailing blanks"
-        );
+        let mut term = TerminalEmulator::new();
+        term.feed(b"ab    ");
+        term.feed(b"\x1b[2D");
+        let snap = term.snapshot();
+        assert_eq!(snap.rows[0].text, "ab  ");
+        assert_eq!(snap.cursor_char, Some(4));
     }
 
-    /// Apply cursor-dependent whitespace preservation to the cursor row alone.
-    /// Other rows in the same snapshot continue to trim trailing blanks.
     #[test]
     fn only_cursor_row_keeps_trailing_whitespace() {
-        let mut term = create_term();
-        feed(&mut term, b"aa  \r\nbb  "); // Both rows have trailing blanks; cursor is at end of row 2.
-        let snap = snapshot_screen(&term);
-        assert_eq!(snap.rows[0].text, "aa", "non-cursor row remains trimmed");
-        assert_eq!(
-            snap.rows[1].text, "bb  ",
-            "cursor row preserves blanks up to cursor column"
-        );
+        let mut term = TerminalEmulator::new();
+        term.feed(b"aa  \r\nbb  ");
+        let snap = term.snapshot();
+        assert_eq!(snap.rows[0].text, "aa");
+        assert_eq!(snap.rows[1].text, "bb  ");
         assert_eq!(snap.cursor_row, Some(1));
         assert_eq!(snap.cursor_char, Some(4));
     }
 
-    /// Count characters on a multibyte line where the cursor has advanced into blanks.
-    /// Using the UTF-8 byte length would misclassify the cursor's character offset.
-    /// That would incorrectly trim every trailing blank.
     #[test]
     fn wide_char_row_cursor_deep_in_whitespace_uses_char_offsets() {
-        let mut term = create_term();
-        feed(&mut term, "中文".as_bytes());
-        feed(&mut term, b"\x1b[2C"); // Cursor advances into blanks without echoing spaces.
-        let snap = snapshot_screen(&term);
+        let mut term = TerminalEmulator::new();
+        term.feed("中文".as_bytes());
+        term.feed(b"\x1b[2C");
+        let snap = term.snapshot();
+        assert_eq!(snap.rows[0].text, "中文  ");
+        assert_eq!(snap.cursor_char, Some(4));
+    }
+
+    #[test]
+    fn vt_actor_is_send_and_drops_cleanly() {
+        fn assert_send<T: Send>() {}
+        assert_send::<VtActor>();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        rt.block_on(async {
+            let actor = VtActor::spawn(1_000);
+            let snap = actor
+                .feed_and_snapshot(b"\x1b[32mhello\x1b[0m\r\n".to_vec(), SNAPSHOT_MAX_ROWS)
+                .await
+                .expect("snapshot emitted when sync inactive");
+            assert_eq!(snap.rows[0].text, "hello");
+            assert_eq!(snap.rows[0].fg, Some(0x00b5_bd68));
+
+            let (tx, rx) = oneshot::channel();
+            actor.read_history(0, tx).await;
+            let page = rx.await.expect("history reply received");
+            assert_ne!(page.screen.rows, [] as [ScreenRow; 0]);
+
+            actor.shutdown();
+        });
+    }
+
+    #[test]
+    fn kitty_graphics_file_and_temp_file_are_disabled() {
+        let mut term = TerminalEmulator::new();
+        assert_eq!(term.term.kitty_image_storage_limit(), Ok(0));
+        assert_eq!(term.term.is_kitty_image_from_file_allowed(), Ok(false));
+        assert_eq!(term.term.kitty_image_temp_file_dir(), Ok(None));
         assert_eq!(
-            snap.rows[0].text, "中文  ",
-            "whitespace boundary uses char count (offset 4, not byte offset 8)"
+            term.term.is_kitty_image_from_shared_mem_allowed(),
+            Ok(false)
         );
+
+        let temp = tempfile::NamedTempFile::new().expect("create temp file");
+        let path_bytes = temp.path().to_string_lossy();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(path_bytes.as_bytes());
+        let apc_temp = format!("\x1b_Ga=T,f=100,t=t;{encoded}\x1b\\");
+        let apc_file = format!("\x1b_Ga=T,f=100,t=f;{encoded}\x1b\\");
+        term.feed(apc_temp.as_bytes());
+        term.feed(apc_file.as_bytes());
+
+        assert!(
+            temp.path().exists(),
+            "disabled Kitty graphics temp-file medium must not delete local files"
+        );
+        assert_eq!(term.term.kitty_image_storage_limit(), Ok(0));
+    }
+
+    #[test]
+    fn osc_dynamic_palette_overrides_and_resets() {
+        let mut term = TerminalEmulator::new();
+        term.feed(b"\x1b]4;1;rgb:12/34/56\x1b\\\x1b[31mX");
+        let overridden = term.snapshot();
+        assert_eq!(overridden.rows[0].fg, Some(0x0012_3456));
+
+        term.reset();
+        term.feed(b"\x1b[31mY");
+        let restored = term.snapshot();
+        assert_eq!(restored.rows[0].fg, Some(0x00cc_6666));
+    }
+
+    #[test]
+    fn combining_marks_preserve_char_offset_and_cursor() {
+        let mut term = TerminalEmulator::new();
+        let input = "e\u{0301}x ";
+        term.feed(input.as_bytes());
+        let snap = term.snapshot();
+        assert_eq!(snap.rows[0].text, input);
         assert_eq!(
             snap.cursor_char,
-            Some(4),
-            "wide chars count as 1 char per offset"
+            Some(u32::try_from(input.chars().count()).unwrap())
         );
+    }
+
+    #[test]
+    fn contents_formatted_and_plain_roundtrip() {
+        let mut term = TerminalEmulator::with_grid(TermGrid::new(12, 6), 100);
+        term.feed(b"\x1b[31mhello world!\x1b[0m");
+        let plain = term.contents_plain();
+        assert!(
+            plain.contains("hello world!"),
+            "plain export should unwrap soft-wrapped line: {plain:?}"
+        );
+
+        let vt = term.contents_formatted();
+        let mut replay = TerminalEmulator::with_grid(TermGrid::new(12, 6), 100);
+        replay.feed(&vt);
+        let snap = replay.snapshot();
+        assert!(snap.rows.iter().any(|r| r.text.contains("hello")));
+        assert_eq!(snap.rows[0].fg, Some(0x00cc_6666));
     }
 }

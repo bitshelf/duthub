@@ -6,7 +6,6 @@
 
 #![forbid(unsafe_code)]
 
-use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use divan::Bencher;
 use duthub_bench::{
     sample_ansi_boot_log, sample_duts_file, sample_garbled_rx, sample_highlight_corpus,
@@ -18,9 +17,7 @@ use duthub_device::garbled::GarbleMeter;
 use duthub_device::highlight::{
     RowMatches, SearchHit, row_segments_with_selection, search_row, terminal_search,
 };
-use duthub_device::term::{
-    create_term_with_scrollback, render_screen_text, snapshot_screen_scrollback,
-};
+use duthub_device::term::{TermGrid, TerminalEmulator, render_screen_text};
 use duthub_proto::{
     ClientFrame, IPC_PROTO_VERSION, Method, ServerEvent, ServerFrame, decode_client_frame,
     decode_server_frame, encode_client_frame, encode_server_frame,
@@ -39,12 +36,36 @@ fn term_feed_and_snapshot(bencher: Bencher<'_, '_>, payload_bytes: usize) {
     bencher
         .counter(divan::counter::BytesCount::new(payload.len()))
         .bench_local(|| {
-            let mut term = create_term_with_scrollback(2_000);
-            let mut parser: Processor<StdSyncHandler> = Processor::new();
-            parser.advance(&mut term, divan::black_box(&payload));
-            let snap = snapshot_screen_scrollback(&term, 400);
+            let mut term = TerminalEmulator::with_scrollback(2_000);
+            term.feed(divan::black_box(&payload));
+            let snap = term.snapshot_scrollback(400);
             divan::black_box(render_screen_text(&snap))
         });
+}
+
+#[divan::bench]
+fn term_resize_reflow(bencher: Bencher<'_, '_>) {
+    let payload = sample_ansi_boot_log(16_384);
+    let mut term = TerminalEmulator::with_grid(TermGrid::new(100, 30), 2_000);
+    term.feed(&payload);
+    bencher.bench_local(|| {
+        term.resize(TermGrid::new(60, 30));
+        term.resize(TermGrid::new(120, 30));
+        term.resize(TermGrid::new(100, 30));
+        divan::black_box(term.columns())
+    });
+}
+
+#[divan::bench]
+fn term_contents_formatted(bencher: Bencher<'_, '_>) {
+    let payload = sample_ansi_boot_log(8_192);
+    let mut term = TerminalEmulator::with_grid(TermGrid::new(100, 30), 2_000);
+    term.feed(&payload);
+    bencher.bench_local(|| {
+        let vt = term.contents_formatted();
+        let plain = term.contents_plain();
+        divan::black_box((vt.len(), plain.len()))
+    });
 }
 
 #[divan::bench(args = ["clean", "garbled"])]
