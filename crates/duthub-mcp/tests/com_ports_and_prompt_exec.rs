@@ -1,0 +1,712 @@
+//! Integration tests for read-only `list_com_ports` discovery (including
+//! DUT-scoped privacy isolation) and prompt-aware `serial_exec` features
+//! (`waitForPrompt`, `promptRegex`, `subPrompt`, `--More--` auto-pagination,
+//! sequential `commands` batching, `raw`, and `wake`).
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use duthub_core::agent_access::{
+    AgentAccessRuntime, AgentAccessSettings, AgentCredential, AgentListener, DutAction, DutGrant,
+};
+use duthub_core::audit::AuditSink;
+use duthub_core::lease::{ControlLeaseManager, LeaseHolder, WriteIdentity};
+use duthub_core::{SerialPortInfo, SerialPortKind, SerialPortStatus};
+use duthub_mcp::auth_http::AccessContext;
+use duthub_mcp::notify::{NotifyOutcome, NotifyRequest, UserNotifier};
+use duthub_mcp::state::{
+    AdbDeviceDto, ApprovalErr, ApprovalIssueResult, ControlStatusDto, DutInfo, DutSummary,
+    LeaseGrantDto, LogLineDto, LogReadResult, McpState, ProcessResultDto, SerialBindInfo,
+};
+use duthub_mcp::transport::http_router_on_dut_with_notifier;
+use rmcp::model::{CallToolRequestParams, ClientConfig};
+use rmcp::service::{RunningService, serve_client};
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+struct NoopNotifier;
+impl UserNotifier for NoopNotifier {
+    fn notify(&self, _request: &NotifyRequest) -> NotifyOutcome {
+        NotifyOutcome::Queued
+    }
+}
+
+struct MockComAndConsoleState {
+    leases: Arc<ControlLeaseManager>,
+    ports: Mutex<Vec<SerialPortInfo>>,
+    lines: Mutex<Vec<LogLineDto>>,
+    tx_log: Mutex<Vec<String>>,
+    raw_writes: Mutex<Vec<Vec<u8>>>,
+    /// Optional scripted console responses popped per `serial_write`/`serial_write_raw`.
+    scripted: Mutex<VecDeque<String>>,
+    /// Second response sent automatically after receiving a pager advance (`b" "`).
+    pager_follow_up: Mutex<Option<String>>,
+    /// If true, `wake` (`b"\r"`) triggers a shell prompt reply.
+    reply_prompt_on_cr: Mutex<bool>,
+}
+
+impl MockComAndConsoleState {
+    fn new(leases: Arc<ControlLeaseManager>) -> Self {
+        Self {
+            leases,
+            ports: Mutex::new(vec![
+                SerialPortInfo {
+                    port: "COM10".into(),
+                    kind: SerialPortKind::Usb,
+                    description: Some("USB-SERIAL CH340".into()),
+                    manufacturer: Some("wch.cn".into()),
+                    product: Some("CH340".into()),
+                    serial_number: Some("SN-A".into()),
+                    usb_vid: Some(0x1a86),
+                    usb_pid: Some(0x7523),
+                    status: SerialPortStatus::InUse,
+                },
+                SerialPortInfo {
+                    port: "COM11".into(),
+                    kind: SerialPortKind::Usb,
+                    description: Some("CP2102 UART".into()),
+                    manufacturer: Some("Silicon Labs".into()),
+                    product: Some("CP2102".into()),
+                    serial_number: Some("SN-B".into()),
+                    usb_vid: Some(0x10c4),
+                    usb_pid: Some(0xea60),
+                    status: SerialPortStatus::Free,
+                },
+                SerialPortInfo {
+                    port: "COM99".into(),
+                    kind: SerialPortKind::Usb,
+                    description: Some("Unbound FTDI".into()),
+                    manufacturer: Some("FTDI".into()),
+                    product: Some("FT232R".into()),
+                    serial_number: Some("SN-UNBOUND".into()),
+                    usb_vid: Some(0x0403),
+                    usb_pid: Some(0x6001),
+                    status: SerialPortStatus::Free,
+                },
+            ]),
+            lines: Mutex::new(vec![LogLineDto {
+                seq: 1,
+                text: "boot complete\r\n".into(),
+                is_tx: false,
+            }]),
+            tx_log: Mutex::new(Vec::new()),
+            raw_writes: Mutex::new(Vec::new()),
+            scripted: Mutex::new(VecDeque::new()),
+            pager_follow_up: Mutex::new(None),
+            reply_prompt_on_cr: Mutex::new(false),
+        }
+    }
+
+    fn push_rx(&self, text: &str) {
+        let mut lines = self.lines.lock().unwrap();
+        let next = lines.last().map_or(1, |l| l.seq + 1);
+        lines.push(LogLineDto {
+            seq: next,
+            text: text.to_owned(),
+            is_tx: false,
+        });
+    }
+}
+
+impl McpState for MockComAndConsoleState {
+    fn list_duts(&self) -> Vec<DutSummary> {
+        vec![
+            DutSummary {
+                dut_id: "dut-a".into(),
+                name: "Alpha".into(),
+                source: "device".into(),
+                port: "COM10".into(),
+                baud: 115_200,
+            },
+            DutSummary {
+                dut_id: "dut-b".into(),
+                name: "Beta".into(),
+                source: "idle".into(),
+                port: "COM11".into(),
+                baud: 115_200,
+            },
+        ]
+    }
+
+    fn dut_info(&self, dut_id: &str) -> Option<DutInfo> {
+        let (name, source, port) = match dut_id {
+            "dut-a" => ("Alpha", "device", "COM10"),
+            "dut-b" => ("Beta", "idle", "COM11"),
+            _ => return None,
+        };
+        Some(DutInfo {
+            dut_id: dut_id.into(),
+            name: name.into(),
+            source: source.into(),
+            serial: SerialBindInfo {
+                host: "local".into(),
+                port: port.into(),
+                baud: 115_200,
+                format: "8N1".into(),
+            },
+            adb_serial: None,
+            relay: None,
+            captures: Vec::new(),
+            mcp_label: None,
+            session_lines: self.lines.lock().unwrap().last().map(|l| l.seq),
+        })
+    }
+
+    fn discover_com_ports(&self, probe_status: bool) -> Result<Vec<SerialPortInfo>, String> {
+        let mut out = self.ports.lock().unwrap().clone();
+        if !probe_status {
+            for port in &mut out {
+                if port.status == SerialPortStatus::Free {
+                    port.status = SerialPortStatus::Unknown;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn dut_acquire_control(
+        &self,
+        dut_id: &str,
+        holder: LeaseHolder,
+        wait_ms: u64,
+    ) -> Result<LeaseGrantDto, String> {
+        let grant = self
+            .leases
+            .acquire_with_session(
+                dut_id,
+                &holder,
+                "test",
+                (wait_ms > 0).then(|| Duration::from_millis(wait_ms)),
+            )
+            .map_err(|err| err.to_string())?;
+        Ok(LeaseGrantDto {
+            lease_id: grant.lease_id,
+            dut_id: grant.dut_id,
+            generation: grant.generation,
+            expires_at_unix_ms: grant.expires_at_unix_ms,
+            holder: grant.holder,
+            session_name: grant.session_name,
+            acquired_at_unix_ms: grant.acquired_at_unix_ms,
+        })
+    }
+
+    fn dut_release_control(&self, dut_id: &str, lease_id: &str) -> Result<(), String> {
+        self.leases
+            .release(dut_id, lease_id)
+            .map_err(|err| err.to_string())
+    }
+
+    fn dut_control_status(&self, dut_id: &str) -> Result<ControlStatusDto, String> {
+        Ok(ControlStatusDto {
+            dut_id: dut_id.into(),
+            state: "free".into(),
+            holder: None,
+            session_name: None,
+            acquired_at_unix_ms: None,
+            occupied_secs: None,
+            remaining_secs: None,
+            generation: 0,
+            queue_len: 0,
+            protected_op: None,
+            protected_file: None,
+        })
+    }
+
+    fn serial_read(&self, dut_id: &str, since_seq: u64, limit: usize) -> Option<LogReadResult> {
+        if dut_id != "dut-a" {
+            return None;
+        }
+        let guard = self.lines.lock().unwrap();
+        let lines: Vec<_> = guard
+            .iter()
+            .filter(|l| l.seq > since_seq)
+            .take(limit)
+            .cloned()
+            .collect();
+        let last_seq = lines.last().map_or(since_seq, |l| l.seq);
+        Some(LogReadResult {
+            dut_id: dut_id.into(),
+            session_id: Some("sess-dut-a".into()),
+            last_seq,
+            lines,
+        })
+    }
+
+    fn serial_write(
+        &self,
+        _dut_id: &str,
+        text: &str,
+        _writer: WriteIdentity,
+    ) -> Result<(), String> {
+        self.tx_log.lock().unwrap().push(text.to_owned());
+        if let Some(reply) = self.scripted.lock().unwrap().pop_front() {
+            self.push_rx(&reply);
+        }
+        Ok(())
+    }
+
+    fn serial_write_raw(
+        &self,
+        _dut_id: &str,
+        bytes: &[u8],
+        _writer: WriteIdentity,
+    ) -> Result<(), String> {
+        self.raw_writes.lock().unwrap().push(bytes.to_vec());
+        if bytes == b" "
+            && let Some(follow_up) = self.pager_follow_up.lock().unwrap().take()
+        {
+            self.push_rx(&follow_up);
+        } else if bytes == b"\r" && *self.reply_prompt_on_cr.lock().unwrap() {
+            self.push_rx("\r\nroot@rk3588:~# ");
+        }
+        Ok(())
+    }
+
+    fn adb_list(&self) -> Vec<AdbDeviceDto> {
+        Vec::new()
+    }
+
+    fn adb_shell(
+        &self,
+        _dut_id: &str,
+        _argv: &[String],
+        _writer: WriteIdentity,
+    ) -> Result<ProcessResultDto, String> {
+        Err("unused".into())
+    }
+
+    fn control_power(
+        &self,
+        _dut_id: &str,
+        _on: bool,
+        _approval_token: &str,
+        _writer: WriteIdentity,
+    ) -> Result<(), String> {
+        Err("unused".into())
+    }
+
+    fn control_reset(
+        &self,
+        _dut_id: &str,
+        _approval_token: &str,
+        _writer: WriteIdentity,
+    ) -> Result<(), String> {
+        Err("unused".into())
+    }
+
+    fn control_power_key(
+        &self,
+        _dut_id: &str,
+        _long_press: bool,
+        _approval_token: &str,
+        _writer: WriteIdentity,
+    ) -> Result<(), String> {
+        Err("unused".into())
+    }
+
+    fn flash_test(&self, _preset_id: &str) -> Result<ProcessResultDto, String> {
+        Err("unused".into())
+    }
+
+    fn approval_issue(&self, dut_id: &str, action: &str, _args_json: &str) -> ApprovalIssueResult {
+        ApprovalIssueResult {
+            token: "apr-test".into(),
+            dut_id: dut_id.into(),
+            action: action.into(),
+            expires_in_secs: 60,
+        }
+    }
+
+    fn approval_validate(
+        &self,
+        _token: &str,
+        _dut_id: &str,
+        _action: &str,
+        _args_json: &str,
+    ) -> Result<(), ApprovalErr> {
+        Err(ApprovalErr {
+            kind: duthub_core::ApprovalError::Unknown,
+        })
+    }
+}
+
+async fn connect_router(
+    router: axum::Router,
+    token: &str,
+) -> (
+    RunningService<rmcp::RoleClient, ClientConfig>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let transport = StreamableHttpClientTransport::with_client(
+        reqwest::Client::new(),
+        StreamableHttpClientTransportConfig::with_uri(endpoint).auth_header(token.to_owned()),
+    );
+    let client = serve_client(ClientConfig::default(), transport)
+        .await
+        .expect("mcp client init");
+    (client, task)
+}
+
+async fn call_json(
+    client: &RunningService<rmcp::RoleClient, ClientConfig>,
+    tool: &str,
+    args: Value,
+) -> Result<Value, String> {
+    let resp = client
+        .call_tool(
+            CallToolRequestParams::new(tool.to_owned())
+                .with_arguments(args.as_object().unwrap().clone()),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+    let text = resp
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map_or_default(|t| t.text.clone());
+    if resp.is_error.unwrap_or(false) {
+        Err(text)
+    } else {
+        serde_json::from_str(&text).map_err(|err| format!("{err}: {text}"))
+    }
+}
+
+#[tokio::test]
+async fn list_com_ports_admin_and_dut_scoped_isolation() {
+    let leases = Arc::new(ControlLeaseManager::new(None));
+    let state = Arc::new(MockComAndConsoleState::new(leases.clone()));
+
+    // 1. In-process LocalAdmin (stdio/local surface) sees all 3 ports including unbound COM99.
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let local_server = duthub_mcp::server::McpServerCore::new(state.clone(), None);
+    let server_task = tokio::spawn(async move {
+        let running = rmcp::service::serve_server(local_server, server_io)
+            .await
+            .expect("local mcp server");
+        let _ = running.waiting().await;
+    });
+    let admin_client = serve_client(ClientConfig::default(), client_io)
+        .await
+        .expect("local mcp client init");
+    let admin_res = call_json(&admin_client, "list_com_ports", json!({}))
+        .await
+        .expect("admin list_com_ports");
+    assert_eq!(admin_res["count"], 3, "{admin_res}");
+    let ports = admin_res["ports"].as_array().unwrap();
+    let com10 = ports.iter().find(|p| p["portName"] == "COM10").unwrap();
+    assert_eq!(com10["kind"], "usb");
+    assert_eq!(com10["status"], "in_use");
+    assert_eq!(com10["vidPid"], "1a86:7523");
+    assert_eq!(com10["manufacturer"], "wch.cn");
+    assert_eq!(com10["product"], "CH340");
+    assert_eq!(com10["serialNumber"], "SN-A");
+    assert_eq!(com10["boundDutId"], "dut-a");
+    assert_eq!(com10["boundDutName"], "Alpha");
+    assert_eq!(com10["sessionOpen"], true);
+    let com11 = ports.iter().find(|p| p["portName"] == "COM11").unwrap();
+    assert_eq!(com11["boundDutId"], "dut-b");
+    assert_eq!(com11["sessionOpen"], false);
+    assert!(ports.iter().any(|p| p["portName"] == "COM99"));
+    admin_client.cancel().await.ok();
+    server_task.abort();
+
+    // 2. Global HTTP credential (dut-a + dut-b read) sees COM10 and COM11, not unbound COM99.
+    let global_token = duthub_core::agent_access::generate_token();
+    let scoped_token = duthub_core::agent_access::generate_token();
+    let access = Arc::new(AccessContext::new(
+        AgentAccessRuntime::from_settings(AgentAccessSettings {
+            enabled: true,
+            agents: vec![
+                AgentCredential {
+                    id: "cred-global".into(),
+                    listener_id: None,
+                    agent_name: "agent-global".into(),
+                    token: global_token.clone(),
+                    enabled: true,
+                    grants: vec![
+                        DutGrant {
+                            dut_id: "dut-a".into(),
+                            actions: vec![DutAction::Read],
+                        },
+                        DutGrant {
+                            dut_id: "dut-b".into(),
+                            actions: vec![DutAction::Read],
+                        },
+                    ],
+                },
+                AgentCredential {
+                    id: "cred-a".into(),
+                    listener_id: Some("dut-a-mcp".into()),
+                    agent_name: "agent-a".into(),
+                    token: scoped_token.clone(),
+                    enabled: true,
+                    grants: vec![DutGrant {
+                        dut_id: "dut-a".into(),
+                        actions: vec![DutAction::Read],
+                    }],
+                },
+            ],
+            listeners: vec![AgentListener {
+                id: "dut-a-mcp".into(),
+                port: 0,
+                dut_id: Some("dut-a".into()),
+            }],
+            ..Default::default()
+        }),
+        leases,
+        AuditSink::memory(),
+    ));
+    let global_router = http_router_on_dut_with_notifier(
+        state.clone(),
+        Some(access.clone()),
+        None,
+        None,
+        Some(Arc::new(NoopNotifier)),
+    );
+    let (global_client, global_task) = connect_router(global_router, &global_token).await;
+    let global_res = call_json(&global_client, "list_com_ports", json!({}))
+        .await
+        .expect("global list_com_ports");
+    let global_raw = global_res.to_string();
+    assert_eq!(global_res["count"], 2, "{global_res}");
+    assert!(global_raw.contains("COM10"));
+    assert!(global_raw.contains("COM11"));
+    assert!(
+        !global_raw.contains("COM99"),
+        "must not leak unbound port: {global_raw}"
+    );
+    global_client.cancel().await.ok();
+    global_task.abort();
+
+    // 3. DUT-scoped credential sees only COM10 (bound to dut-a), never COM11 or COM99.
+    let scoped_router = http_router_on_dut_with_notifier(
+        state.clone(),
+        Some(access),
+        Some(Arc::from("dut-a-mcp")),
+        Some(Arc::from("dut-a")),
+        Some(Arc::new(NoopNotifier)),
+    );
+    let (scoped_client, scoped_task) = connect_router(scoped_router, &scoped_token).await;
+    let scoped_res = call_json(&scoped_client, "list_com_ports", json!({}))
+        .await
+        .expect("scoped list_com_ports");
+    let raw = scoped_res.to_string();
+    assert_eq!(scoped_res["count"], 1, "{scoped_res}");
+    assert_eq!(scoped_res["ports"][0]["portName"], "COM10");
+    assert!(!raw.contains("COM11"), "must not leak dut-b port: {raw}");
+    assert!(!raw.contains("COM99"), "must not leak unbound port: {raw}");
+    assert!(scoped_res.get("hint").is_none(), "{scoped_res}");
+
+    // 3. When dut-a's bound port disappears while unbound ports remain, return hint & metadata.
+    state.ports.lock().unwrap().retain(|p| p.port != "COM10");
+    let missing_res = call_json(
+        &scoped_client,
+        "list_com_ports",
+        json!({ "probeStatus": false }),
+    )
+    .await
+    .expect("scoped list_com_ports missing");
+    let missing_raw = missing_res.to_string();
+    assert_eq!(missing_res["count"], 0, "{missing_res}");
+    assert_eq!(missing_res["boundPorts"], json!(["COM10"]));
+    assert_eq!(missing_res["hostHasUnboundPorts"], true);
+    assert!(
+        missing_res["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("unbound serial port")),
+        "{missing_res}"
+    );
+    assert!(!missing_raw.contains("COM11"), "{missing_raw}");
+    assert!(!missing_raw.contains("COM99"), "{missing_raw}");
+
+    scoped_client.cancel().await.ok();
+    scoped_task.abort();
+}
+
+#[tokio::test]
+async fn serial_exec_prompt_aware_subprompt_pager_batch_raw_and_wake() {
+    let leases = Arc::new(ControlLeaseManager::new(None));
+    let state = Arc::new(MockComAndConsoleState::new(leases.clone()));
+    let token = duthub_core::agent_access::generate_token();
+    let access = Arc::new(AccessContext::new(
+        AgentAccessRuntime::from_settings(AgentAccessSettings {
+            enabled: true,
+            agents: vec![AgentCredential {
+                id: "cred-rw".into(),
+                listener_id: None,
+                agent_name: "console-agent".into(),
+                token: token.clone(),
+                enabled: true,
+                grants: vec![DutGrant {
+                    dut_id: "dut-a".into(),
+                    actions: vec![DutAction::Read, DutAction::SerialWrite],
+                }],
+            }],
+            ..Default::default()
+        }),
+        leases,
+        AuditSink::memory(),
+    ));
+    let router = http_router_on_dut_with_notifier(
+        state.clone(),
+        Some(access),
+        None,
+        None,
+        Some(Arc::new(NoopNotifier)),
+    );
+    let (client, task) = connect_router(router, &token).await;
+
+    // 1. Default prompt regex + output cleanup (strips ANSI, echo, trailing prompt).
+    state
+        .scripted
+        .lock()
+        .unwrap()
+        .push_back("uname -a\r\n\x1b[0;32mLinux rk3588 6.1\x1b[0m\r\nroot@rk3588:~# ".into());
+    let res = call_json(
+        &client,
+        "serial_exec",
+        json!({ "dutId": "dut-a", "text": "uname -a", "waitForPrompt": true, "timeoutMs": 1000 }),
+    )
+    .await
+    .expect("default prompt match");
+    assert_eq!(res["matchedBy"], "prompt", "{res}");
+    assert_eq!(res["matchedPrompt"], "root@rk3588:~#");
+    assert_eq!(res["output"], "Linux rk3588 6.1");
+
+    // 2. Custom promptRegex.
+    state
+        .scripted
+        .lock()
+        .unwrap()
+        .push_back("ver\r\nv2.3\r\nmyboard>> ".into());
+    let res = call_json(
+        &client,
+        "serial_exec",
+        json!({
+            "dutId": "dut-a",
+            "text": "ver",
+            "promptRegex": r"myboard>>\s*$",
+            "timeoutMs": 1000
+        }),
+    )
+    .await
+    .expect("custom prompt regex");
+    assert_eq!(res["matchedBy"], "prompt", "{res}");
+    assert_eq!(res["output"], "v2.3");
+
+    // 3. Interactive sub-prompt early exit preserves `Password:` and returns hint.
+    state
+        .scripted
+        .lock()
+        .unwrap()
+        .push_back("su -\r\nPassword: ".into());
+    let res = call_json(
+        &client,
+        "serial_exec",
+        json!({ "dutId": "dut-a", "text": "su -", "waitForPrompt": true, "timeoutMs": 1000 }),
+    )
+    .await
+    .expect("sub-prompt detection");
+    assert_eq!(res["matchedBy"], "subPrompt", "{res}");
+    assert_eq!(res["subPrompt"], "Password:");
+    assert_eq!(res["output"], "Password:");
+    assert!(res["hint"].as_str().is_some_and(|h| !h.is_empty()));
+
+    // 4. `--More--` auto-pagination sends `b" "`, strips marker, merges pages.
+    state.raw_writes.lock().unwrap().clear();
+    *state.pager_follow_up.lock().unwrap() = Some("line 2\r\nroot@rk3588:~# ".into());
+    state
+        .scripted
+        .lock()
+        .unwrap()
+        .push_back("cat long\r\nline 1\r\n --More-- ".into());
+    let res = call_json(
+        &client,
+        "serial_exec",
+        json!({
+            "dutId": "dut-a",
+            "text": "cat long",
+            "waitForPrompt": true,
+            "autoPage": true,
+            "timeoutMs": 1000
+        }),
+    )
+    .await
+    .expect("auto-pagination");
+    assert_eq!(res["matchedBy"], "prompt", "{res}");
+    assert_eq!(res["pagesAdvanced"], 1);
+    assert_eq!(res["output"], "line 1\nline 2");
+    assert!(
+        state
+            .raw_writes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|bytes| bytes.as_slice() == b" ")
+    );
+
+    // 5. Sequential `commands` batch stops early on `subPrompt` without sending remaining commands.
+    state.tx_log.lock().unwrap().clear();
+    {
+        let mut q = state.scripted.lock().unwrap();
+        q.push_back("id\r\nuid=0(root)\r\nroot@rk3588:~# ".into());
+        q.push_back("su -\r\nPassword: ".into());
+        q.push_back("should-not-run\r\nroot@rk3588:~# ".into());
+    }
+    let res = call_json(
+        &client,
+        "serial_exec",
+        json!({
+            "dutId": "dut-a",
+            "commands": ["id", "su -", "should-not-run"],
+            "timeoutMs": 1000
+        }),
+    )
+    .await
+    .expect("sequential batch");
+    assert_eq!(res["totalCount"], 3, "{res}");
+    assert_eq!(res["completedCount"], 2, "{res}");
+    assert_eq!(res["results"][0]["matchedBy"], "prompt");
+    assert_eq!(res["results"][0]["output"], "uid=0(root)");
+    assert_eq!(res["results"][1]["matchedBy"], "subPrompt");
+    assert_eq!(res["results"][1]["subPrompt"], "Password:");
+    assert_eq!(
+        *state.tx_log.lock().unwrap(),
+        vec!["id".to_owned(), "su -".to_owned()]
+    );
+
+    // 6. `raw: true` sends verbatim bytes via `serial_write_raw`.
+    state.raw_writes.lock().unwrap().clear();
+    let _ = call_json(
+        &client,
+        "serial_exec",
+        json!({ "dutId": "dut-a", "text": "RAW\x03", "raw": true }),
+    )
+    .await
+    .expect("raw write");
+    assert_eq!(*state.raw_writes.lock().unwrap(), vec![b"RAW\x03".to_vec()]);
+
+    // 7. `wake: true` + `waitForPrompt: true` sends bare CR after bookmarking cursor and matches prompt.
+    state.raw_writes.lock().unwrap().clear();
+    *state.reply_prompt_on_cr.lock().unwrap() = true;
+    let res = call_json(
+        &client,
+        "serial_exec",
+        json!({ "dutId": "dut-a", "wake": true, "waitForPrompt": true, "timeoutMs": 1000 }),
+    )
+    .await
+    .expect("wake prompt");
+    assert_eq!(res["matchedBy"], "prompt", "{res}");
+    assert_eq!(res["matchedPrompt"], "root@rk3588:~#");
+    assert_eq!(*state.raw_writes.lock().unwrap(), vec![b"\r".to_vec()]);
+
+    client.cancel().await.ok();
+    task.abort();
+}

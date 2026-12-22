@@ -6,13 +6,110 @@ use std::fs::OpenOptions;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use duthub_core::{DeviceError, DeviceResult};
 
 const TEXT_ROTATE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_ROTATIONS: u32 = 20;
 type LogFile = BufWriter<Box<dyn Write + Send>>;
+
+/// Lossless raw-RX capture targeting a brand-new per-cycle boot learning file.
+pub(crate) struct BootCycleCapture {
+    file: BufWriter<std::fs::File>,
+    bytes_written: usize,
+    max_bytes: usize,
+    target_lines: usize,
+    non_empty_lines: usize,
+    line_has_non_ws: bool,
+    prev_cr: bool,
+    done_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    rx_activity: Arc<AtomicU64>,
+    line_count: Arc<AtomicUsize>,
+    rx_notify: Arc<tokio::sync::Notify>,
+}
+
+impl BootCycleCapture {
+    pub(crate) fn new(
+        file: std::fs::File,
+        target_lines: usize,
+        max_bytes: usize,
+        done_tx: tokio::sync::oneshot::Sender<()>,
+        rx_activity: Arc<AtomicU64>,
+        line_count: Arc<AtomicUsize>,
+        rx_notify: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            file: BufWriter::new(file),
+            bytes_written: 0,
+            max_bytes,
+            target_lines,
+            non_empty_lines: 0,
+            line_has_non_ws: false,
+            prev_cr: false,
+            done_tx: Some(done_tx),
+            rx_activity,
+            line_count,
+            rx_notify,
+        }
+    }
+
+    pub(crate) fn append(&mut self, bytes: &[u8]) -> DeviceResult<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let remaining = self.max_bytes.saturating_sub(self.bytes_written);
+        let write_len = bytes.len().min(remaining);
+        if write_len > 0 {
+            let slice = &bytes[..write_len];
+            self.file
+                .write_all(slice)
+                .and_then(|()| self.file.flush())
+                .map_err(|e| DeviceError::Invalid(format!("failed to write boot capture: {e}")))?;
+            self.bytes_written += write_len;
+            for &byte in slice {
+                match byte {
+                    b'\n' => {
+                        if !self.prev_cr && self.line_has_non_ws {
+                            self.non_empty_lines += 1;
+                            self.line_has_non_ws = false;
+                        }
+                        self.prev_cr = false;
+                    }
+                    b'\r' => {
+                        if self.line_has_non_ws {
+                            self.non_empty_lines += 1;
+                            self.line_has_non_ws = false;
+                        }
+                        self.prev_cr = true;
+                    }
+                    other => {
+                        self.prev_cr = false;
+                        if !other.is_ascii_whitespace() && other != 0 {
+                            self.line_has_non_ws = true;
+                        }
+                    }
+                }
+            }
+            self.line_count
+                .store(self.non_empty_lines, Ordering::Release);
+            self.rx_activity.fetch_add(1, Ordering::AcqRel);
+            self.rx_notify.notify_one();
+        }
+        if (self.non_empty_lines >= self.target_lines || self.bytes_written >= self.max_bytes)
+            && let Some(tx) = self.done_tx.take()
+        {
+            let _ = tx.send(());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(&mut self) -> DeviceResult<()> {
+        self.file
+            .flush()
+            .map_err(|e| DeviceError::Invalid(format!("failed to flush boot capture: {e}")))
+    }
+}
 
 pub struct SessionLogWriter {
     dir: PathBuf,
@@ -25,6 +122,7 @@ pub struct SessionLogWriter {
     saving: Option<Arc<AtomicBool>>,
     portable: Option<PortableArchive>,
     boot_reference: Option<crate::boot_reference::BootReference>,
+    boot_capture: Option<BootCycleCapture>,
     split_logs: bool,
     /// Logging defaults to on. Disabling it leaves event delivery active.
     enabled: bool,
@@ -92,7 +190,7 @@ impl PortableArchive {
         loop {
             sequence = sequence
                 .checked_add(1)
-                .ok_or_else(|| std::io::Error::other("日志序号用尽"))?;
+                .ok_or_else(|| std::io::Error::other("log sequence exhausted"))?;
             let stem = format!(
                 "{}/{name}-{sequence:03}_{stamp}",
                 duthub_core::dut_artifacts::SERIAL_LOGS_DIR
@@ -118,7 +216,7 @@ impl SessionLogWriter {
     /// Override the rotation size for testing.
     pub fn with_limits(dir: &Path, session_id: &str, text_rotate_bytes: u64) -> DeviceResult<Self> {
         std::fs::create_dir_all(dir)
-            .map_err(|e| DeviceError::Invalid(format!("创建日志目录失败: {e}")))?;
+            .map_err(|e| DeviceError::Invalid(format!("failed to create log directory: {e}")))?;
         let mut writer = Self {
             dir: dir.to_path_buf(),
             session_id: session_id.to_string(),
@@ -130,6 +228,7 @@ impl SessionLogWriter {
             saving: None,
             portable: None,
             boot_reference: None,
+            boot_capture: None,
             split_logs: true,
             enabled: true,
         };
@@ -157,6 +256,7 @@ impl SessionLogWriter {
             saving: Some(saving),
             portable: None,
             boot_reference: None,
+            boot_capture: None,
             split_logs: true,
             enabled: true,
         }
@@ -189,21 +289,15 @@ impl SessionLogWriter {
         self.enabled
     }
 
-    pub(crate) fn set_boot_reference(
-        &mut self,
-        reference: Option<crate::boot_reference::BootReference>,
-    ) {
-        if self.split_logs {
-            self.boot_reference = reference;
-        }
-    }
-
     pub(crate) fn set_log_mode(
         &mut self,
+        enabled: bool,
         split: bool,
         reference: Option<crate::boot_reference::BootReference>,
     ) -> DeviceResult<()> {
-        if self.split_logs == split
+        let effective_split = enabled && split;
+        if self.enabled == enabled
+            && self.split_logs == effective_split
             && match (&self.boot_reference, &reference) {
                 (None, None) => true,
                 (Some(current), Some(next)) => current.same_anchor(next),
@@ -213,17 +307,54 @@ impl SessionLogWriter {
             return Ok(());
         }
         self.flush_rx_prefix()?;
-        if self.split_logs != split && self.portable.is_some() {
+        if !enabled {
+            self.finish()?;
+            self.text_bytes = 0;
+            self.has_wire_data = false;
+            self.enabled = false;
+            self.split_logs = false;
+            self.boot_reference = None;
+            return Ok(());
+        }
+        if (self.enabled != enabled || self.split_logs != effective_split)
+            && self.portable.is_some()
+        {
             self.finish()?;
             self.text_bytes = 0;
             self.has_wire_data = false;
         }
-        self.split_logs = split;
-        self.boot_reference = if split { reference } else { None };
+        self.enabled = true;
+        self.split_logs = effective_split;
+        self.boot_reference = if effective_split { reference } else { None };
+        Ok(())
+    }
+
+    pub(crate) fn begin_boot_capture(&mut self, capture: BootCycleCapture) -> DeviceResult<()> {
+        self.flush_rx_prefix()?;
+        if self.split_logs {
+            self.split()?;
+            if let Some(reference) = &mut self.boot_reference {
+                reference.expect_new_line();
+            }
+        }
+        self.boot_capture = Some(capture);
+        Ok(())
+    }
+
+    pub(crate) fn end_boot_capture(&mut self) -> DeviceResult<()> {
+        if let Some(mut capture) = self.boot_capture.take() {
+            capture.finish()?;
+        }
         Ok(())
     }
 
     pub(crate) fn append_rx(&mut self, bytes: Vec<u8>, text: &str) -> DeviceResult<()> {
+        if let Some(capture) = &mut self.boot_capture {
+            capture.append(&bytes)?;
+        }
+        if !self.enabled {
+            return Ok(());
+        }
         let Some(reference) = self.boot_reference.as_mut() else {
             return self.append_line(!bytes.is_empty(), text);
         };
@@ -274,40 +405,46 @@ impl SessionLogWriter {
         if !self.enabled {
             return Ok(false);
         }
-        if let Some(saving) = &self.saving {
-            if !saving.load(Ordering::Acquire) {
-                if self.text.is_some() {
-                    self.finish()?;
-                    self.text_rotation += 1;
-                    self.text_bytes = 0;
-                    self.has_wire_data = false;
-                }
-                return Ok(false);
+        if let Some(saving) = &self.saving
+            && !saving.load(Ordering::Acquire)
+        {
+            if self.text.is_some() {
+                self.finish()?;
+                self.text_rotation += 1;
+                self.text_bytes = 0;
+                self.has_wire_data = false;
             }
-            if self.text.is_none() {
-                let text = if let Some(portable) = &self.portable {
-                    (if self.split_logs {
-                        portable.next_segment()
-                    } else {
-                        portable.continuous()
-                    })
-                    .map_err(|error| DeviceError::Invalid(error.to_string()))?
+            return Ok(false);
+        }
+        if self.text.is_none() {
+            let text = if let Some(portable) = &self.portable {
+                (if self.split_logs {
+                    portable.next_segment()
                 } else {
-                    std::fs::create_dir_all(&self.dir)
-                        .map_err(|e| DeviceError::Invalid(format!("创建日志目录失败: {e}")))?;
-                    self.open_at(self.text_rotation)?
-                };
-                self.text = Some(text);
-            }
+                    portable.continuous()
+                })
+                .map_err(|error| DeviceError::Invalid(error.to_string()))?
+            } else {
+                std::fs::create_dir_all(&self.dir).map_err(|e| {
+                    DeviceError::Invalid(format!("failed to create log directory: {e}"))
+                })?;
+                self.open_at_mode(self.text_rotation, false)?
+            };
+            self.text = Some(text);
         }
         Ok(true)
     }
 
     fn open_at(&self, rotation: u32) -> DeviceResult<LogFile> {
-        let (name, truncate) = match (self.saving.is_some(), rotation) {
-            (true, _) => (format!("{}-{rotation:010}.log", self.session_id), false),
-            (false, 0) => (format!("{}.log", self.session_id), true),
-            (false, _) => (format!("{}.log.{rotation}", self.session_id), false),
+        let truncate = self.saving.is_none() && rotation == 0;
+        self.open_at_mode(rotation, truncate)
+    }
+
+    fn open_at_mode(&self, rotation: u32, truncate: bool) -> DeviceResult<LogFile> {
+        let name = match (self.saving.is_some(), rotation) {
+            (true, _) => format!("{}-{rotation:010}.log", self.session_id),
+            (false, 0) => format!("{}.log", self.session_id),
+            (false, _) => format!("{}.log.{rotation}", self.session_id),
         };
         let path = self.dir.join(name);
         let mut options = OpenOptions::new();
@@ -317,9 +454,9 @@ impl SessionLogWriter {
         } else {
             options.append(true);
         }
-        let file = options
-            .open(&path)
-            .map_err(|e| DeviceError::Invalid(format!("打开日志失败 {}: {e}", path.display())))?;
+        let file = options.open(&path).map_err(|e| {
+            DeviceError::Invalid(format!("failed to open log {}: {e}", path.display()))
+        })?;
         Ok(BufWriter::new(Box::new(file)))
     }
 
@@ -402,7 +539,7 @@ impl SessionLogWriter {
         text.write_all(text_line.as_bytes())
             .and_then(|()| text.write_all(b"\n"))
             .and_then(|()| text.flush())
-            .map_err(|e| DeviceError::Invalid(format!("写文本日志失败: {e}")))?;
+            .map_err(|e| DeviceError::Invalid(format!("failed to write text log: {e}")))?;
         self.text_bytes += text_line.len() as u64 + 1;
         if self.split_logs && self.text_bytes >= self.text_rotate_bytes {
             self.rotate()?;
@@ -433,6 +570,7 @@ impl SessionLogWriter {
 
     /// Flush and close the text stream.
     pub fn finish(&mut self) -> DeviceResult<()> {
+        self.end_boot_capture()?;
         if let Some(mut text) = self.text.take() {
             text.flush()
                 .map_err(|e| DeviceError::Invalid(e.to_string()))?;
@@ -941,7 +1079,7 @@ mod tests {
             )
         };
         let mut first = writer();
-        first.set_log_mode(false, None).unwrap();
+        first.set_log_mode(true, false, None).unwrap();
         first
             .append_rx(b"first session\n".to_vec(), "first session")
             .unwrap();
@@ -953,15 +1091,15 @@ mod tests {
         first.finish().unwrap();
 
         let mut second = writer();
-        second.set_log_mode(false, None).unwrap();
+        second.set_log_mode(true, false, None).unwrap();
         second
             .append_rx(b"reopened\n".to_vec(), "reopened")
             .unwrap();
-        second.set_log_mode(true, None).unwrap();
+        second.set_log_mode(true, true, None).unwrap();
         second
             .append_rx(b"split mode\n".to_vec(), "split mode")
             .unwrap();
-        second.set_log_mode(false, None).unwrap();
+        second.set_log_mode(true, false, None).unwrap();
         second
             .append_rx(b"back to continuous\n".to_vec(), "back to continuous")
             .unwrap();
@@ -1001,9 +1139,12 @@ mod tests {
             Arc::new(AtomicBool::new(true)),
             duthub_core::dut_quota::DutQuota::new(1024 * 1024),
         );
-        log.set_boot_reference(crate::boot_reference::BootReference::from_capture(
-            b"DDR Version 1\nU-Boot SPL\n",
-        ));
+        log.set_log_mode(
+            true,
+            true,
+            crate::boot_reference::BootReference::from_capture(b"DDR Version 1\nU-Boot SPL\n"),
+        )
+        .unwrap();
         log.append_rx(b"DDR Version 1\nRunning\n".to_vec(), "")
             .unwrap();
         log.power_mark("[mark] Power off").unwrap();
@@ -1074,6 +1215,61 @@ mod tests {
             error.to_string().contains("segment limit"),
             "expected segment cap error: {error}"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn boot_capture_writes_verbatim_bytes_counts_mixed_line_endings_and_signals_at_target() {
+        let dir = test_dir("boot-capture");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut writer = SessionLogWriter::new(&dir, "sess-cap-boot").unwrap();
+        let cycle_path = dir.join("cycle-1.log");
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&cycle_path)
+            .unwrap();
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+        let rx_activity = Arc::new(AtomicU64::new(0));
+        let line_count = Arc::new(AtomicUsize::new(0));
+        let rx_notify = Arc::new(tokio::sync::Notify::new());
+
+        writer
+            .begin_boot_capture(BootCycleCapture::new(
+                file,
+                3,
+                4096,
+                done_tx,
+                Arc::clone(&rx_activity),
+                Arc::clone(&line_count),
+                Arc::clone(&rx_notify),
+            ))
+            .unwrap();
+        // Split a single line across chunks and mix CRLF, CR-only, blank lines, and LF.
+        writer.append_rx(b"DDR Ver".to_vec(), "DDR Ver").unwrap();
+        assert_eq!(line_count.load(Ordering::Acquire), 0);
+        assert!(done_rx.try_recv().is_err());
+
+        writer
+            .append_rx(b"sion 1.0\r\n\r\nU-Boot SPL\r".to_vec(), "")
+            .unwrap();
+        assert_eq!(line_count.load(Ordering::Acquire), 2);
+        assert!(done_rx.try_recv().is_err());
+
+        writer
+            .append_rx(b"   \nStarting kernel ...\n".to_vec(), "")
+            .unwrap();
+        assert_eq!(line_count.load(Ordering::Acquire), 3);
+        assert!(done_rx.try_recv().is_ok());
+
+        writer.end_boot_capture().unwrap();
+        assert_eq!(
+            std::fs::read(&cycle_path).unwrap(),
+            b"DDR Version 1.0\r\n\r\nU-Boot SPL\r   \nStarting kernel ...\n"
+        );
+        assert_eq!(rx_activity.load(Ordering::Acquire), 3);
+        // Deleting right after end_boot_capture confirms the file handle is closed.
+        std::fs::remove_file(&cycle_path).unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 }

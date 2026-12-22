@@ -396,7 +396,7 @@ pub fn open_snapshot_segment(
 
 /// Read up to `max_bytes` from a segment using the path captured with the
 /// snapshot, without re-enumerating the archive. Ownership is re-verified via
-/// [`open_segment`], so no path outside the DUT archive becomes readable.
+/// `open_segment`, so no path outside the DUT archive becomes readable.
 pub fn read_segment_at(
     roots: &ArchiveRoots<'_>,
     dut_id: &str,

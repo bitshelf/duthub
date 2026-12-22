@@ -977,6 +977,7 @@ impl DaemonCore {
                 port: String::new(),
                 baud: 115_200,
                 format: "8N1".into(),
+                disable_log_persistence: false,
                 reference_log: None,
                 reference_similarity: None,
                 split_logs: false,

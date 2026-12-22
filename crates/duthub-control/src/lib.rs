@@ -106,6 +106,7 @@ mod real_probe_tests {
                 port: "COM25".into(),
                 baud: ch340::DEFAULT_BAUD,
                 format: "8N1".into(),
+                disable_log_persistence: false,
                 reference_log: None,
                 reference_similarity: None,
                 split_logs: false,

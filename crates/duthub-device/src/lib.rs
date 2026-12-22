@@ -28,10 +28,12 @@ use std::time::Duration;
 
 pub use tokio::sync::broadcast;
 
+#[cfg(not(feature = "real-hardware"))]
+use duthub_core::SerialPortKind;
 use duthub_core::audit::AuditSink;
 use duthub_core::ipc::EventEnvelope;
 use duthub_core::lease::{ControlLeaseManager, LeaseHolder, WriteCtx, WriteIdentity};
-use duthub_core::{DeviceError, DeviceResult, SerialPortInfo};
+use duthub_core::{DeviceError, DeviceResult, SerialPortInfo, SerialPortStatus};
 
 use crate::bus::EventBus;
 use crate::logs::SessionLogWriter;
@@ -70,6 +72,13 @@ impl RuntimeOwner {
             RuntimeOwner::Shared(handle) => handle.block_on(future),
         }
     }
+
+    pub(crate) fn enter(&self) -> tokio::runtime::EnterGuard<'_> {
+        match self {
+            RuntimeOwner::Owned(rt) => rt.enter(),
+            RuntimeOwner::Shared(handle) => handle.enter(),
+        }
+    }
 }
 
 pub struct DeviceService {
@@ -84,8 +93,6 @@ pub struct DeviceService {
     lease: Option<Arc<ControlLeaseManager>>,
     /// Audit sink recording write admission and denial events.
     audit: Option<Arc<AuditSink>>,
-    /// Session log switch from serial settings; enabled by default.
-    session_log_enabled: AtomicBool,
     /// Terminal scrollback capacity for newly opened sessions.
     scrollback_rows: AtomicUsize,
     /// Maximum rows carried in each screen snapshot.
@@ -152,7 +159,6 @@ impl DeviceService {
             demo_delay_ms,
             lease: None,
             audit: None,
-            session_log_enabled: AtomicBool::new(true),
             scrollback_rows: AtomicUsize::new(crate::term::SCROLLBACK_HISTORY),
             snapshot_max_rows: AtomicUsize::new(crate::term::SNAPSHOT_MAX_ROWS),
             garble_enabled: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -162,13 +168,6 @@ impl DeviceService {
     #[must_use]
     pub fn with_log_archives(mut self, enabled: bool) -> Self {
         self.archive_saving = Some(Arc::new(AtomicBool::new(enabled)));
-        self
-    }
-
-    /// Whether to persist session logs, the inverse of serial.sessionLogDisabled.
-    #[must_use]
-    pub fn with_session_logging(self, enabled: bool) -> Self {
-        self.session_log_enabled.store(enabled, Ordering::Release);
         self
     }
 
@@ -217,26 +216,6 @@ impl DeviceService {
             self.scrollback_rows.load(Ordering::Acquire),
             self.snapshot_max_rows.load(Ordering::Acquire),
         )
-    }
-
-    /// Update both active log writers and the default for new sessions.
-    /// MCP serial reads and UI notices continue to receive bus events.
-    pub fn set_session_logging(&self, enabled: bool) {
-        let writers: Vec<Arc<Mutex<SessionLogWriter>>> = {
-            let registry = duthub_core::util::lock_unpoisoned(&self.registry);
-            registry
-                .session_ids()
-                .iter()
-                .filter_map(|id| registry.get(id))
-                .map(|handle| handle.logs.clone())
-                .collect()
-        };
-        for logs in writers {
-            if let Ok(mut writer) = logs.lock() {
-                writer.set_enabled(enabled);
-            }
-        }
-        self.session_log_enabled.store(enabled, Ordering::Release);
     }
 
     /// Per-DUT garble detection. The map holds entries only for enabled DUTs.
@@ -291,34 +270,72 @@ impl DeviceService {
             (handle.logs.clone(), handle.log_tx.clone())
         };
         let reference = options.load_reference(dut_id);
+        let split = options.enabled && options.split;
         if let Some(sender) = sender {
             sender
                 .send(crate::demo::LogMsg::SetLogMode {
-                    split: options.split,
+                    enabled: options.enabled,
+                    split,
                     reference,
                 })
-                .map_err(|_| DeviceError::Invalid("日志写线程已退出".into()))
+                .map_err(|_| DeviceError::Invalid("log writer thread stopped".into()))
         } else {
-            duthub_core::util::lock_unpoisoned(&logs).set_log_mode(options.split, reference)
+            duthub_core::util::lock_unpoisoned(&logs).set_log_mode(
+                options.enabled,
+                split,
+                reference,
+            )
         }
     }
 
-    pub fn apply_boot_reference(&self, dut_id: &str, path: &std::path::Path) -> DeviceResult<()> {
-        let reference = boot_reference::BootReference::load(path)
-            .map_err(|error| DeviceError::Invalid(error.to_string()))?;
-        let registry = duthub_core::util::lock_unpoisoned(&self.registry);
-        let Some(handle) = registry.get(dut_id) else {
-            return Ok(());
+    pub(crate) fn begin_boot_capture(
+        &self,
+        dut_id: &str,
+        capture: crate::logs::BootCycleCapture,
+    ) -> DeviceResult<()> {
+        let (logs, log_tx) = {
+            let registry = duthub_core::util::lock_unpoisoned(&self.registry);
+            let handle = registry.get(dut_id).ok_or(DeviceError::NotFound)?;
+            (handle.logs.clone(), handle.log_tx.clone())
         };
-        if let Some(sender) = &handle.log_tx {
-            sender
-                .send(crate::demo::LogMsg::SetBootReference(reference))
-                .map_err(|_| DeviceError::Invalid("日志写线程已退出".into()))
+        if let Some(tx) = log_tx {
+            let (ack, rx) = std::sync::mpsc::channel();
+            match tx.send(crate::demo::LogMsg::BeginBootCapture { capture, ack }) {
+                Ok(()) => rx.recv().map_err(|_| {
+                    DeviceError::Invalid("log writer thread stopped before capture ack".into())
+                })?,
+                Err(std::sync::mpsc::SendError(crate::demo::LogMsg::BeginBootCapture {
+                    capture,
+                    ..
+                })) => duthub_core::util::lock_unpoisoned(&logs).begin_boot_capture(capture),
+                Err(_) => Err(DeviceError::Invalid(
+                    "log writer thread stopped before capture".into(),
+                )),
+            }
         } else {
-            let mut writer = duthub_core::util::lock_unpoisoned(&handle.logs);
-            writer.flush_rx_prefix()?;
-            writer.set_boot_reference(Some(reference));
-            Ok(())
+            duthub_core::util::lock_unpoisoned(&logs).begin_boot_capture(capture)
+        }
+    }
+
+    pub(crate) fn end_boot_capture(&self, dut_id: &str) -> DeviceResult<()> {
+        let (logs, log_tx) = {
+            let registry = duthub_core::util::lock_unpoisoned(&self.registry);
+            let Some(handle) = registry.get(dut_id) else {
+                return Ok(());
+            };
+            (handle.logs.clone(), handle.log_tx.clone())
+        };
+        if let Some(tx) = log_tx {
+            let (ack, rx) = std::sync::mpsc::channel();
+            if tx.send(crate::demo::LogMsg::EndBootCapture { ack }).is_ok() {
+                rx.recv().map_err(|_| {
+                    DeviceError::Invalid("log writer thread stopped before capture end ack".into())
+                })?
+            } else {
+                duthub_core::util::lock_unpoisoned(&logs).end_boot_capture()
+            }
+        } else {
+            duthub_core::util::lock_unpoisoned(&logs).end_boot_capture()
         }
     }
 
@@ -341,8 +358,9 @@ impl DeviceService {
                     })
                     .is_ok()
                 {
-                    rx.recv()
-                        .map_err(|_| DeviceError::Invalid("日志写线程已退出，分段未确认".into()))?
+                    rx.recv().map_err(|_| {
+                        DeviceError::Invalid("log writer thread stopped before mark ack".into())
+                    })?
                 } else {
                     // Writer thread gone: inline mark.
                     let mut writer = duthub_core::util::lock_unpoisoned(&logs);
@@ -454,19 +472,70 @@ impl DeviceService {
         }
     }
 
-    /// Enumerate serial ports. Hardware builds return only ports discovered by the OS.
+    /// Enumerate serial ports (metadata only; active session ports are marked `in_use`).
+    #[must_use]
     pub fn list_ports(&self) -> Vec<SerialPortInfo> {
+        self.list_ports_with_status(false)
+    }
+
+    /// Enumerate serial ports, optionally probing availability non-destructively.
+    ///
+    /// Ports currently locked by an open `duthub` session are reported as
+    /// [`SerialPortStatus::InUse`] directly without reopening them.
+    #[must_use]
+    pub fn list_ports_with_status(&self, probe_status: bool) -> Vec<SerialPortInfo> {
         #[cfg(feature = "real-hardware")]
-        {
-            real::available_ports().unwrap_or_else(|error| {
-                tracing::warn!(%error, "serial port enumeration failed");
-                Vec::new()
-            })
-        }
+        let mut ports = real::available_ports().unwrap_or_else(|error| {
+            tracing::warn!(%error, "serial port enumeration failed");
+            Vec::new()
+        });
         #[cfg(not(feature = "real-hardware"))]
-        {
-            demo_ports()
+        let mut ports = demo_ports();
+
+        let locked: Vec<bool> = {
+            let registry = duthub_core::util::lock_unpoisoned(&self.registry);
+            ports
+                .iter()
+                .map(|info| registry.is_port_locked(&info.port))
+                .collect()
+        };
+
+        #[cfg(feature = "real-hardware")]
+        if probe_status {
+            let mut probe_handles = Vec::new();
+            for (index, (info, &is_locked)) in ports.iter_mut().zip(&locked).enumerate() {
+                if is_locked {
+                    info.status = SerialPortStatus::InUse;
+                } else {
+                    let name = info.port.clone();
+                    probe_handles.push((
+                        index,
+                        self.runtime.spawn(async move {
+                            tokio::task::spawn_blocking(move || real::probe_port_status(&name))
+                                .await
+                                .unwrap_or(SerialPortStatus::Unknown)
+                        }),
+                    ));
+                }
+            }
+            for (index, handle) in probe_handles {
+                if let Ok(status) = self.runtime.block_on(handle) {
+                    ports[index].status = status;
+                }
+            }
+            return ports;
         }
+
+        for (info, is_locked) in ports.iter_mut().zip(locked) {
+            info.status = if is_locked {
+                SerialPortStatus::InUse
+            } else if probe_status {
+                SerialPortStatus::Free
+            } else {
+                SerialPortStatus::Unknown
+            };
+        }
+        ports
     }
 
     /// Open a session and return its `sess-<dut>` ID. A port already in use returns Busy.
@@ -496,6 +565,7 @@ impl DeviceService {
             baud,
             kind,
             SerialLogOptions {
+                enabled: true,
                 split: true,
                 reference: None,
             },
@@ -562,15 +632,11 @@ impl DeviceService {
                 }
             }
         };
-        if let Err(error) = writer.set_log_mode(options.split, reference) {
+        if let Err(error) = writer.set_log_mode(options.enabled, options.split, reference) {
             registry.unlock_port("local", port);
             return Err(error);
         }
         let logs = Arc::new(Mutex::new(writer));
-        // Initialize the writer from the session logging setting.
-        if !self.session_log_enabled.load(Ordering::Acquire) {
-            duthub_core::util::lock_unpoisoned(&logs).set_enabled(false);
-        }
         self.bus.drop_session(&session_id);
         let start_seq = self.bus.current_seq();
         let bus = self.bus.clone();
@@ -594,9 +660,10 @@ impl DeviceService {
             audit: self.audit.clone(),
             garble_enabled: Arc::clone(&self.garble_enabled),
         };
-        let result = self
-            .runtime
-            .block_on(async move { session::spawn_session(bus, spec) });
+        let result = {
+            let _enter = self.runtime.enter();
+            session::spawn_session(bus, spec)
+        };
         match result {
             Ok((mut handle, _cmd)) => {
                 let join = handle
@@ -912,6 +979,18 @@ impl DeviceService {
         Ok(())
     }
 
+    /// Return the active session summary for `dut_id`, if open.
+    #[must_use]
+    pub fn session_summary(&self, dut_id: &str) -> Option<SessionSummary> {
+        let registry = duthub_core::util::lock_unpoisoned(&self.registry);
+        registry.get(dut_id).map(|h| SessionSummary {
+            dut_id: h.dut_id.clone(),
+            session_id: h.session_id.clone(),
+            kind: h.kind,
+            port: h.port.clone(),
+        })
+    }
+
     /// Summaries of all active sessions for rendering the UI tabs.
     pub fn sessions(&self) -> Vec<SessionSummary> {
         let registry = duthub_core::util::lock_unpoisoned(&self.registry);
@@ -965,21 +1044,22 @@ pub struct SessionSummary {
 
 #[derive(Debug)]
 pub struct SerialLogOptions<'a> {
+    pub enabled: bool,
     pub split: bool,
     pub reference: Option<&'a std::path::Path>,
 }
 
 impl SerialLogOptions<'_> {
     fn load_reference(&self, dut_id: &str) -> Option<boot_reference::BootReference> {
-        self.reference.filter(|_| self.split).and_then(|path| {
-            match boot_reference::BootReference::load(path) {
+        self.reference
+            .filter(|_| self.enabled && self.split)
+            .and_then(|path| match boot_reference::BootReference::load(path) {
                 Ok(reference) => Some(reference),
                 Err(error) => {
                     tracing::warn!(%dut_id, path = %path.display(), %error, "Could not read the boot log reference");
                     None
                 }
-            }
-        })
+            })
     }
 }
 
@@ -988,15 +1068,36 @@ fn demo_ports() -> Vec<SerialPortInfo> {
     vec![
         SerialPortInfo {
             port: "COM3".into(),
+            kind: SerialPortKind::Usb,
             description: Some("USB-SERIAL CH340 (demo)".into()),
+            manufacturer: Some("wch.cn".into()),
+            product: Some("USB-SERIAL CH340".into()),
+            serial_number: None,
+            usb_vid: Some(0x1a86),
+            usb_pid: Some(0x7523),
+            status: SerialPortStatus::Unknown,
         },
         SerialPortInfo {
             port: "COM7".into(),
+            kind: SerialPortKind::Usb,
             description: Some("Silicon Labs CP2102 (demo)".into()),
+            manufacturer: Some("Silicon Labs".into()),
+            product: Some("CP2102".into()),
+            serial_number: None,
+            usb_vid: Some(0x10c4),
+            usb_pid: Some(0xea60),
+            status: SerialPortStatus::Unknown,
         },
         SerialPortInfo {
             port: "COM12".into(),
+            kind: SerialPortKind::Usb,
             description: Some("FTDI FT232R (demo)".into()),
+            manufacturer: Some("FTDI".into()),
+            product: Some("FT232R".into()),
+            serial_number: None,
+            usb_vid: Some(0x0403),
+            usb_pid: Some(0x6001),
+            status: SerialPortStatus::Unknown,
         },
     ]
 }
@@ -1221,6 +1322,7 @@ mod tests {
                 115_200,
                 SessionKind::Demo,
                 SerialLogOptions {
+                    enabled: true,
                     split: true,
                     reference: None,
                 },
@@ -1465,16 +1567,6 @@ mod tests {
         service.close_session("dut-a").unwrap();
     }
 
-    /// Construct the same test service with an explicit session logging setting.
-    fn test_service_with(tag: &str, session_logging: bool) -> DeviceService {
-        let dir = std::env::current_dir()
-            .unwrap()
-            .join("target/test-tmp/device")
-            .join(format!("{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        DeviceService::custom(64, dir, 0).with_session_logging(session_logging)
-    }
-
     /// Write a line and wait for the demo response to reach the log.
     /// The flush barrier guarantees that earlier queued records have reached disk.
     fn write_until_on_disk(service: &DeviceService, dut: &str, line: &str, expect: &str) {
@@ -1567,12 +1659,12 @@ mod tests {
         service.close_session("dut-a").ok();
     }
 
-    /// The logging switch reaches all active session writers.
-    /// While disabled, both files stay byte-for-byte unchanged and bus events continue.
-    /// Re-enabling logging appends to the same files.
+    /// Per-DUT disk logging toggle updates only the targeted session writer.
+    /// While disabled, its file stays byte-for-byte unchanged while bus events
+    /// and other DUTs keep persisting. Re-enabling appends cleanly.
     #[test]
-    fn session_logging_toggle_fans_out_to_active_sessions() {
-        let service = test_service("log-fanout");
+    fn configure_serial_log_toggles_disk_persistence_per_dut() {
+        let service = test_service("log-per-dut");
         service
             .open_session("dut-a", "COM3", 115_200, SessionKind::Demo)
             .unwrap();
@@ -1582,16 +1674,23 @@ mod tests {
         write_until_on_disk(&service, "dut-a", "probe-on-a", "Executed (demo)");
         write_until_on_disk(&service, "dut-b", "probe-on-b", "Executed (demo)");
         let first_log_before = std::fs::read(service.logs_dir().join("sess-dut-a.log")).unwrap();
-        let second_log_before = std::fs::read(service.logs_dir().join("sess-dut-b.log")).unwrap();
 
-        // Disable both active writers without suppressing bus events.
-        service.set_session_logging(false);
+        // Disable disk logging only for dut-a; bus events and dut-b continue normally.
+        service
+            .configure_serial_log(
+                "dut-a",
+                SerialLogOptions {
+                    enabled: false,
+                    split: false,
+                    reference: None,
+                },
+            )
+            .unwrap();
         service
             .write_line("dut-a", WriteIdentity::gui(), "probe-off-a")
             .unwrap();
-        service
-            .write_line("dut-b", WriteIdentity::gui(), "probe-off-b")
-            .unwrap();
+        write_until_on_disk(&service, "dut-b", "probe-still-on-b", "probe-still-on-b");
+
         let mut bus_seen = false;
         for _ in 0..50 {
             std::thread::sleep(Duration::from_millis(20));
@@ -1611,22 +1710,23 @@ mod tests {
             "bus events must continue when file logging is disabled"
         );
         service.flush_session_logs("dut-a");
-        service.flush_session_logs("dut-b");
         assert_eq!(
             std::fs::read(service.logs_dir().join("sess-dut-a.log")).unwrap(),
             first_log_before,
             "dut-a .log must stay unchanged while logging is disabled"
         );
-        assert_eq!(
-            std::fs::read(service.logs_dir().join("sess-dut-b.log")).unwrap(),
-            second_log_before,
-            "dut-b .log must stay unchanged while logging is disabled"
-        );
 
-        // Resume writing to the existing files without rotating or recreating them.
-        // Wait for the unique resume marker: "Executed (demo)" is already on disk
-        // from probe-on-a, so it would let the helper return before this write lands.
-        service.set_session_logging(true);
+        // Re-enabling disk logging resumes persistence on dut-a.
+        service
+            .configure_serial_log(
+                "dut-a",
+                SerialLogOptions {
+                    enabled: true,
+                    split: false,
+                    reference: None,
+                },
+            )
+            .unwrap();
         write_until_on_disk(&service, "dut-a", "probe-resume-a", "probe-resume-a");
         let text = std::fs::read_to_string(service.logs_dir().join("sess-dut-a.log")).unwrap();
         assert!(
@@ -1637,14 +1737,24 @@ mod tests {
         service.close_session("dut-b").ok();
     }
 
-    /// A service created with logging disabled opens sessions with inactive writers.
-    /// Enabling logging updates the active writer and the default for subsequent sessions.
-    /// Both existing and newly opened sessions then persist records.
+    /// A session opened with `SerialLogOptions { enabled: false, .. }` emits bus
+    /// events without writing bytes to disk.
     #[test]
-    fn new_sessions_initialize_from_session_logging_flag() {
-        let service = test_service_with("log-init", false);
+    fn session_opened_with_disk_logging_disabled_writes_nothing_and_locks_port() {
+        let service = test_service("log-init-off");
         service
-            .open_session("dut-a", "COM3", 115_200, SessionKind::Demo)
+            .open_named_session_with_log_options(
+                "dut-a",
+                "DUT A",
+                "COM3",
+                115_200,
+                SessionKind::Demo,
+                SerialLogOptions {
+                    enabled: false,
+                    split: false,
+                    reference: None,
+                },
+            )
             .unwrap();
         service
             .write_line("dut-a", WriteIdentity::gui(), "probe-while-disabled")
@@ -1672,20 +1782,7 @@ mod tests {
             log.is_empty(),
             "session opened with logging disabled must write nothing to .log: {log:?}"
         );
-        assert!(!service.logs_dir().join("sess-dut-a.bin").exists());
-        // Re-enabling logging applies to the existing DUT and to newly opened sessions.
-        service.set_session_logging(true);
-        service
-            .open_session("dut-b", "COM5", 115_200, SessionKind::Demo)
-            .unwrap();
-        write_until_on_disk(&service, "dut-b", "probe-after-enable", "Executed (demo)");
-        let text = std::fs::read_to_string(service.logs_dir().join("sess-dut-b.log")).unwrap();
-        assert!(
-            text.contains("[TX] probe-after-enable"),
-            "new session must persist according to re-enabled flag: {text:?}"
-        );
         service.close_session("dut-a").ok();
-        service.close_session("dut-b").ok();
     }
 
     /// Check the configured history and ensure it does not enlarge live frames.

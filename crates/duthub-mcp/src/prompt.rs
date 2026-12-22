@@ -1,0 +1,154 @@
+//! Prompt-aware console matching, interactive sub-prompt detection, `--More--`
+//! pagination handling, and command output cleanup for `serial_exec`.
+//!
+//! Adapted from the interactive console engine design of `mixelpixx/SSH-Connect`
+//! to work over `duthub`'s cursor-based serial stream.
+
+use std::sync::LazyLock;
+
+use fancy_regex::Regex;
+
+/// Default CLI prompt pattern matched against the current tail line.
+///
+/// Covers Linux/Android shells (`root@rk3588:~#`, `console:/ $`), network/switch
+/// CLIs (`switch#`, `core-sw(config)#`), and U-Boot (`=> `).
+pub const DEFAULT_PROMPT_PATTERN: &str = r"(?:[\w.@:~()/\\-]+[ ]?[#>$]|=>)\s*$";
+
+/// Maximum `--More--` pager advances performed for a single command.
+pub const MAX_AUTO_PAGES: u32 = 64;
+
+/// Maximum commands permitted in one batched `serial_exec` call.
+pub const MAX_BATCH_COMMANDS: usize = 32;
+
+static PAGER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[ \t]*--\s*[Mm]ore\s*--[ \t]*").expect("static pager regex is valid")
+});
+
+static SUBPROMPT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(password:|username:|login:|\[confirm\]|\[yes/no\]|\(yes/no\)|--\s*more\s*--)\s*$",
+    )
+    .expect("static sub-prompt regex is valid")
+});
+
+/// Compiled regex for interactive mid-command prompts and pagers.
+#[must_use]
+pub fn subprompt_re() -> &'static Regex {
+    &SUBPROMPT_RE
+}
+
+/// True when a matched sub-prompt is a pagination prompt (`--More--`).
+#[must_use]
+pub fn is_pager(sub_prompt: &str) -> bool {
+    sub_prompt.to_ascii_lowercase().contains("more")
+}
+
+/// Remove `--More--` pager markers and trailing whitespace from captured output.
+#[must_use]
+pub fn strip_pager(text: &str) -> String {
+    PAGER_RE.replace_all(text, "").into_owned()
+}
+
+/// Strip ANSI escape sequences plus carriage returns and backspaces so tail-line
+/// prompt matching and cleaned command output match human console rendering.
+#[must_use]
+pub fn normalize_console_text(raw: &str) -> String {
+    let no_ansi = crate::keys::strip_ansi_codes(raw);
+    let mut out = String::with_capacity(no_ansi.len());
+    for ch in no_ansi.chars() {
+        if matches!(ch, '\r' | '\u{08}') {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Return the current active tail line of normalized console output.
+#[must_use]
+pub fn tail_line(cleaned: &str) -> &str {
+    cleaned.rsplit('\n').next().unwrap_or("")
+}
+
+/// Clean a completed command's output: normalize ANSI/CR/BS, remove pager markers,
+/// strip the leading echoed command line, and (when `strip_prompt` is true) drop
+/// the trailing CLI prompt line.
+///
+/// Pass `strip_prompt = false` when stopping on an interactive sub-prompt or
+/// timeout so text like `Password:` or `[confirm]` is preserved verbatim.
+#[must_use]
+pub fn clean_command_output(raw: &str, command: &str, strip_prompt: bool) -> String {
+    let cleaned = strip_pager(&normalize_console_text(raw));
+    let mut lines: Vec<&str> = cleaned.split('\n').collect();
+
+    let cmd_trimmed = command.trim();
+    if !cmd_trimmed.is_empty()
+        && let Some(first) = lines.first()
+        && first.trim() == cmd_trimmed
+    {
+        lines.remove(0);
+    }
+
+    if strip_prompt {
+        while lines.last().is_some_and(|line| line.trim().is_empty()) {
+            lines.pop();
+        }
+        if !lines.is_empty() {
+            lines.pop();
+        }
+    }
+    lines.join("\n").trim_end().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_prompt_matches_linux_android_uboot_and_switch_prompts() {
+        let re = Regex::new(DEFAULT_PROMPT_PATTERN).expect("valid default prompt regex");
+        for prompt in [
+            "root@rk3588:~#",
+            "console:/ $ ",
+            "switch#",
+            "Router>",
+            "core-sw-01(config)#",
+            "=> ",
+        ] {
+            assert!(
+                re.is_match(prompt).unwrap(),
+                "expected match for {prompt:?}"
+            );
+        }
+        assert!(!re.is_match("plain log line without prompt").unwrap());
+    }
+
+    #[test]
+    fn subprompt_matches_interactive_challenges_and_ignores_body_text() {
+        let re = subprompt_re();
+        assert!(re.is_match("Password: ").unwrap());
+        assert!(re.is_match("Username:").unwrap());
+        assert!(re.is_match("rk3588 login: ").unwrap());
+        assert!(re.is_match("Proceed with reload? [confirm]").unwrap());
+        assert!(re.is_match("Save? [yes/no]").unwrap());
+        assert!(re.is_match("Continue (yes/no) ").unwrap());
+        assert!(re.is_match(" --More-- ").unwrap());
+        assert!(is_pager("--More--"));
+        assert!(!is_pager("Password:"));
+        assert!(!re.is_match("the password was changed yesterday").unwrap());
+        assert!(!re.is_match("switch#").unwrap());
+    }
+
+    #[test]
+    fn clean_command_output_strips_ansi_echo_pager_and_prompt() {
+        let raw = "uname -a\r\n\x1b[0;32mLinux rk3588 6.1\x1b[0m\r\n --More-- \x08\x08\x08more text\r\nroot@rk3588:~# ";
+        let cleaned = clean_command_output(raw, "uname -a", true);
+        assert_eq!(cleaned, "Linux rk3588 6.1\nmore text");
+    }
+
+    #[test]
+    fn clean_command_output_preserves_subprompt_when_strip_prompt_false() {
+        let raw = "su -\r\nPassword: ";
+        assert_eq!(clean_command_output(raw, "su -", false), "Password:");
+    }
+}

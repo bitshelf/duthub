@@ -398,7 +398,6 @@ impl DaemonCore {
         let device = Arc::new(
             DeviceService::with_runtime(handle.clone(), 1024, logs_dir, options.demo_delay_ms)
                 .with_log_archives(true)
-                .with_session_logging(true)
                 .with_scrollback(scrollback)
                 .with_portable_archives(options.artifact_root.clone(), true, quota.clone())
                 .with_lease_authority(leases.clone())
@@ -1089,6 +1088,11 @@ impl DaemonCore {
             .find(|d| d.id == dut_id)
             .cloned()
             .ok_or_else(|| BootLearnError::NotFound(dut_id.to_owned()))?;
+        if dut.serial.disable_log_persistence {
+            return Err(BootLearnError::Invalid(
+                "serial disk logging is disabled for this DUT".to_owned(),
+            ));
+        }
         let similarity = min_similarity
             .or(dut.serial.reference_similarity)
             .unwrap_or(duthub_core::model::DEFAULT_BOOT_SIMILARITY);
@@ -1107,20 +1111,49 @@ impl DaemonCore {
             active: &self.boot_learning_duts,
             dut_id: dut_id.to_owned(),
         };
-        let (reference, score) =
-            duthub_device::boot_reference::learn(&self.device, &self.control, dut_id, similarity)
-                .map_err(BootLearnError::Failed)?;
+        if !self.control.reboot_configured(dut_id) {
+            return Err(BootLearnError::Failed(
+                "Power or reset control is required for boot learning".to_owned(),
+            ));
+        }
+        let (reference, score) = duthub_device::boot_reference::learn_with_cycle_files(
+            &self.device,
+            &self.control,
+            dut_id,
+            similarity,
+            |cycle| {
+                crate::boot_learning::create_cycle_file(
+                    &self.artifact_root,
+                    dut_id,
+                    &dut.name,
+                    cycle,
+                )
+            },
+        )
+        .map_err(BootLearnError::Failed)?;
         let saved_path =
             crate::boot_learning::save(&self.artifact_root, dut_id, &dut.name, &reference)
                 .map_err(|err| BootLearnError::Failed(err.to_string()))?;
         self.device
-            .apply_boot_reference(dut_id, &saved_path)
+            .configure_serial_log(
+                dut_id,
+                SerialLogOptions {
+                    enabled: true,
+                    split: true,
+                    reference: Some(&saved_path),
+                },
+            )
             .map_err(|err| BootLearnError::Failed(err.to_string()))?;
         let rel_path = crate::boot_learning::reference_path_text(&self.artifact_root, &saved_path);
         let revisions = self
             .config
             .update_duts_internal(|file| {
-                crate::boot_learning::record_learned_reference(file, dut_id, &rel_path)
+                crate::boot_learning::record_learned_reference(
+                    file,
+                    dut_id,
+                    &rel_path,
+                    min_similarity,
+                )
             })
             .map_err(|err| BootLearnError::Failed(err.to_string()))?;
         let _ = self.events_tx.send(DaemonEvent::ConfigChanged {
@@ -1426,19 +1459,21 @@ impl DaemonCore {
             self.device
                 .set_garbled_detection_for(&dut.id, garble_enabled);
 
-            let reference = dut
-                .serial
-                .split_logs
+            let persist_enabled = !dut.serial.disable_log_persistence;
+            let split_enabled = persist_enabled && dut.serial.split_logs;
+            let reference = split_enabled
                 .then(|| crate::boot_learning::boot_reference_path(&self.artifact_root, dut))
                 .flatten();
             let log_opts = SerialLogOptions {
-                split: dut.serial.split_logs,
+                enabled: persist_enabled,
+                split: split_enabled,
                 reference: reference.as_deref(),
             };
             if let Err(error) = self.device.configure_serial_log(&dut.id, log_opts) {
                 tracing::warn!(dut_id = %dut.id, %error, "failed to update serial log mode");
             }
         }
+        self.reconcile_serial_sessions(duts);
         self.sync_alert_settings(duts);
         self.mcp_state.reconcile_dut_dir_alerts(duts);
         // The monitor reads one bound channel per board; an empty map turns
@@ -1473,6 +1508,80 @@ impl DaemonCore {
 
     fn sync_alert_settings(&self, duts: &DutsFile) {
         lock_unpoisoned(&self.alerts).set_dut_settings(&duts.alerts_by_dut);
+    }
+
+    fn ports_equal(a: &str, b: &str) -> bool {
+        if cfg!(windows) {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    }
+
+    /// Reconcile live serial sessions against the newly saved `duts.json`:
+    /// close removed/cleared DUT sessions, and close-and-reopen sessions whose
+    /// port or demo/real kind changed.
+    fn reconcile_serial_sessions(&self, duts: &DutsFile) {
+        for session in self.device.sessions() {
+            let Some(dut) = duts.duts.iter().find(|d| d.id == session.dut_id) else {
+                let _ = self.device.close_session(&session.dut_id);
+                continue;
+            };
+            let target_port = dut.serial.port.trim();
+            let target_kind = if target_port.eq_ignore_ascii_case("demo") {
+                duthub_device::SessionKind::Demo
+            } else {
+                duthub_device::SessionKind::Real
+            };
+            if target_port.is_empty() && session.kind == duthub_device::SessionKind::Real {
+                let _ = self.device.close_session(&dut.id);
+                continue;
+            }
+            let port_changed = !Self::ports_equal(&session.port, target_port);
+            let switched_to_demo = target_kind == duthub_device::SessionKind::Demo
+                && session.kind != duthub_device::SessionKind::Demo;
+            if !target_port.is_empty() && (port_changed || switched_to_demo) {
+                let _ = self.device.close_session(&dut.id);
+                let persist_enabled = !dut.serial.disable_log_persistence;
+                let split = persist_enabled && dut.serial.split_logs;
+                let reference = split
+                    .then(|| crate::boot_learning::boot_reference_path(&self.artifact_root, dut))
+                    .flatten();
+                let deadline = Instant::now() + Duration::from_millis(600);
+                let reopen = loop {
+                    match self.device.open_named_session_with_log_options_and_seq(
+                        &dut.id,
+                        &dut.name,
+                        target_port,
+                        dut.serial.baud,
+                        target_kind,
+                        SerialLogOptions {
+                            enabled: persist_enabled,
+                            split,
+                            reference: reference.as_deref(),
+                        },
+                    ) {
+                        Ok(opened) => break Ok(opened),
+                        Err(duthub_core::DeviceError::Busy)
+                            if self.device.is_session_closing(&dut.id)
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                        Err(err) => break Err(err),
+                    }
+                };
+                if let Err(err) = reopen {
+                    tracing::warn!(
+                        dut_id = %dut.id,
+                        old_port = %session.port,
+                        new_port = %target_port,
+                        %err,
+                        "failed to reopen serial session on updated port"
+                    );
+                }
+            }
+        }
     }
 
     fn sync_device_watch_targets(&self, duts: &DutsFile, settings: &SettingsFile) {
@@ -2556,6 +2665,7 @@ mod tests {
                 port: "COM9".into(),
                 baud: 115_200,
                 format: "8N1".into(),
+                disable_log_persistence: false,
                 reference_log: None,
                 reference_similarity: None,
                 split_logs: false,
@@ -2625,6 +2735,7 @@ mod tests {
                 port: "COM9".into(),
                 baud: 115_200,
                 format: "8N1".into(),
+                disable_log_persistence: false,
                 reference_log: None,
                 reference_similarity: None,
                 split_logs: false,
@@ -2991,6 +3102,190 @@ mod tests {
     }
 
     #[test]
+    fn boot_learning_rejects_dut_with_disk_logging_disabled() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_dir = tmp.path().join(".duthub");
+        std::fs::create_dir_all(&cfg_dir).expect("create config dir");
+        std::fs::write(
+            cfg_dir.join("duts.json"),
+            serde_json::to_string(&serde_json::json!({
+                "version": 1,
+                "duts": [{
+                    "id": "dut-nodisk",
+                    "name": "No Disk DUT",
+                    "serial": {
+                        "host": "local",
+                        "port": "COM3",
+                        "disableLogPersistence": true,
+                        "splitLogs": true
+                    }
+                }]
+            }))
+            .expect("duts json"),
+        )
+        .expect("write duts");
+
+        let core = DaemonCore::start(test_options(tmp.path())).expect("start core");
+        let err = core
+            .start_boot_learning("dut-nodisk", Some(95))
+            .expect_err("boot learning must reject when disk logging is disabled");
+        assert!(matches!(err, BootLearnError::Invalid(_)), "{err:?}");
+        core.shutdown();
+    }
+
+    #[test]
+    fn apply_duts_side_effects_toggles_disk_logging_on_open_session() {
+        fn total_log_bytes(root: &std::path::Path) -> u64 {
+            let mut total = 0u64;
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if matches!(
+                        path.extension().and_then(|s| s.to_str()),
+                        Some("log" | "txt")
+                    ) {
+                        total += entry.metadata().map_or(0, |m| m.len());
+                    }
+                }
+            }
+            total
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_dir = tmp.path().join(".duthub");
+        std::fs::create_dir_all(&cfg_dir).expect("create config dir");
+        std::fs::write(
+            cfg_dir.join("duts.json"),
+            serde_json::to_string(&serde_json::json!({
+                "version": 1,
+                "duts": [{
+                    "id": "dut-live",
+                    "name": "Live DUT",
+                    "serial": {
+                        "host": "local",
+                        "port": "COM3",
+                        "disableLogPersistence": false,
+                        "splitLogs": false
+                    }
+                }]
+            }))
+            .expect("duts json"),
+        )
+        .expect("write duts");
+
+        let core = DaemonCore::start(test_options(tmp.path())).expect("start core");
+        core.device()
+            .open_named_session_with_log_options(
+                "dut-live",
+                "Live DUT",
+                "COM3",
+                115_200,
+                duthub_device::SessionKind::Demo,
+                SerialLogOptions {
+                    enabled: true,
+                    split: false,
+                    reference: None,
+                },
+            )
+            .expect("open demo session");
+
+        let identity = duthub_core::lease::WriteIdentity::gui();
+        core.device()
+            .write_line("dut-live", identity.clone(), "first-persisted-marker")
+            .expect("write initial line");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let initial_bytes = loop {
+            core.device().flush_session_logs("dut-live");
+            let bytes = total_log_bytes(core.artifact_root());
+            if bytes > 0 {
+                break bytes;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "initial write did not reach portable archive"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+
+        // Disable disk logging live on the open session.
+        let _ = core
+            .config()
+            .update_duts_internal(|file| {
+                let dut = file.duts.iter_mut().find(|d| d.id == "dut-live").unwrap();
+                dut.serial.disable_log_persistence = true;
+                true
+            })
+            .expect("disable persistence");
+        core.apply_duts_side_effects(&core.config().duts());
+        core.device().flush_session_logs("dut-live");
+        let bytes_when_disabled = total_log_bytes(core.artifact_root());
+
+        core.device()
+            .write_line("dut-live", identity.clone(), "suppressed-disk-marker")
+            .expect("write while disabled");
+        let mut bus_saw_suppressed = false;
+        let bus_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < bus_deadline {
+            let events = core.device().read_log("sess-dut-live", 0, usize::MAX);
+            if events.iter().any(|ev| match &ev.event {
+                duthub_core::ipc::UiEvent::SerialChunk { text, .. } => {
+                    text.contains("suppressed-disk-marker")
+                }
+                _ => false,
+            }) {
+                bus_saw_suppressed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            bus_saw_suppressed,
+            "bus stream must continue while disk logging is disabled"
+        );
+        core.device().flush_session_logs("dut-live");
+        assert_eq!(
+            total_log_bytes(core.artifact_root()),
+            bytes_when_disabled,
+            "disk log bytes must not grow while disableLogPersistence is true"
+        );
+
+        // Re-enable disk logging live without reopening the session.
+        let _ = core
+            .config()
+            .update_duts_internal(|file| {
+                let dut = file.duts.iter_mut().find(|d| d.id == "dut-live").unwrap();
+                dut.serial.disable_log_persistence = false;
+                true
+            })
+            .expect("reenable persistence");
+        core.apply_duts_side_effects(&core.config().duts());
+        core.device()
+            .write_line("dut-live", identity, "resumed-disk-marker")
+            .expect("write after re-enable");
+        let resume_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            core.device().flush_session_logs("dut-live");
+            if total_log_bytes(core.artifact_root()) > bytes_when_disabled.max(initial_bytes) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < resume_deadline,
+                "disk logging did not resume on open session"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        core.device().close_session("dut-live").ok();
+        core.shutdown();
+    }
+
+    #[test]
     fn lease_inspection_emits_lease_changed_and_flash_alert_then_resolves() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let cfg_dir = tmp.path().join(".duthub");
@@ -3078,6 +3373,50 @@ mod tests {
         assert!(saw_free_lease, "expected LeaseChanged(free)");
         assert!(saw_alert_resolved, "expected AlertResolved(Flash)");
 
+        core.shutdown();
+    }
+    #[test]
+    fn upsert_dut_reconciles_serial_port_change_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join(".duthub");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("duts.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": 1,
+                "duts": [{
+                    "id": "dut-reconf",
+                    "name": "Board",
+                    "serial": { "host": "local", "port": "DEMO", "baud": 115_200, "format": "8N1" }
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let core = DaemonCore::start(test_options(tmp.path())).expect("start core");
+        core.device()
+            .open_named_session(
+                "dut-reconf",
+                "Board",
+                "DEMO",
+                115_200,
+                duthub_device::SessionKind::Demo,
+            )
+            .expect("open demo session");
+        assert_eq!(
+            core.device().session_summary("dut-reconf").map(|s| s.port),
+            Some("DEMO".to_owned())
+        );
+
+        // Switching DEMO -> COM99 closes DEMO immediately and attempts COM99.
+        let mut updated = core.config().duts().duts[0].clone();
+        updated.serial.port = "COM99".to_owned();
+        let _ = core.upsert_dut(updated, None).expect("upsert updated port");
+        let summary = core.device().session_summary("dut-reconf");
+        assert!(
+            summary.as_ref().is_none_or(|s| s.port == "COM99"),
+            "old DEMO port must be closed or replaced after save: {summary:?}"
+        );
         core.shutdown();
     }
 }

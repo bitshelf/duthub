@@ -159,15 +159,9 @@ impl std::fmt::Debug for SessionCommand {
 /// Ordered messages sent to the session log writer.
 pub(crate) enum LogMsg {
     /// Record raw receive bytes and their lossy UTF-8 text.
-    Raw {
-        bytes: Vec<u8>,
-        text: String,
-    },
+    Raw { bytes: Vec<u8>, text: String },
     /// Record the TX annotation and whether the command carried wire bytes.
-    Tx {
-        wire_activity: bool,
-        text: String,
-    },
+    Tx { wire_activity: bool, text: String },
     /// Track keyboard activity for boot segmentation.
     Keystrokes(bool),
     /// Append a text annotation.
@@ -180,10 +174,19 @@ pub(crate) enum LogMsg {
         line: String,
         ack: std::sync::mpsc::Sender<DeviceResult<()>>,
     },
-    SetBootReference(crate::boot_reference::BootReference),
     SetLogMode {
+        enabled: bool,
         split: bool,
         reference: Option<crate::boot_reference::BootReference>,
+    },
+    /// Open a brand-new per-cycle boot capture file after draining prior RX writes.
+    BeginBootCapture {
+        capture: crate::logs::BootCycleCapture,
+        ack: std::sync::mpsc::Sender<DeviceResult<()>>,
+    },
+    /// Flush and close the active per-cycle boot capture file.
+    EndBootCapture {
+        ack: std::sync::mpsc::Sender<DeviceResult<()>>,
     },
     /// Acknowledge after all earlier log messages have reached disk.
     Flush(std::sync::mpsc::Sender<()>),
@@ -211,7 +214,11 @@ fn apply_log_msg(
         };
         if !matches!(
             &msg,
-            LogMsg::Raw { .. } | LogMsg::MarkSync { .. } | LogMsg::SetLogMode { .. }
+            LogMsg::Raw { .. }
+                | LogMsg::MarkSync { .. }
+                | LogMsg::SetLogMode { .. }
+                | LogMsg::BeginBootCapture { .. }
+                | LogMsg::EndBootCapture { .. }
         ) && let Err(error) = writer.flush_rx_prefix()
         {
             tracing::warn!(%error, "Failed to flush the pending serial log prefix");
@@ -249,13 +256,27 @@ fn apply_log_msg(
                     Err(err) => LogOutcome::SyncAck(ack, Some(err)),
                 }
             }
-            LogMsg::SetBootReference(reference) => {
-                writer.set_boot_reference(Some(reference));
-                LogOutcome::Ok
-            }
-            LogMsg::SetLogMode { split, reference } => writer
-                .set_log_mode(split, reference)
+            LogMsg::SetLogMode {
+                enabled,
+                split,
+                reference,
+            } => writer
+                .set_log_mode(enabled, split, reference)
                 .map_or_else(LogOutcome::Failed, |()| LogOutcome::Ok),
+            LogMsg::BeginBootCapture { capture, ack } => {
+                let result = writer.begin_boot_capture(capture);
+                match result {
+                    Ok(()) => LogOutcome::SyncAck(ack, None),
+                    Err(err) => LogOutcome::SyncAck(ack, Some(err)),
+                }
+            }
+            LogMsg::EndBootCapture { ack } => {
+                let result = writer.end_boot_capture();
+                match result {
+                    Ok(()) => LogOutcome::SyncAck(ack, None),
+                    Err(err) => LogOutcome::SyncAck(ack, Some(err)),
+                }
+            }
             LogMsg::Flush(ack) => {
                 let _ = ack.send(());
                 LogOutcome::Ok

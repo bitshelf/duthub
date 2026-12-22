@@ -48,7 +48,10 @@ pub use alerts::{
 };
 pub use approval::{ApprovalError, ApprovalManager, ApprovalToken};
 pub use audit::{AuditEvent, AuditOutcome, AuditSink};
-pub use backend::{AdbDevice, ControlBackend, ControlTarget, DutId, ProcessResult, SerialPortInfo};
+pub use backend::{
+    AdbDevice, ControlBackend, ControlTarget, DutId, ProcessResult, SerialPortInfo, SerialPortKind,
+    SerialPortStatus,
+};
 pub use error::{DeviceError, DeviceResult};
 pub use heartbeat::{HeartbeatAlert, HeartbeatConfig, HeartbeatState, SysInfo};
 pub use ipc::{ChunkStyle, EventEnvelope, UiEvent};

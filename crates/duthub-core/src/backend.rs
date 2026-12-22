@@ -51,10 +51,76 @@ impl From<String> for DutId {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Physical attachment category of a discovered serial port.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SerialPortKind {
+    Usb,
+    Pci,
+    Bluetooth,
+    #[default]
+    Unknown,
+}
+
+impl SerialPortKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Usb => "usb",
+            Self::Pci => "pci",
+            Self::Bluetooth => "bluetooth",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Non-destructive availability status of a discovered serial port.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SerialPortStatus {
+    Free,
+    InUse,
+    #[default]
+    Unknown,
+}
+
+impl SerialPortStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Free => "free",
+            Self::InUse => "in_use",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SerialPortInfo {
     pub port: String,
+    #[serde(default)]
+    pub kind: SerialPortKind,
     pub description: Option<String>,
+    #[serde(default)]
+    pub manufacturer: Option<String>,
+    #[serde(default)]
+    pub product: Option<String>,
+    #[serde(default)]
+    pub serial_number: Option<String>,
+    #[serde(default)]
+    pub usb_vid: Option<u16>,
+    #[serde(default)]
+    pub usb_pid: Option<u16>,
+    #[serde(default)]
+    pub status: SerialPortStatus,
+}
+
+impl SerialPortInfo {
+    /// Format USB `vid:pid` in lowercase hex when both identifiers are known.
+    #[must_use]
+    pub fn vid_pid(&self) -> Option<String> {
+        Some(format!("{:04x}:{:04x}", self.usb_vid?, self.usb_pid?))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

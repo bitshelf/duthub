@@ -663,6 +663,10 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn has_open_session(&self, dut_id: &str) -> bool {
+        self.sessions.iter().any(|s| s.dut_id == dut_id)
+    }
+
     fn refresh_sessions_only(&mut self) {
         if let Ok(sessions) = self.core.session_list() {
             for s in &sessions {
@@ -681,12 +685,12 @@ impl Workbench {
         }
     }
 
-    fn refresh_sessions_and_ports(&mut self) {
+    pub(crate) fn refresh_sessions_and_ports(&mut self) {
         self.refresh_sessions_only();
         self.refresh_ports_only();
     }
 
-    fn refresh_screen_for(&mut self, dut_id: &str) {
+    pub(crate) fn refresh_screen_for(&mut self, dut_id: &str) {
         if let Ok(payload) = self.core.session_screen_full(dut_id) {
             let buf = self.terminals.entry(dut_id.to_owned()).or_default();
             if buf.line_ending.is_empty() {
@@ -1545,7 +1549,7 @@ impl Workbench {
         self.refresh_sessions_and_ports();
     }
 
-    fn open_session_for(&mut self, dut_id: &str) {
+    pub(crate) fn open_session_for(&mut self, dut_id: &str) {
         let dut = self.duts.iter().find(|d| d.id == dut_id).cloned();
         let demo = dut
             .as_ref()
@@ -1638,7 +1642,7 @@ impl Workbench {
     }
 
     /// Whether the selected DUT's relay binding differs from the saved config.
-    fn relay_binding_unsaved(&self, dut_id: &str) -> bool {
+    pub(crate) fn relay_binding_unsaved(&self, dut_id: &str) -> bool {
         let Some(selected) = self.selected_dut_view() else {
             return false;
         };
@@ -1846,69 +1850,23 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn randomize_dut_mcp_port(&mut self, dut_id: &str) {
-        if self
-            .settings
-            .agent_access
-            .listener_for_dut(dut_id)
-            .is_none()
-        {
-            let _ = self.core.mcp_export_config(Some(dut_id));
-            self.refresh_config();
-        }
-        let listener = self.settings.agent_access.listener_for_dut(dut_id).cloned();
-        let current_draft = self
-            .conn_input_value(In::DutMcpPort)
-            .trim()
-            .parse::<u16>()
-            .ok();
-        let ignore_id = listener.as_ref().map(|l| l.id.as_str());
-        let current_port = listener.as_ref().map(|l| l.port);
+    pub(crate) fn next_settings_with_regenerated_dut_mcp_port(
+        &self,
+        dut_id: &str,
+    ) -> Result<(SettingsFile, u16), &'static str> {
+        let Some(listener) = self.settings.agent_access.listener_for_dut(dut_id) else {
+            return Err("noAvailableMcpPort");
+        };
         let loopback_only =
             self.dut_mcp_loopback_only(dut_id) || !self.settings.agent_access.lan_access;
-        if let Some(port) =
-            self.pick_random_free_mcp_port(current_draft, current_port, ignore_id, loopback_only)
-        {
-            self.form.drafts.insert(In::DutMcpPort, port.to_string());
-            self.form.reset_field(In::DutMcpPort);
-        } else {
-            self.status_toast = Some(i18n::label("mcpRandomPortFailed").to_owned());
-        }
-    }
-
-    pub(crate) fn save_dut_mcp_port(&mut self, dut_id: &str) {
-        if self
-            .settings
-            .agent_access
-            .listener_for_dut(dut_id)
-            .is_none()
-        {
-            let _ = self.core.mcp_export_config(Some(dut_id));
-            self.refresh_config();
-        }
-        let Some(listener) = self.settings.agent_access.listener_for_dut(dut_id).cloned() else {
-            self.status_toast = Some(i18n::label("noAvailableMcpPort").to_owned());
-            return;
+        let Some(port) = self.pick_random_free_mcp_port(
+            None,
+            Some(listener.port),
+            Some(&listener.id),
+            loopback_only,
+        ) else {
+            return Err("mcpRandomPortFailed");
         };
-        let raw = self.conn_input_value(In::DutMcpPort);
-        let Ok(port @ 1..=u16::MAX) = raw.trim().parse::<u16>() else {
-            self.status_toast = Some(i18n::label("mcpListenerInvalidPort").to_owned());
-            return;
-        };
-        if port == listener.port {
-            self.form.drafts.remove(&In::DutMcpPort);
-            self.form.reset_field(In::DutMcpPort);
-            return;
-        }
-        if mcp_port_configured(&self.settings, &self.duts, port, Some(&listener.id))
-            || !self.mcp_port_is_free(
-                port,
-                self.dut_mcp_loopback_only(dut_id) || !self.settings.agent_access.lan_access,
-            )
-        {
-            self.status_toast = Some(i18n::label("mcpListenerPortInUse").to_owned());
-            return;
-        }
         let mut next = self.settings.clone();
         if let Some(target) = next
             .agent_access
@@ -1918,10 +1876,35 @@ impl Workbench {
         {
             target.port = port;
         }
-        self.persist_settings(next);
-        self.form.drafts.remove(&In::DutMcpPort);
-        self.form.reset_field(In::DutMcpPort);
-        self.status_toast = Some(i18n::label("mcpPortSavedRestart").to_owned());
+        Ok((next, port))
+    }
+
+    pub(crate) fn regenerate_dut_mcp_port(&mut self, dut_id: &str) {
+        if self
+            .settings
+            .agent_access
+            .listener_for_dut(dut_id)
+            .is_none()
+        {
+            let _ = self.core.mcp_export_config(Some(dut_id));
+            self.refresh_config();
+        }
+        match self.next_settings_with_regenerated_dut_mcp_port(dut_id) {
+            Err(key) => {
+                self.status_toast = Some(i18n::label(key).to_owned());
+            }
+            Ok((next, port)) => {
+                self.persist_settings(next);
+                if self
+                    .settings
+                    .agent_access
+                    .listener_for_dut(dut_id)
+                    .is_some_and(|l| l.port == port)
+                {
+                    self.status_toast = Some(i18n::label("mcpPortSavedRestart").to_owned());
+                }
+            }
+        }
     }
 
     pub(crate) fn regenerate_dut_mcp_token(&mut self, dut_id: &str) {
@@ -4069,6 +4052,29 @@ impl Render for Workbench {
 
         if creating {
             let width = (window.viewport_size().width - px(36.)).clamp(px(240.), px(690.));
+            let header_title = if let Some(dut) = self.selected_dut_view().cloned() {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .mr(px(8.))
+                    .child(self.conn_text_field(
+                        crate::inputs::In::DutName,
+                        &dut.name,
+                        i18n::label("dutName"),
+                        false,
+                        p,
+                        window,
+                        cx,
+                    ))
+                    .into_any_element()
+            } else {
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text)
+                    .child(i18n::label("createConnection"))
+                    .into_any_element()
+            };
             let create_panel = render_connection(self, p, window, cx, true);
             split = split.child(
                 div().flex_1().flex().justify_center().py(px(14.)).child(
@@ -4092,13 +4098,7 @@ impl Render for Workbench {
                                 .py(px(12.))
                                 .border_b_1()
                                 .border_color(p.line)
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text)
-                                        .child(i18n::label("createConnection")),
-                                )
+                                .child(header_title)
                                 .child(
                                     crate::components::icon_btn("conn-close-create", "x", p)
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -4113,6 +4113,29 @@ impl Render for Workbench {
                 ),
             );
         } else if self.conn.open {
+            let header_title = if let Some(dut) = self.selected_dut_view().cloned() {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .mr(px(8.))
+                    .child(self.conn_text_field(
+                        crate::inputs::In::DutName,
+                        &dut.name,
+                        i18n::label("dutName"),
+                        false,
+                        p,
+                        window,
+                        cx,
+                    ))
+                    .into_any_element()
+            } else {
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text)
+                    .child(i18n::label("connectionTitle"))
+                    .into_any_element()
+            };
             let conn_panel = render_connection(self, p, window, cx, scoped);
             split = split.child(
                 div()
@@ -4135,13 +4158,7 @@ impl Render for Workbench {
                             .py(px(10.))
                             .border_b_1()
                             .border_color(p.line)
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text)
-                                    .child(i18n::label("connectionTitle")),
-                            )
+                            .child(header_title)
                             .child(
                                 crate::components::icon_btn("conn-dock-close", "x", p).on_click(
                                     cx.listener(|this, _, _, cx| {
@@ -4326,6 +4343,7 @@ mod tests {
                 port: "COM1".into(),
                 baud: 115_200,
                 format: "8N1".into(),
+                disable_log_persistence: false,
                 reference_log: None,
                 reference_similarity: None,
                 split_logs: false,

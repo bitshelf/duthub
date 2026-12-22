@@ -1097,7 +1097,7 @@ async fn mcp_board_control_reset_loader_and_manual_takeover() {
     .unwrap();
 
     // 1) `dut_status` exposes the configured `reset` channel, key/capture descriptions,
-    //    and recommends `serial_exec` with `triggerReset` since `download` is unbound.
+    //    and recommends `serial_exec` with `reboot: "reset"` since `download` is unbound.
     let status = call_json(
         &readonly_client,
         "dut_status",
@@ -1148,7 +1148,7 @@ async fn mcp_board_control_reset_loader_and_manual_takeover() {
     .expect_err("read-only token cannot write serial");
     assert!(err.contains("UNAUTHORIZED"), "{err}");
 
-    // 3) Authorized token runs `serial_exec` with `triggerReset` + U-Boot intercept
+    // 3) Authorized token runs `serial_exec` with `reboot: "reset"` + U-Boot intercept
     //    + `thenSend` + `markLabel` to enter Loader cleanly in one atomic call.
     let control_client = serve_client(
         ClientConfig::default(),
@@ -1169,7 +1169,7 @@ async fn mcp_board_control_reset_loader_and_manual_takeover() {
         "serial_exec",
         json!({
             "dutId": TEST_DUT_ID,
-            "triggerReset": true,
+            "reboot": "reset",
             "waitFor": "Hit any key to stop autoboot",
             "send": "\r",
             "thenSend": "rockusb 0 mmc 0\r",
@@ -1491,7 +1491,7 @@ async fn serial_exec_repeats_keys_through_a_reset_until_the_prompt_appears() {
         "serial_exec",
         json!({
             "dutId": TEST_DUT_ID,
-            "triggerReset": true,
+            "reboot": "reset",
             "keys": ["ctrl+c"],
             "waitFor": "Hit any key to stop autoboot",
             "thenSend": "rockusb 0 mmc 0\r",
@@ -1806,7 +1806,7 @@ async fn serial_exec_reboot_triggers_drive_their_channel_and_need_their_grant() 
         "the mark still lands in the log: {res}"
     );
 
-    // Contradictory triggers are rejected before anything is driven.
+    // Legacy `triggerReset` field is rejected by deny_unknown_fields.
     state.control_log.lock().unwrap().clear();
     let err = call_json(
         &client,
@@ -1814,8 +1814,8 @@ async fn serial_exec_reboot_triggers_drive_their_channel_and_need_their_grant() 
         json!({"dutId": TEST_DUT_ID, "reboot": "powerCycle", "triggerReset": true}),
     )
     .await
-    .expect_err("triggerReset cannot name another trigger");
-    assert!(err.contains("INVALID_REBOOT"), "{err}");
+    .expect_err("legacy triggerReset must be rejected");
+    assert!(err.contains("unknown field"), "{err}");
 
     // Each hardware trigger needs the grant of the channel it drives; the
     // console command needs only the serial grant.

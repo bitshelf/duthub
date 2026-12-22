@@ -32,9 +32,10 @@ use duthub_mcp::state::{
 use duthub_mcp::transport::http_router_on_dut;
 
 /// Streamlined Plan tools (aligned with `server::PLAN_TOOL_NAMES`).
-const PLAN_TOOLS: [&str; 13] = [
+const PLAN_TOOLS: [&str; 14] = [
     "dut_list",
     "dut_status",
+    "list_com_ports",
     "serial_read",
     "log_segments",
     "log_segment_read",

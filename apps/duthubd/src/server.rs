@@ -471,18 +471,34 @@ async fn dispatch_request(
             Ok(json!({ "stopping": true }))
         }
         Method::PortsList => {
-            let ports: Vec<PortInfoDto> = core
-                .device()
-                .list_ports()
-                .into_iter()
-                .map(|p| PortInfoDto {
-                    port_name: p.port,
-                    description: p.description,
-                    usb_vid: None,
-                    usb_pid: None,
-                    serial_number: None,
-                })
-                .collect();
+            let probe_status = params
+                .get("probeStatus")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let core = core.clone();
+            let ports: Vec<PortInfoDto> = tokio::task::spawn_blocking(move || {
+                core.device()
+                    .list_ports_with_status(probe_status)
+                    .into_iter()
+                    .map(|p| {
+                        let vid_pid = p.vid_pid();
+                        PortInfoDto {
+                            port_name: p.port,
+                            kind: Some(p.kind.as_str().to_owned()),
+                            description: p.description,
+                            manufacturer: p.manufacturer,
+                            product: p.product,
+                            usb_vid: p.usb_vid,
+                            usb_pid: p.usb_pid,
+                            vid_pid,
+                            serial_number: p.serial_number,
+                            status: Some(p.status.as_str().to_owned()),
+                        }
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?;
             Ok(json!({ "ports": ports }))
         }
         Method::SessionList => {
@@ -537,7 +553,10 @@ async fn dispatch_request(
             } else {
                 SessionKind::Real
             };
-            let split = dut.as_ref().is_some_and(|d| d.serial.split_logs);
+            let persist_enabled = dut
+                .as_ref()
+                .is_none_or(|d| !d.serial.disable_log_persistence);
+            let split = persist_enabled && dut.as_ref().is_some_and(|d| d.serial.split_logs);
             let reference = dut.as_ref().and_then(|d| {
                 split
                     .then(|| boot_learning::boot_reference_path(core.artifact_root(), d))
@@ -555,6 +574,7 @@ async fn dispatch_request(
                         baud,
                         kind,
                         SerialLogOptions {
+                            enabled: persist_enabled,
                             split,
                             reference: reference.as_deref(),
                         },
@@ -805,7 +825,12 @@ async fn dispatch_request(
                     .ok_or_else(|| IpcError::invalid_params("missing 'duts'"))?,
             )
             .map_err(|e| IpcError::invalid_params(format!("invalid duts: {e}")))?;
-            let (revisions, conflicts) = core.commit_duts(duts, base).map_err(map_config_err)?;
+            let core = core.clone();
+            let (revisions, conflicts) =
+                tokio::task::spawn_blocking(move || core.commit_duts(duts, base))
+                    .await
+                    .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+                    .map_err(map_config_err)?;
             Ok(json!({ "revisions": revisions, "conflicts": conflicts }))
         }
         Method::ConfigUpsertDut => {
@@ -817,7 +842,12 @@ async fn dispatch_request(
                     .ok_or_else(|| IpcError::invalid_params("missing 'dut'"))?,
             )
             .map_err(|e| IpcError::invalid_params(format!("invalid dut: {e}")))?;
-            let (revisions, conflicts) = core.upsert_dut(dut, base).map_err(map_config_err)?;
+            let core = core.clone();
+            let (revisions, conflicts) =
+                tokio::task::spawn_blocking(move || core.upsert_dut(dut, base))
+                    .await
+                    .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+                    .map_err(map_config_err)?;
             Ok(json!({ "revisions": revisions, "conflicts": conflicts }))
         }
         Method::ConfigRemoveDut => {

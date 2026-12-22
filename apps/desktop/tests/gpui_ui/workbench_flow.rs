@@ -110,19 +110,8 @@ fn new_connection_split_logs_toggle_reveals_boot_reference_fields(cx: &mut TestA
 
     cx.update_window(harness.window.into(), |_, window, cx| {
         window.click("tb-plus", cx);
-        for _ in 0..8 {
-            if window.find("opt-split-serial-logs").visible() {
-                break;
-            }
-            window.scroll(
-                "serialBinding",
-                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
-                    gpui_kit::px(0.),
-                    gpui_kit::px(-250.),
-                )),
-                cx,
-            );
-        }
+        assert!(window.find("dut-name").visible());
+        assert!(window.find("opt-disable-serial-log-disk").visible());
         assert!(window.find("opt-split-serial-logs").visible());
         assert!(window.try_find("boot-reference").is_none());
 
@@ -147,6 +136,16 @@ fn new_connection_split_logs_toggle_reveals_boot_reference_fields(cx: &mut TestA
         }
         assert!(window.find("boot-reference").visible());
         assert!(window.find("boot-similarity").visible());
+
+        // Enabling "do not save logs to disk" hides and disables boot log splitting controls.
+        window.click("opt-disable-serial-log-disk", cx);
     })
-    .expect("verify boot reference and similarity inputs appear");
+    .expect("verify boot reference and similarity inputs appear and disable on no-disk");
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("boot-reference").is_none());
+        assert!(window.try_find("boot-similarity").is_none());
+    })
+    .expect("verify boot reference controls collapse when disk logging is disabled");
 }

@@ -23,13 +23,23 @@ pub struct SessionSummaryDto {
 pub struct PortInfoDto {
     pub port_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manufacturer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usb_vid: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usb_pid: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vid_pid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
 }
 
 /// Host metadata advertised by `duthubd` in `hello` and `daemon.status`.

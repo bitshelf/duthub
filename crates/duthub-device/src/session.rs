@@ -149,6 +149,17 @@ impl Registry {
             .remove(&(host.to_string(), port.to_string()));
     }
 
+    #[must_use]
+    pub fn is_port_locked(&self, port: &str) -> bool {
+        self.locked_ports.iter().any(|(_, locked)| {
+            if cfg!(windows) {
+                locked.eq_ignore_ascii_case(port)
+            } else {
+                locked == port
+            }
+        })
+    }
+
     /// Complete teardown only for the matching actor generation.
     pub(crate) fn finish(&mut self, dut_id: &str, actor: tokio::task::Id) -> Option<bool> {
         if self.closing.get(dut_id) == Some(&actor) {

@@ -193,6 +193,85 @@ impl RelayHoldGate {
     }
 }
 
+/// Which relay role drives a boot-learning hold/release cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BootHoldKind {
+    Power,
+    Reset,
+}
+
+impl BootHoldKind {
+    fn action_name(self) -> &'static str {
+        match self {
+            Self::Power => "control.power",
+            Self::Reset => "control.reset",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Power => "power",
+            Self::Reset => "reset",
+        }
+    }
+}
+
+/// RAII guard holding a DUT's `power` or `reset` relay asserted for one boot-learning cycle.
+///
+/// Dropping this guard without calling [`Self::release`] unconditionally releases the relay
+/// (with one retry) and frees the control lease and relay gate.
+pub(crate) struct BootHoldGuard<'a> {
+    service: &'a ControlService,
+    backend: Arc<dyn ControlBackend>,
+    dut_id: String,
+    kind: BootHoldKind,
+    target: ControlTarget,
+    release_on: bool,
+    admission: ControlAdmission,
+    _relay_write: RelayReadGuard<'a>,
+    released: bool,
+}
+
+impl BootHoldGuard<'_> {
+    pub(crate) fn kind(&self) -> BootHoldKind {
+        self.kind
+    }
+
+    /// Release the held relay, audit the outcome, and free the lease and gate.
+    pub(crate) fn release(mut self) -> Result<(), ControlEntryError> {
+        self.released = true;
+        self.release_inner()
+    }
+
+    fn release_inner(&mut self) -> Result<(), ControlEntryError> {
+        let backend = self.backend.clone();
+        let target = self.target.clone();
+        let release_on = self.release_on;
+        let outcome = self.service.runtime.block_on(async move {
+            match backend.power(&target, release_on).await {
+                Ok(()) => Ok(()),
+                Err(_) => backend.power(&target, release_on).await,
+            }
+        });
+        self.service.finish_control(
+            &self.dut_id,
+            &self.admission,
+            self.kind.action_name(),
+            outcome.is_ok(),
+        );
+        outcome.map_err(ControlEntryError::from)
+    }
+}
+
+impl Drop for BootHoldGuard<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            self.released = true;
+            let _ = self.release_inner();
+        }
+    }
+}
+
 struct HoldLeaseGuard<'a> {
     service: &'a ControlService,
     dut_id: &'a str,
@@ -457,24 +536,81 @@ impl ControlService {
         self.execute_by_id_as(dut_id, action, approval_token, &WriteIdentity::gui())
     }
 
-    pub(crate) fn execute_confirmed_power(
+    /// Press and hold `power` (preferred) or `reset` for one boot-learning cycle.
+    ///
+    /// On `UsbSerial` relays, holding sends `OP_ON` (`true`) and releasing sends `OP_OFF` (`false`).
+    /// On `SnmpPdu` outlets, holding cuts power (`false`) and releasing restores power (`true`).
+    /// Unlike [`Self::execute`], this deliberately skips `[mark]` boundary lines so the new
+    /// cycle capture file starts cleanly with the target's boot output.
+    pub(crate) fn acquire_boot_hold(
         &self,
         dut_id: &str,
-        on: bool,
-    ) -> Result<(), ControlEntryError> {
-        let action = ControlAction::Power { on };
-        let approval = self
+    ) -> Result<BootHoldGuard<'_>, ControlEntryError> {
+        let dut = duthub_core::util::lock_unpoisoned(&self.dut_configs)
+            .get(dut_id)
+            .cloned()
+            .ok_or(DeviceError::NotFound)?;
+        let (kind, target) =
+            if let Ok(power_target) = resolve_target(&dut, &ControlAction::Power { on: true }) {
+                (BootHoldKind::Power, power_target)
+            } else if let Ok(reset_target) = resolve_target(&dut, &ControlAction::Reset) {
+                (BootHoldKind::Reset, reset_target)
+            } else {
+                return Err(DeviceError::Invalid(
+                    "Power or reset control is required for boot learning".into(),
+                )
+                .into());
+            };
+        let (hold_on, release_on) = match &dut.relay {
+            RelayConfig::SnmpPdu { .. } => (false, true),
+            _ => (true, false),
+        };
+        let backend = self
+            .backend
+            .clone()
+            .ok_or(ControlEntryError::Device(DeviceError::Unsupported))?;
+        let relay_write = self.relay_gate.try_read()?;
+        let admission = self
+            .admit_control(&dut.id, &WriteIdentity::gui())
+            .map_err(ControlEntryError::from)?;
+        let action_name = kind.action_name();
+        let args_json = match kind {
+            BootHoldKind::Power => serde_json::json!({ "on": hold_on }).to_string(),
+            BootHoldKind::Reset => "{}".to_owned(),
+        };
+        let approval = self.approval.issue(&dut.id, action_name, &args_json);
+        if let Err(err) = self
             .approval
-            .issue(dut_id, action.name(), &action.args_json());
-        self.execute_by_id(dut_id, action, &approval.token)
-    }
-
-    pub(crate) fn execute_confirmed_reset(&self, dut_id: &str) -> Result<(), ControlEntryError> {
-        let action = ControlAction::Reset;
-        let approval = self
-            .approval
-            .issue(dut_id, action.name(), &action.args_json());
-        self.execute_by_id(dut_id, action, &approval.token)
+            .validate(&approval.token, &dut.id, action_name, &args_json)
+        {
+            self.finish_control(&dut.id, &admission, action_name, false);
+            return Err(ControlEntryError::Approval(err));
+        }
+        let hold_backend = backend.clone();
+        let hold_target = target.clone();
+        if let Err(err) = self
+            .runtime
+            .block_on(async move { hold_backend.power(&hold_target, hold_on).await })
+        {
+            let release_backend = backend.clone();
+            let release_target = target.clone();
+            let _ = self
+                .runtime
+                .block_on(async move { release_backend.power(&release_target, release_on).await });
+            self.finish_control(&dut.id, &admission, action_name, false);
+            return Err(ControlEntryError::from(err));
+        }
+        Ok(BootHoldGuard {
+            service: self,
+            backend,
+            dut_id: dut.id,
+            kind,
+            target,
+            release_on,
+            admission,
+            _relay_write: relay_write,
+            released: false,
+        })
     }
 
     pub fn power_configured(&self, dut_id: &str) -> bool {
@@ -1217,6 +1353,7 @@ mod tests {
                 port: "COM3".into(),
                 baud: 115_200,
                 format: "8N1".into(),
+                disable_log_persistence: false,
                 reference_log: None,
                 reference_similarity: None,
                 split_logs: false,
@@ -2028,6 +2165,115 @@ mod tests {
         assert_eq!(
             lease.status(&dut.id).phase,
             duthub_core::lease::LeasePhase::Free
+        );
+    }
+
+    #[test]
+    fn acquire_boot_hold_prefers_power_falls_back_to_reset_and_rejects_neither() {
+        let backend = MockBackend::new();
+        let (svc, _) = service(Some(backend.clone()));
+        let lease = Arc::new(ControlLeaseManager::new(None));
+        let svc = svc.with_lease_authority(lease.clone());
+
+        // 1) Both power and reset configured: prefers power.
+        let mut both = dut_with_relay("dut-both");
+        if let RelayConfig::UsbSerial {
+            ref mut channels, ..
+        } = both.relay
+        {
+            channels.power = Some(4);
+            channels.reset = Some(2);
+        }
+        svc.register_dut(both);
+        let guard = svc.acquire_boot_hold("dut-both").unwrap();
+        assert_eq!(guard.kind(), BootHoldKind::Power);
+        assert_eq!(
+            *backend.calls.lock().unwrap(),
+            ["power addr=COM7 driver=CH340 ch=4 on=true"]
+        );
+        assert_eq!(
+            lease.status("dut-both").phase,
+            duthub_core::lease::LeasePhase::Held
+        );
+        guard.release().unwrap();
+        assert_eq!(
+            *backend.calls.lock().unwrap(),
+            [
+                "power addr=COM7 driver=CH340 ch=4 on=true",
+                "power addr=COM7 driver=CH340 ch=4 on=false",
+            ]
+        );
+        assert_eq!(
+            lease.status("dut-both").phase,
+            duthub_core::lease::LeasePhase::Free
+        );
+
+        // 2) Reset only: falls back to reset and releases on Drop without explicit release().
+        backend.calls.lock().unwrap().clear();
+        let mut reset_only = dut_with_relay("dut-reset");
+        if let RelayConfig::UsbSerial {
+            ref mut channels, ..
+        } = reset_only.relay
+        {
+            channels.power = None;
+            channels.reset = Some(3);
+        }
+        svc.register_dut(reset_only);
+        {
+            let guard = svc.acquire_boot_hold("dut-reset").unwrap();
+            assert_eq!(guard.kind(), BootHoldKind::Reset);
+            assert_eq!(
+                *backend.calls.lock().unwrap(),
+                ["power addr=COM7 driver=CH340 ch=3 on=true"]
+            );
+        }
+        assert_eq!(
+            *backend.calls.lock().unwrap(),
+            [
+                "power addr=COM7 driver=CH340 ch=3 on=true",
+                "power addr=COM7 driver=CH340 ch=3 on=false",
+            ]
+        );
+        assert_eq!(
+            lease.status("dut-reset").phase,
+            duthub_core::lease::LeasePhase::Free
+        );
+
+        // 3) Neither power nor reset configured: rejects immediately without hardware calls.
+        backend.calls.lock().unwrap().clear();
+        let mut neither = dut_with_relay("dut-neither");
+        if let RelayConfig::UsbSerial {
+            ref mut channels, ..
+        } = neither.relay
+        {
+            channels.power = None;
+            channels.reset = None;
+        }
+        svc.register_dut(neither);
+        let err = svc.acquire_boot_hold("dut-neither").err().unwrap();
+        assert!(err.to_string().contains("Power or reset"), "{err}");
+        assert!(backend.calls.lock().unwrap().is_empty());
+
+        // 4) SNMP PDU uses inverted outlet polarity (hold OFF, release ON).
+        backend.calls.lock().unwrap().clear();
+        let mut snmp = dut_with_relay("dut-snmp");
+        snmp.relay = RelayConfig::SnmpPdu {
+            snmp: SnmpConfig {
+                address: "192.0.2.10".into(),
+                ..SnmpConfig::default()
+            },
+            outlets: PduOutlets { power: 5 },
+        };
+        svc.register_dut(snmp);
+        let guard = svc.acquire_boot_hold("dut-snmp").unwrap();
+        assert_eq!(guard.kind(), BootHoldKind::Power);
+        guard.release().unwrap();
+        assert_eq!(
+            *backend.calls.lock().unwrap(),
+            [
+                "power addr=192.0.2.10 driver=snmp-pdu ch=5 on=false",
+                "power addr=192.0.2.10 driver=snmp-pdu ch=5 on=true",
+            ]
         );
     }
 }

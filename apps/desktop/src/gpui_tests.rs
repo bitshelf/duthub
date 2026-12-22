@@ -41,6 +41,7 @@ fn sample_dut(id: &str, name: &str) -> DutConfig {
             port: "DEMO".to_owned(),
             baud: 115_200,
             format: "8N1".to_owned(),
+            disable_log_persistence: false,
             reference_log: None,
             reference_similarity: None,
             split_logs: false,
@@ -621,7 +622,6 @@ fn connection_boot_learning_panel_reflects_pending_state_and_never_blocks_ui(
             .entry("dut-a".to_owned())
             .or_default()
             .extend([
-                "serialBinding",
                 "mcpServiceTitle",
                 "usbDebug",
                 "relay",
@@ -635,6 +635,9 @@ fn connection_boot_learning_panel_reflects_pending_state_and_never_blocks_ui(
 
     cx.update_window(harness.window.into(), |_, window, cx| {
         window.render_frame(cx);
+        // Header exposes editable DUT name outside the serial panel.
+        assert!(window.find("dut-name").visible());
+        assert!(window.find("opt-disable-serial-log-disk").visible());
         if !window.find("boot-learning-start").visible() {
             window.scroll(
                 "serialBinding",
@@ -645,13 +648,22 @@ fn connection_boot_learning_panel_reflects_pending_state_and_never_blocks_ui(
         let btn = window.find("boot-learning-start");
         assert!(btn.visible());
         assert_eq!(btn.label(), Some(crate::i18n::label("bootLearningStart")));
-        // Offline button is disabled and must not open the confirmation dialog.
+        // Without power/reset relay or live session, button is disabled and must not open dialog.
         window.click("boot-learning-start", cx);
         assert!(!window.has_active_dialog(cx));
     })
     .expect("render split-log boot learning controls");
 
     harness.workbench.update(cx, |wb, cx| {
+        if let Some(dut) = wb.duts.iter_mut().find(|d| d.id == "dut-a") {
+            dut.relay = RelayConfig::UsbBoard {
+                board_id: "board-1".to_owned(),
+                channels: duthub_core::model::RelayChannels {
+                    power: Some(4),
+                    ..duthub_core::model::RelayChannels::default()
+                },
+            };
+        }
         wb.form.pending_boot_learn = Some("dut-a".to_owned());
         cx.notify();
     });
@@ -738,6 +750,134 @@ fn terminal_shows_inspection_banner_and_alert_dialog_exposes_recover_button(
         assert!(window.find("alert-ack").visible());
     })
     .expect("verify inspection alert dialog exposes recover button and omits mute");
+}
+
+#[gpui_kit::test]
+fn connection_mcp_panel_hides_port_endpoint_and_token_rows_and_regenerates_port(
+    cx: &mut TestAppContext,
+) {
+    let harness = open_test_workbench(cx);
+
+    harness.workbench.update(cx, |wb, cx| {
+        wb.duts = vec![sample_dut("dut-a", "Board Alpha")];
+        wb.selected_dut_id = Some("dut-a".to_owned());
+        wb.settings
+            .agent_access
+            .listeners
+            .push(duthub_core::agent_access::AgentListener {
+                id: "listener-dut-a".to_owned(),
+                port: 8799,
+                dut_id: Some("dut-a".to_owned()),
+            });
+        wb.conn.dut_mcp_export_cache.insert(
+            "dut-a".to_owned(),
+            duthub_proto::dto::ExportedClientConfigDto {
+                server_name: "duthub-dut-a".to_owned(),
+                url: "http://127.0.0.1:8799/mcp".to_owned(),
+                config_json: "{}".to_owned(),
+                token: "dth-test-token-value".to_owned(),
+            },
+        );
+        wb.conn
+            .collapsed_panels
+            .entry("dut-a".to_owned())
+            .or_default()
+            .insert("serialBinding");
+        wb.toggle_connection_dock(cx);
+        cx.notify();
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        for removed in [
+            "dut-mcp-port",
+            "dut-mcp-random-port",
+            "dut-mcp-save-port",
+            "dut-mcp-copy-endpoint",
+            "dut-mcp-copy-token",
+        ] {
+            assert!(
+                window.try_find(removed).is_none(),
+                "expected {removed} to be hidden"
+            );
+        }
+        assert!(window.find("dut-mcp-loopback-toggle").visible());
+        let regen_port_btn = window.find("dut-mcp-regen-port");
+        assert!(regen_port_btn.visible());
+        assert_eq!(regen_port_btn.label(), Some(crate::i18n::label("mcpPort")));
+        assert!(window.find("dut-mcp-regen-token").visible());
+        assert!(window.find("dut-mcp-config-toggle").visible());
+
+        window.click("dut-mcp-config-toggle", cx);
+    })
+    .expect("verify simplified MCP panel controls and open .mcp.json");
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("dut-mcp-config").visible());
+    })
+    .expect("verify .mcp.json config block expands");
+
+    harness.workbench.update(cx, |wb, cx| {
+        let (next, new_port) = wb
+            .next_settings_with_regenerated_dut_mcp_port("dut-a")
+            .expect("pick a free replacement MCP port");
+        assert_ne!(new_port, 8799);
+        assert_eq!(
+            next.agent_access
+                .listener_for_dut("dut-a")
+                .map(|listener| listener.port),
+            Some(new_port)
+        );
+        wb.settings = next;
+        cx.notify();
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("dut-mcp-config").visible());
+    })
+    .expect("verify .mcp.json config block stays visible after port update");
+}
+
+#[gpui_kit::test]
+fn connection_header_dut_name_stays_visible_when_serial_collapsed_and_edits_name(
+    cx: &mut TestAppContext,
+) {
+    let harness = open_test_workbench(cx);
+
+    harness.workbench.update(cx, |wb, cx| {
+        wb.duts = vec![sample_dut("dut-a", "Board Alpha")];
+        wb.selected_dut_id = Some("dut-a".to_owned());
+        wb.conn
+            .collapsed_panels
+            .entry("dut-a".to_owned())
+            .or_default()
+            .insert("serialBinding");
+        wb.toggle_connection_dock(cx);
+        cx.notify();
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // Header DUT name input stays visible even when serialBinding is collapsed.
+        assert!(window.find("dut-name").visible());
+
+        window.click("dut-name", cx);
+        window.render_frame(cx);
+        window.press("ctrl-a", cx);
+        window.input("YR3588-Renamed", cx);
+        window.render_frame(cx);
+    })
+    .expect("edit dut-name in connection header");
+
+    harness.workbench.update(cx, |wb, _cx| {
+        let draft = wb.selected_dut_view().expect("selected dut draft");
+        assert_eq!(draft.name, "YR3588-Renamed");
+        assert!(wb.conn.dirty);
+        // Saved DUT list remains untouched until the user explicitly saves.
+        assert_eq!(wb.duts[0].name, "Board Alpha");
+    });
 }
 
 #[gpui_kit::test]

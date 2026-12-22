@@ -459,6 +459,13 @@ pub trait McpState: Send + Sync + 'static {
     fn discover_adb_devices(&self) -> Result<Vec<AdbDeviceDto>, String> {
         Ok(self.adb_list())
     }
+    /// Enumerate serial/COM ports on the host, optionally probing availability non-destructively.
+    fn discover_com_ports(
+        &self,
+        _probe_status: bool,
+    ) -> Result<Vec<duthub_core::SerialPortInfo>, String> {
+        Ok(Vec::new())
+    }
     fn supports_adb_shell(&self) -> bool {
         false
     }

@@ -14,6 +14,7 @@ Migrated from the legacy `docs/` Markdown files and verified against HEAD source
 | `004` | [`004-security-sandbox/`](./004-security-sandbox/spec.md) | `docs/SECURITY.md` | Zero-TCP daemon IPC, named pipe/UDS auth, SSH TOFU & `zeroize` secrets, MCP Bearer/grants/leases/manual takeover, `#![forbid(unsafe_code)]`, `mxc-sdk` OS sandboxing |
 | `005` | [`005-flash-preflight-inspection-recovery/`](./005-flash-preflight-inspection-recovery/spec.md) | Bug feedback RCA | `flash_update` RockUSB preflight, non-destructive failure classification, real-time `lease_changed` + `AlertCode::NeedsInspection`, UI/TUI/CLI recovery, non-silent serial write denials |
 | `006` | [`006-libghostty-vt-engine/`](./006-libghostty-vt-engine/spec.md) | VT engine migration | Replace `alacritty_terminal` with `libghostty-vt` (`ghostty-vt = "=0.9.0+ghostty-vt.1.0.1"`) behind `TerminalEmulator` & `VtActor`, security hardening, and Zig `0.17.0` bootstrap |
+| `007` | [`007-serial-log-boot-learn-mcp/`](./007-serial-log-boot-learn-mcp/spec.md) | Serial/MCP overhaul | Per-DUT `disableLogPersistence`, inline header DUT name & consolidated Serial panel, boot-learning nested-runtime fix & KMP/ANSI matching, read-only `list_com_ports`, and prompt-aware `serial_exec` |
 
 ## Governance & Tooling Roles
 

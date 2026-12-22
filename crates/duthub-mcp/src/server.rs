@@ -222,8 +222,7 @@ pub struct AdbExecArgs {
     pub notify_on_blocked: Option<bool>,
 }
 
-/// How `serial_exec` restarts the board before repeating `keys`. The
-/// shorthand `triggerReset: true` maps to `Reset`. The `download`
+/// How `serial_exec` restarts the board before repeating `keys`. The `download`
 /// trigger drives the configured `download` relay channel through a reset or
 /// power-cycle while `keys` covers boards whose boot loader wants a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
@@ -267,12 +266,20 @@ impl RebootTrigger {
     #[must_use]
     fn notice_action(self) -> &'static str {
         match self {
-            RebootTrigger::Reset => "serial_exec(triggerReset)",
+            RebootTrigger::Reset => "serial_exec(reboot:reset)",
             RebootTrigger::Soft => "serial_exec(reboot:soft)",
             RebootTrigger::PowerCycle => "serial_exec(reboot:powerCycle)",
             RebootTrigger::Download => "serial_exec(reboot:download)",
         }
     }
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ListComPortsArgs {
+    /// Run a non-destructive open test on ports not currently held by `duthub` (default `true`).
+    #[serde(default)]
+    pub probe_status: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -282,19 +289,32 @@ pub struct SerialExecArgs {
     /// Plain text/command to send immediately when `waitFor` is not used.
     #[serde(default)]
     pub text: Option<String>,
+    /// Sequential commands executed one by one in prompt-aware mode under a single lease (1..=32).
+    #[serde(default)]
+    pub commands: Option<Vec<String>>,
+    /// Send `text` verbatim without appending a line ending (for control chars or sub-prompt replies).
+    #[serde(default)]
+    pub raw: bool,
+    /// Send a bare CR (`\r`) before waiting to elicit a prompt/banner on an idle serial console.
+    #[serde(default)]
+    pub wake: bool,
+    /// Wait until the tail line matches `promptRegex` (or the default CLI/U-Boot/switch prompt regex).
+    #[serde(default)]
+    pub wait_for_prompt: bool,
+    /// Optional custom bounded regex overriding default tail-line prompt detection (implies `waitForPrompt: true`).
+    #[serde(default)]
+    pub prompt_regex: Option<String>,
+    /// Auto-advance `--More--` pagers with a space in prompt-aware mode (default `true`, capped at 64 pages).
+    #[serde(default)]
+    pub auto_page: Option<bool>,
     /// Validated logical terminal keys to send as raw control bytes (e.g. `["ctrl+c"]`, `["esc"]`, `["up", "enter"]`).
-    /// Combined with `reboot` (or `triggerReset`) they are sent the moment the
+    /// Combined with `reboot` they are sent the moment the
     /// reboot is triggered and then repeated every 100 ms until `waitFor`
     /// matches or `keysRepeatMs` elapses, so a zero-second autoboot window is
     /// still caught.
     #[serde(default)]
     pub keys: Option<Vec<String>>,
-    /// Bookmark serial cursor before triggering relay `reset` so boot prompts are never missed.
-    /// Shorthand for `reboot: "reset"`.
-    #[serde(default)]
-    pub trigger_reset: bool,
-    /// How the board is restarted before `keys` are repeated (default `reset`
-    /// when `triggerReset` is set, otherwise none):
+    /// How the board is restarted before `keys` are repeated:
     /// `soft` sends `rebootCommand` over the serial console (needs a shell),
     /// `reset` pulses the relay reset channel, `powerCycle` cycles the power
     /// relay for `offMs`, `download` holds the download boot-strap relay
@@ -535,6 +555,17 @@ type WriteReceiptKey = (String, String, String);
 struct WriteReceipt {
     text_digest: [u8; 32],
     accepted_at: Instant,
+}
+
+struct PromptPollOutcome {
+    output: String,
+    matched_prompt: Option<String>,
+    sub_prompt: Option<String>,
+    matched_by: &'static str,
+    timed_out: bool,
+    truncated: bool,
+    bytes_observed: usize,
+    pages_advanced: u32,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2668,7 +2699,7 @@ impl McpServerCore {
         ) {
             (true, _, _, _) => "hardware_download_relay",
             (false, true, _, _) => "adb_exec_reboot_loader_or_serial_exec",
-            (false, false, true, true) => "serial_exec_with_trigger_reset_or_reboot_loader",
+            (false, false, true, true) => "serial_exec_reboot_reset_or_reboot_loader",
             (false, false, true, false) => "serial_exec_reboot_loader",
             (false, false, false, _) => "unavailable",
         };
@@ -3645,6 +3676,126 @@ impl McpServerCore {
             .serial_write(&args.dut_id, &args.text, identity)
             .map_err(|e| state_err(&e))?;
         Ok(Json(serde_json::json!({ "ok": true, "status": "queued" })))
+    }
+
+    #[tool(
+        name = "list_com_ports",
+        description = "Read-only discovery of serial/COM ports with USB metadata (vid:pid, manufacturer, product, serialNumber), non-destructive availability status (free/in_use/unknown), and DUT binding/session state. DUT-scoped credentials see only ports bound to readable DUTs.",
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn list_com_ports(
+        &self,
+        Parameters(args): Parameters<ListComPortsArgs>,
+        principal: CurrentPrincipal,
+    ) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+        self.authorize_any_read(&principal.0)?;
+        let probe_status = args.probe_status.unwrap_or(true);
+        let state = self.state.clone();
+        let raw_ports = tokio::task::spawn_blocking(move || state.discover_com_ports(probe_status))
+            .await
+            .map_err(|_| state_err("COM port discovery worker failed"))?
+            .map_err(|err| state_err(&err))?;
+
+        let scoped = self.listener_dut.is_some()
+            || (self.access.is_some() && !matches!(principal.0, Principal::LocalAdmin));
+        let all_duts = self.state.list_duts();
+        let readable_duts = self.authorized_duts(&principal.0);
+        let readable_ids: std::collections::HashSet<&str> =
+            readable_duts.iter().map(|d| d.dut_id.as_str()).collect();
+        let port_key = |port: &str| {
+            if cfg!(windows) {
+                port.trim().to_ascii_lowercase()
+            } else {
+                port.trim().to_owned()
+            }
+        };
+
+        let mut all_bound_keys = std::collections::HashSet::new();
+        let mut binding_by_key: HashMap<String, (&crate::state::DutSummary, bool)> = HashMap::new();
+        for dut in &all_duts {
+            let key = port_key(&dut.port);
+            if key.is_empty() {
+                continue;
+            }
+            all_bound_keys.insert(key.clone());
+            let readable = readable_ids.contains(dut.dut_id.as_str());
+            binding_by_key
+                .entry(key)
+                .and_modify(|entry| {
+                    if readable && !entry.1 {
+                        *entry = (dut, true);
+                    }
+                })
+                .or_insert((dut, readable));
+        }
+
+        let host_has_unbound = raw_ports
+            .iter()
+            .any(|p| !all_bound_keys.contains(&port_key(&p.port)));
+        let mut seen_keys = std::collections::HashSet::new();
+        let mut ports = Vec::new();
+        for info in raw_ports {
+            let key = port_key(&info.port);
+            let binding = binding_by_key.get(&key).copied();
+            if scoped && !matches!(binding, Some((_, true))) {
+                continue;
+            }
+            seen_keys.insert(key);
+            let vid_pid = info.vid_pid();
+            let mut item = serde_json::json!({
+                "portName": info.port,
+                "kind": info.kind.as_str(),
+                "status": info.status.as_str(),
+            });
+            if let Some(desc) = info.description {
+                item["description"] = serde_json::json!(desc);
+            }
+            if let Some(mfr) = info.manufacturer {
+                item["manufacturer"] = serde_json::json!(mfr);
+            }
+            if let Some(product) = info.product {
+                item["product"] = serde_json::json!(product);
+            }
+            if let Some(serial) = info.serial_number {
+                item["serialNumber"] = serde_json::json!(serial);
+            }
+            if let Some(vp) = vid_pid {
+                item["vidPid"] = serde_json::json!(vp);
+            }
+            if let Some((dut, true)) = binding {
+                item["boundDutId"] = serde_json::json!(dut.dut_id);
+                item["boundDutName"] = serde_json::json!(dut.name);
+                item["sessionOpen"] = serde_json::json!(dut.source != "idle");
+            }
+            ports.push(item);
+        }
+
+        let mut payload = serde_json::json!({
+            "count": ports.len(),
+            "ports": ports,
+        });
+        if scoped {
+            let mut bound_ports: Vec<String> = readable_duts
+                .iter()
+                .map(|d| d.port.trim().to_owned())
+                .filter(|p| !p.is_empty())
+                .collect();
+            bound_ports.sort();
+            bound_ports.dedup();
+            let missing = bound_ports
+                .iter()
+                .any(|p| !seen_keys.contains(&port_key(p)));
+            if missing {
+                payload["boundPorts"] = serde_json::json!(bound_ports);
+                payload["hostHasUnboundPorts"] = serde_json::json!(host_has_unbound);
+                payload["hint"] = serde_json::json!(if host_has_unbound {
+                    "Bound serial port(s) were not detected, while unbound serial port(s) exist on the host. Notify the operator to check or rebind the DUT COM port."
+                } else {
+                    "Bound serial port(s) were not detected. Verify the USB-UART cable is connected."
+                });
+            }
+        }
+        Ok(Json(payload))
     }
 
     #[tool(
@@ -5174,7 +5325,7 @@ impl McpServerCore {
 
     #[tool(
         name = "serial_exec",
-        description = "向 DUT 串口发指令、发送经白名单校验的逻辑键（keys：ctrl+a..ctrl+z、enter/tab/space/esc/方向键，或任意单个可打印 ASCII 字符如 s / 2——不同 SoC 进入烧录模式的按键不同）、生成日志分段标记（markLabel），或「重启 + 不断发键」拦截启动窗口：reboot 指定重启方式（soft=串口敲 rebootCommand，默认 reboot；reset=继电器复位，等同 triggerReset；powerCycle=电源重启 offMs；download=吸合 download 继电器通道过复位进入烧录模式），keys 在重启触发后立即发出并每 100ms 重发，直到 waitFor 命中或 keysRepeatMs 用完（默认 3000ms）——用于打断 bootdelay=0 的 autoboot；随后 send + thenSend + expect / expectRegex / settleMs。waitFor/expect 只匹配设备输出，流里 `[TX] ` 开头的是本端写入的回显。返回 rebootTriggered、matchedBy、bytesObserved、stalled、keysRepeated 及超时/停滞时的 screenTail。需 serialWrite 权限；reset 另需 reset 权限，powerCycle 需 power，download 需 relay。绝不执行宿主机命令。"
+        description = "Send commands or validated logical keys to a DUT serial console, add `[mark]` log boundaries, run prompt-aware interactions (`waitForPrompt`, `promptRegex`, `autoPage`, `raw`, `wake`, sequential `commands` batching under one lease) with early interactive `subPrompt` return and `--More--` auto-pagination, or run reboot+repeat-keys boot interception (`reboot`: soft|reset|powerCycle|download). Matches device output only (`[TX] ` echoes are ignored). Returns `matchedBy`, `matchedPrompt`, `subPrompt`, `bytesObserved`, `stalled`, `durationMs`, and `screenTail` on timeout/stall."
     )]
     async fn serial_exec(
         &self,
@@ -5185,19 +5336,7 @@ impl McpServerCore {
         const MAX_PATTERN_CHARS: usize = 256;
         const MAX_CAPTURED_BYTES: usize = 64 * 1024;
 
-        // `triggerReset` is the historical shorthand for `reboot: "reset"`;
-        // naming both with a different trigger is a contradiction.
-        let reboot = match (args.reboot, args.trigger_reset) {
-            (Some(explicit), true) if explicit != RebootTrigger::Reset => {
-                return Err(rmcp::ErrorData::invalid_params(
-                    "triggerReset cannot be combined with reboot other than \"reset\"",
-                    Some(serde_json::json!({ "code": "INVALID_REBOOT" })),
-                ));
-            }
-            (Some(explicit), _) => Some(explicit),
-            (None, true) => Some(RebootTrigger::Reset),
-            (None, false) => None,
-        };
+        let reboot = args.reboot;
         if reboot == Some(RebootTrigger::Soft)
             && args
                 .reboot_command
@@ -5210,6 +5349,51 @@ impl McpServerCore {
                 Some(serde_json::json!({ "code": "INVALID_REBOOT" })),
             ));
         }
+
+        let batch_commands = args.commands.as_deref().filter(|cmds| !cmds.is_empty());
+        if let Some(cmds) = batch_commands {
+            if cmds.len() > crate::prompt::MAX_BATCH_COMMANDS {
+                return Err(rmcp::ErrorData::invalid_params(
+                    format!(
+                        "commands exceeds maximum of {} entries",
+                        crate::prompt::MAX_BATCH_COMMANDS
+                    ),
+                    None,
+                ));
+            }
+            if reboot.is_some() || args.wait_for.is_some() || args.text.is_some() {
+                return Err(rmcp::ErrorData::invalid_params(
+                    "commands cannot be combined with text, waitFor, or reboot",
+                    None,
+                ));
+            }
+            for cmd in cmds {
+                if cmd.len() > MAX_SERIAL_PAYLOAD_BYTES {
+                    return Err(rmcp::ErrorData::invalid_params(
+                        format!("command exceeds {MAX_SERIAL_PAYLOAD_BYTES} bytes"),
+                        None,
+                    ));
+                }
+            }
+        }
+
+        let prompt_mode = args.wait_for_prompt
+            || args
+                .prompt_regex
+                .as_deref()
+                .is_some_and(|pat| !pat.is_empty())
+            || batch_commands.is_some();
+        let prompt_re = if prompt_mode {
+            let pat = args
+                .prompt_regex
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(crate::prompt::DEFAULT_PROMPT_PATTERN);
+            Some(compile_bounded_regex(pat, "promptRegex")?)
+        } else {
+            None
+        };
+        let auto_page = args.auto_page.unwrap_or(true);
 
         let encoded_keys = match args.keys.as_deref() {
             Some(keys) if !keys.is_empty() => {
@@ -5225,6 +5409,8 @@ impl McpServerCore {
         let keys_sent_count = args.keys.as_ref().map_or(0, Vec::len);
 
         let needs_write = args.text.is_some()
+            || batch_commands.is_some()
+            || args.wake
             || encoded_keys.is_some()
             || args.send.is_some()
             || args.then_send.is_some()
@@ -5254,7 +5440,7 @@ impl McpServerCore {
         // returns what the console showed afterwards.
         if !needs_write && reboot.is_none() {
             return Err(rmcp::ErrorData::invalid_params(
-                "provide at least one of text, keys, waitFor, send, reboot, triggerReset, or markLabel",
+                "provide at least one of text, commands, wake, keys, waitFor, send, reboot, or markLabel",
                 None,
             ));
         }
@@ -5409,14 +5595,89 @@ impl McpServerCore {
             .map(|ms| Duration::from_millis(ms.clamp(200, 5_000)));
         let stall_threshold =
             Duration::from_millis(args.stall_timeout_ms.unwrap_or(3_000).clamp(200, 30_000));
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let exec_started = Instant::now();
+        let deadline = exec_started + Duration::from_millis(timeout_ms);
 
-        // Bookmark the current sequence BEFORE resetting or writing so
-        // no fast boot bytes are lost between reset and the first poll.
+        // Sequential multi-command execution under one acquired lease.
+        if let Some(cmds) = batch_commands {
+            let compiled_prompt = prompt_re.as_ref().expect("prompt_re compiled for commands");
+            let mut cursor = self
+                .state
+                .serial_read(&args.dut_id, 0, usize::MAX)
+                .map_or(0, |res| res.last_seq);
+            let mut results = Vec::with_capacity(cmds.len());
+            for cmd in cmds {
+                let cmd_started = Instant::now();
+                let cmd_deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                if args.raw {
+                    self.state
+                        .serial_write_raw(&args.dut_id, cmd.as_bytes(), identity.clone())
+                        .map_err(|e| state_err(&e))?;
+                } else {
+                    self.state
+                        .serial_write(&args.dut_id, cmd, identity.clone())
+                        .map_err(|e| state_err(&e))?;
+                }
+                let outcome = self
+                    .poll_until_prompt(
+                        &args.dut_id,
+                        &identity,
+                        &mut cursor,
+                        cmd,
+                        compiled_prompt,
+                        auto_page,
+                        cmd_deadline,
+                        MAX_CAPTURED_BYTES,
+                    )
+                    .await?;
+                let stop_early =
+                    outcome.timed_out || outcome.sub_prompt.is_some() || outcome.truncated;
+                let cmd_duration_ms =
+                    u64::try_from(cmd_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                results.push(serde_json::json!({
+                    "command": cmd,
+                    "output": outcome.output,
+                    "matchedPrompt": outcome.matched_prompt,
+                    "subPrompt": outcome.sub_prompt,
+                    "matchedBy": outcome.matched_by,
+                    "timedOut": outcome.timed_out,
+                    "truncated": outcome.truncated,
+                    "pagesAdvanced": outcome.pages_advanced,
+                    "durationMs": cmd_duration_ms,
+                }));
+                if stop_early {
+                    break;
+                }
+            }
+            let total_duration_ms =
+                u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return Ok(Json(serde_json::json!({
+                "ok": true,
+                "dutId": args.dut_id,
+                "waitedMs": waited_ms,
+                "durationMs": total_duration_ms,
+                "completedCount": results.len(),
+                "totalCount": cmds.len(),
+                "results": results,
+                "lastSeq": cursor,
+            })));
+        }
+
+        // Bookmark the current sequence BEFORE waking, resetting, or writing so
+        // no fast boot bytes or prompt replies are lost before the first poll.
         let mut cursor = self
             .state
             .serial_read(&args.dut_id, 0, usize::MAX)
             .map_or(0, |res| res.last_seq);
+
+        // Optional idle-console wake CR before waiting for a prompt/banner.
+        let mut payload_dispatched = false;
+        if args.wake {
+            self.state
+                .serial_write_raw(&args.dut_id, b"\r", identity.clone())
+                .map_err(|e| state_err(&e))?;
+            payload_dispatched = true;
+        }
         let mut captured = String::new();
         // The serial stream also carries `[TX] ` annotations of what this side
         // wrote. They confirm a send but are not device output: matching on
@@ -5467,7 +5728,6 @@ impl McpServerCore {
         let mut reset_triggered = false;
         let mut reboot_triggered: Option<&'static str> = None;
         let mut soft_reboot_sent = false;
-        let mut payload_dispatched = false;
         match reboot {
             Some(RebootTrigger::Reset) => {
                 let state = self.state.clone();
@@ -5640,9 +5900,15 @@ impl McpServerCore {
                 .filter(|_| !soft_reboot_sent)
                 .or(args.send.as_deref())
             {
-                self.state
-                    .serial_write(&args.dut_id, payload, identity.clone())
-                    .map_err(|e| state_err(&e))?;
+                if args.raw {
+                    self.state
+                        .serial_write_raw(&args.dut_id, payload.as_bytes(), identity.clone())
+                        .map_err(|e| state_err(&e))?;
+                } else {
+                    self.state
+                        .serial_write(&args.dut_id, payload, identity.clone())
+                        .map_err(|e| state_err(&e))?;
+                }
                 payload_dispatched = true;
             }
             if !repeat_keys && let Some(ref raw_keys) = encoded_keys {
@@ -5672,12 +5938,45 @@ impl McpServerCore {
         let mut last_rx_at: Option<Instant> = None;
         let mut expect_matched = false;
         let mut matched_by = "immediate";
+        let mut matched_prompt: Option<String> = None;
+        let mut sub_prompt: Option<String> = None;
+        let mut truncated = false;
+        let mut pages_advanced: u32 = 0;
+        let mut prompt_cleaned_output: Option<String> = None;
 
         let expect_lit = args.expect.as_deref().filter(|s| !s.is_empty());
         let has_wait_condition =
             expect_lit.is_some() || expect_regex.is_some() || settle_window.is_some();
 
-        if has_wait_condition {
+        if let Some(compiled_prompt) = prompt_re.as_ref()
+            && !has_wait_condition
+        {
+            let echoed_cmd = args
+                .text
+                .as_deref()
+                .or(args.send.as_deref())
+                .unwrap_or_default();
+            let outcome = self
+                .poll_until_prompt(
+                    &args.dut_id,
+                    &identity,
+                    &mut cursor,
+                    echoed_cmd,
+                    compiled_prompt,
+                    auto_page,
+                    deadline,
+                    MAX_CAPTURED_BYTES,
+                )
+                .await?;
+            bytes_observed = outcome.bytes_observed;
+            matched_by = outcome.matched_by;
+            expect_matched = outcome.matched_prompt.is_some();
+            matched_prompt = outcome.matched_prompt;
+            sub_prompt = outcome.sub_prompt;
+            truncated = outcome.truncated;
+            pages_advanced = outcome.pages_advanced;
+            prompt_cleaned_output = Some(outcome.output);
+        } else if has_wait_condition {
             matched_by = "timeout";
             loop {
                 let added = append_chunks(
@@ -5735,11 +6034,13 @@ impl McpServerCore {
         }
 
         let stalled = payload_dispatched
-            && has_wait_condition
+            && (has_wait_condition || prompt_re.is_some())
             && bytes_observed == 0
             && post_send_at.elapsed() >= stall_threshold;
 
-        let clean_output = crate::keys::strip_ansi_codes(&captured);
+        let duration_ms = u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let clean_output =
+            prompt_cleaned_output.unwrap_or_else(|| crate::keys::strip_ansi_codes(&captured));
         let mut response = serde_json::json!({
             "ok": true,
             "dutId": args.dut_id,
@@ -5750,9 +6051,25 @@ impl McpServerCore {
             "bytesObserved": bytes_observed,
             "stalled": stalled,
             "waitedMs": waited_ms,
+            "durationMs": duration_ms,
             "output": clean_output,
             "lastSeq": cursor,
         });
+        if let Some(prompt) = matched_prompt {
+            response["matchedPrompt"] = serde_json::json!(prompt);
+        }
+        if let Some(sub) = sub_prompt {
+            response["subPrompt"] = serde_json::json!(sub);
+            response["hint"] = serde_json::json!(
+                "Interactive sub-prompt detected; reply with `serial_exec(text=..., raw=false)` or `raw=true` without re-sending the previous command."
+            );
+        }
+        if truncated {
+            response["truncated"] = serde_json::json!(true);
+        }
+        if pages_advanced > 0 {
+            response["pagesAdvanced"] = serde_json::json!(pages_advanced);
+        }
         if keys_sent_count > 0 {
             response["keysSent"] = serde_json::json!(keys_sent_count);
         }
@@ -5769,6 +6086,120 @@ impl McpServerCore {
             );
         }
         Ok(Json(response))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "prompt polling helper tracks DUT target, lease identity, cursor, regex, paging, deadline, and byte cap"
+    )]
+    async fn poll_until_prompt(
+        &self,
+        dut_id: &str,
+        identity: &WriteIdentity,
+        cursor: &mut u64,
+        command: &str,
+        prompt_re: &fancy_regex::Regex,
+        auto_page: bool,
+        deadline: Instant,
+        max_bytes: usize,
+    ) -> Result<PromptPollOutcome, rmcp::ErrorData> {
+        let mut accumulated = String::new();
+        let mut page_buf = String::new();
+        let mut bytes_observed = 0usize;
+        let mut pages_advanced = 0u32;
+
+        loop {
+            if let Some(page) = self.state.serial_read(dut_id, *cursor, 400) {
+                *cursor = page.last_seq;
+                for line in page.lines {
+                    if line.is_tx {
+                        continue;
+                    }
+                    bytes_observed = bytes_observed.saturating_add(line.text.len());
+                    page_buf.push_str(&line.text);
+                }
+            }
+
+            if accumulated.len().saturating_add(page_buf.len()) > max_bytes {
+                accumulated.push_str(&page_buf);
+                let mut cut = max_bytes.min(accumulated.len());
+                while cut > 0 && !accumulated.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                accumulated.truncate(cut);
+                return Ok(PromptPollOutcome {
+                    output: crate::prompt::clean_command_output(&accumulated, command, false),
+                    matched_prompt: None,
+                    sub_prompt: None,
+                    matched_by: "truncated",
+                    timed_out: false,
+                    truncated: true,
+                    bytes_observed,
+                    pages_advanced,
+                });
+            }
+
+            let cleaned_page = crate::prompt::normalize_console_text(&page_buf);
+            let tail = crate::prompt::tail_line(&cleaned_page);
+            if !tail.trim().is_empty() {
+                if let Ok(Some(hit)) = prompt_re.find(tail) {
+                    let matched = hit.as_str().trim().to_owned();
+                    accumulated.push_str(&page_buf);
+                    return Ok(PromptPollOutcome {
+                        output: crate::prompt::clean_command_output(&accumulated, command, true),
+                        matched_prompt: Some(matched),
+                        sub_prompt: None,
+                        matched_by: "prompt",
+                        timed_out: false,
+                        truncated: false,
+                        bytes_observed,
+                        pages_advanced,
+                    });
+                }
+                if let Ok(Some(sub_hit)) = crate::prompt::subprompt_re().find(tail) {
+                    let sub_text = sub_hit.as_str().trim().to_owned();
+                    if crate::prompt::is_pager(&sub_text)
+                        && auto_page
+                        && pages_advanced < crate::prompt::MAX_AUTO_PAGES
+                    {
+                        accumulated.push_str(&crate::prompt::strip_pager(&page_buf));
+                        page_buf.clear();
+                        pages_advanced += 1;
+                        self.state
+                            .serial_write_raw(dut_id, b" ", identity.clone())
+                            .map_err(|e| state_err(&e))?;
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        continue;
+                    }
+                    accumulated.push_str(&page_buf);
+                    return Ok(PromptPollOutcome {
+                        output: crate::prompt::clean_command_output(&accumulated, command, false),
+                        matched_prompt: None,
+                        sub_prompt: Some(sub_text),
+                        matched_by: "subPrompt",
+                        timed_out: false,
+                        truncated: false,
+                        bytes_observed,
+                        pages_advanced,
+                    });
+                }
+            }
+
+            if Instant::now() >= deadline {
+                accumulated.push_str(&page_buf);
+                return Ok(PromptPollOutcome {
+                    output: crate::prompt::clean_command_output(&accumulated, command, false),
+                    matched_prompt: None,
+                    sub_prompt: None,
+                    matched_by: "timeout",
+                    timed_out: true,
+                    truncated: false,
+                    bytes_observed,
+                    pages_advanced,
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     #[tool(
@@ -6200,10 +6631,11 @@ fn notify_response(outcome: NotifyOutcome, ui_connected: Option<bool>) -> serde_
     payload
 }
 
-/// The 13 read-only Plan tools exposed by every authenticated duthub MCP listener.
+/// The 14 read-only Plan tools exposed by every authenticated duthub MCP listener.
 pub const PLAN_TOOL_NAMES: &[&str] = &[
     "dut_list",
     "dut_status",
+    "list_com_ports",
     "serial_read",
     "log_segments",
     "log_segment_read",
@@ -6362,10 +6794,10 @@ static PLAN_ROUTER: LazyLock<ToolRouter<McpServerCore>> = LazyLock::new(|| {
     router
 });
 
-/// User-configured listener surface: the 10 Plan tools plus `notify_user`,
-/// `dut_control` and `serial_exec` (13 total). Desktop-issued Agent sessions,
-/// stdio snapshots and A2A endpoints never attach a notifier and therefore only
-/// see the 10 read-only Plan tools (or 5 evidence tools for A2A).
+/// User-configured listener surface: the 14 Plan tools plus the 8
+/// `USER_EXTRA_TOOL_NAMES` interactive/control tools (22 total). Desktop-issued
+/// Agent sessions, stdio snapshots and A2A endpoints never attach a notifier
+/// and therefore only see the 14 read-only Plan tools (or 5 evidence tools for A2A).
 static PLAN_ROUTER_WITH_NOTIFY: LazyLock<ToolRouter<McpServerCore>> = LazyLock::new(|| {
     let mut router = McpServerCore::tool_router();
     for tool in router.list_all() {
@@ -6993,7 +7425,7 @@ impl ServerHandler for McpServerCore {
 4. Enter Download/Loader per `bootModes`:\n\
    - If `bootModes.canEnterDownload == true`: `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"enter_download\",\"leaseId\":\"<leaseId>\"}}`.\n\
    - If `bootModes.canEnterLoaderByAdb == true` AND `adb_list_devices` lists this DUT's serial as `device`: `adb_exec` `{{\"dutId\":\"{dut}\",\"op\":\"reboot_loader\",\"leaseId\":\"<leaseId>\"}}`. `canEnterLoaderByAdb` only reflects configuration; an unlisted or `unauthorized` device must not be tried.\n\
-   - Otherwise via serial (capture a baseline first via `dut_control(action=\"flash_list\", captureBaseline=true)` when multiple devices share the host): `serial_exec` `{{\"dutId\":\"{dut}\",\"triggerReset\":true,\"keys\":[\"ctrl+c\"],\"waitFor\":\"=>\",\"thenSend\":\"rockusb 0 mmc 0\\r\",\"expect\":\"rockusb\",\"markLabel\":\"enter-{mode}\",\"leaseId\":\"<leaseId>\",\"timeoutMs\":20000}}`. `keys` is sent the moment the reset returns and repeated every 100 ms until `waitFor` matches; tune `keysRepeatMs` (default 3000) to the board's time to banner. On a running Linux console with a shell prompt, `text: \"reboot loader\\r\"` is enough and needs no reset.\n\
+   - Otherwise via serial (capture a baseline first via `dut_control(action=\"flash_list\", captureBaseline=true)` when multiple devices share the host): `serial_exec` `{{\"dutId\":\"{dut}\",\"reboot\":\"reset\",\"keys\":[\"ctrl+c\"],\"waitFor\":\"=>\",\"thenSend\":\"rockusb 0 mmc 0\\r\",\"expect\":\"rockusb\",\"markLabel\":\"enter-{mode}\",\"leaseId\":\"<leaseId>\",\"timeoutMs\":20000}}`. `keys` is sent the moment the reset returns and repeated every 100 ms until `waitFor` matches; tune `keysRepeatMs` (default 3000) to the board's time to banner. On a running Linux console with a shell prompt, `text: \"reboot loader\\r\"` is enough and needs no reset.\n\
 5. Confirm device in Loader/MaskROM: call `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"flash_list\"}}` and verify `inLoader == true` or `inMaskrom == true` (check `targetLocationId`, `selectionSource`, and `addedDevices`; non-BootROM gadgets such as `2207:5000` are excluded automatically).\n\
 6. Flash image (set MCP HTTP timeout >= 300s): call `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"flash_update\",\"fileId\":\"image/<image.img>\",\"presetId\":\"<optional-from-flashPresets>\",\"locationId\":\"<optional-targetLocationId>\",\"leaseId\":\"<leaseId>\"}}`. When `targetLocationId` is resolved, duthub passes the preset's `targetSelectArgs` (e.g. `-s <LocationID>`). Note: if `flash_update` reports `leaseReleasedAfterProtected == true`, re-acquire a lease for follow-up actions if needed.\n\
 7. Reboot & verify boot: call `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"flash_reboot\",\"leaseId\":\"<leaseId>\"}}`, wait on boot logs with `serial_read` (`sinceSeq` + `waitRegex`) and confirm version via `adb_exec(op=\"shell\", command=\"uname -a\")`.\n\
@@ -7058,7 +7490,7 @@ Never attempt to access host paths outside duthub's DUT directory or execute Win
         InitializeResult::new(capabilities)
         .with_server_info(Implementation::new("duthub", env!("CARGO_PKG_VERSION")))
         .with_instructions(format!(
-            "duthub MCP for remote Linux & local Agents (all JSON arguments use camelCase: dutId, sinceSeq, markLabel, triggerReset, fileId, remotePath). Do NOT assume local filesystem access to the Windows host — read all logs, screenshots, recordings, and DUT files strictly via MCP Tools or duthub:// Resources.\n\
+            "duthub MCP for remote Linux & local Agents (all JSON arguments use camelCase: dutId, sinceSeq, markLabel, waitForPrompt, fileId, remotePath). Do NOT assume local filesystem access to the Windows host — read all logs, screenshots, recordings, and DUT files strictly via MCP Tools or duthub:// Resources.\n\
 SKILL & REFERENCES: If no local duthub skill is installed, call `skill_export` or read MCP resources `skill://duthub/SKILL.md`, `skill://duthub/references/tools-and-errors.md`, and `skill://duthub/references/recipes.md` for full workflows and error recovery.\n\
 QUICK RECIPES (one-shot, zero guessing):\n\
 1. Discover & inspect: `dut_list` -> `dut_status` {{\"dutId\":\"<id>\"}} (check `dutState`, `capabilities` [effective = grant && hardware configured], `grants`, `hardware`, `flashPresets`, `transfer`, `logsExport`, `relay.channels`, `adbSerial`, `bootModes.recommendedLoaderFlow`).\n\
@@ -7072,7 +7504,7 @@ QUICK RECIPES (one-shot, zero guessing):\n\
    - Image upload (requires `flash` grant): stream `.img`/`.bin`/`.iso` via `PUT /dut/{{dutId}}/image/{{filename}}` (`curl -T`, optional `X-Content-SHA256`) or resumable high-speed tus 1.0.0 `/dut/{{dutId}}/transfer` (`ztus` / `curl`), then verify via `dut_files` {{\"dutId\":\"<id>\",\"category\":\"image\"}}. Uploading a different filename is allowed concurrently while flashing; uploading the same `activeFlashFile` returns `409 FILE_IN_USE`.\n\
    - Hardware control: `dut_control` {{\"dutId\":\"<id>\",\"action\":\"reset\"|\"power_cycle\"|\"enter_download\"|\"custom_key\"|\"flash_list\"|\"flash_update\"|\"flash_reboot\"}} (check `dut_status.capabilities` and `relay.keys` first; missing channels fail immediately with `RELAY_CHANNEL_NOT_CONFIGURED` listing `configuredChannels`).\n\
    - Multi-Agent arbitration: concurrent calls auto-queue in FIFO order (`waitMs`, default 5000ms). For multi-step atomic flows (enter Loader -> flash -> boot), acquire a session lease via `dut_control` {{\"dutId\":\"<id>\",\"action\":\"acquire_lease\",\"sessionName\":\"...\",\"waitMs\":15000}}, pass `leaseId` to each step, and finish with `release_lease`. If access cannot be acquired (manual takeover, GUI holding control, another Agent busy, protected flash, or missing grant), duthub automatically raises a desktop human-intervention alert explaining why and returns `humanNotified`/`reason`/`holder` in error data (set `notifyOnBlocked: false` to probe silently).\n\
-   - Only `reset` wired: `serial_exec` {{\"dutId\":\"<id>\",\"triggerReset\":true,\"waitFor\":\"Hit any key\",\"send\":\"\\r\",\"thenSend\":\"rockusb 0 mmc 0\\r\",\"timeoutMs\":15000}} or Linux `{{\"dutId\":\"<id>\",\"text\":\"reboot loader\\r\"}}`.\n\
+   - Only `reset` wired: `serial_exec` {{\"dutId\":\"<id>\",\"reboot\":\"reset\",\"waitFor\":\"Hit any key\",\"send\":\"\\r\",\"thenSend\":\"rockusb 0 mmc 0\\r\",\"timeoutMs\":15000}} or Linux `{{\"dutId\":\"<id>\",\"text\":\"reboot loader\\r\"}}`.\n\
    - ADB debugging: `adb_exec` {{\"dutId\":\"<id>\",\"op\":\"shell\"|\"reboot\"|\"reboot_loader\"|\"logcat\"|\"push\"|\"pull\"}} (`push`/`pull` strictly fenced inside the DUT folder). On `ADB_DEVICE_OFFLINE` (or empty `adb_list_devices` with `hostHasUnboundAdbDevices: true`), do not retry-loop: notify operator via `notify_user` and fall back to `serial_exec`.\n\
    - Flashing: check `dut_files(category=\"image\")` (upload first if absent) -> `acquire_lease` -> enter Loader -> confirm via `flash_list` -> `flash_update` (`fileId`: `image/<name>` or `<name>`, optional `presetId` from `dut_status.flashPresets`) -> `flash_reboot` + verify boot -> `release_lease`.\n\
 4. Alert desktop user & structured feedback: `notify_user` {{\"message\":\"...\",\"title\":\"...\",\"level\":\"info|warning|error\",\"dutId\":\"<id>\"}}{notify_scope} (check `uiConnected` and stop retrying when `throttled`/`dedup`); `agent_feedback` (check `dut_files(category=\"feedback\")` first to avoid duplicates; one concise 4-part entry per issue, never include secrets or host paths).\n\
