@@ -101,6 +101,14 @@ pub struct Workbench {
     pub(crate) terminal_scroll: UniformListScrollHandle,
     pub(crate) term_grid: Option<(usize, usize)>,
     pub(crate) terminal_ctx: Option<(f32, f32)>,
+    pub(crate) copy_flash_gen: u64,
+    pub(crate) typing_solid_gen: u64,
+    pub(crate) last_terminal_key_at: Option<Instant>,
+    pub(crate) system_blink_ms: Option<u32>,
+    pub(crate) smooth_scroll_main: crate::terminal_panel::SmoothScrollState,
+    pub(crate) smooth_scroll_shell: crate::terminal_panel::SmoothScrollState,
+    pub(crate) wheel_autoscroll: Option<crate::terminal_panel::WheelAutoscroll>,
+    pub(crate) wheel_autoscroll_gen: u64,
     pub(crate) cell_width_cache: std::cell::RefCell<CellWidthCache>,
     node_summary: Option<DutNodeSummary>,
     pub(crate) mcp_status: Option<McpStatusDto>,
@@ -208,6 +216,14 @@ impl Workbench {
             terminal_scroll: UniformListScrollHandle::new(),
             term_grid: None,
             terminal_ctx: None,
+            copy_flash_gen: 0,
+            typing_solid_gen: 0,
+            last_terminal_key_at: None,
+            system_blink_ms: duthub_platform::window::system_caret_blink_interval_ms(),
+            smooth_scroll_main: crate::terminal_panel::SmoothScrollState::default(),
+            smooth_scroll_shell: crate::terminal_panel::SmoothScrollState::default(),
+            wheel_autoscroll: None,
+            wheel_autoscroll_gen: 0,
             cell_width_cache: std::cell::RefCell::new(HashMap::new()),
             node_summary: None,
             mcp_status: None,
@@ -329,6 +345,17 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn sync_cursor_hide_mode(&self, cx: &mut Context<Self>) {
+        let wanted = if self.settings.serial.hide_mouse_while_typing {
+            gpui_kit::CursorHideMode::OnTyping
+        } else {
+            gpui_kit::CursorHideMode::Never
+        };
+        if cx.cursor_hide_mode() != wanted {
+            cx.set_cursor_hide_mode(wanted);
+        }
+    }
+
     pub(crate) fn is_live(&self) -> bool {
         matches!(self.core.connection_state(), ConnectionState::Live { .. })
     }
@@ -353,6 +380,7 @@ impl Workbench {
 
     pub(crate) fn open_settings_page(&mut self, page: SettingsPage) {
         self.release_all_holds();
+        self.cancel_scroll_sessions();
         // Deferred dropdown popups paint above this overlay, so dismiss them before covering the workbench.
         self.form.close_dropdown();
         self.switcher.close();
@@ -399,6 +427,7 @@ impl Workbench {
     fn toggle_host_switcher(&mut self) {
         // Dismiss deferred dropdowns and any open settings overlay so they
         // never stay active alongside the switcher popover.
+        self.cancel_scroll_sessions();
         self.form.close_dropdown();
         self.switcher.toggle();
         if self.switcher.open && self.settings_overlay.is_some() {
@@ -1216,6 +1245,7 @@ impl Workbench {
             Ok(alerts) => {
                 self.close_float_window(cx);
                 self.release_monitor(None, cx);
+                self.cancel_scroll_sessions();
                 self.side_panel.reset_for_target_switch(cx);
                 self.alerts = alerts;
                 self.events = self.core.subscribe_events();
@@ -1258,6 +1288,7 @@ impl Workbench {
             Ok(alerts) => {
                 self.close_float_window(cx);
                 self.release_monitor(None, cx);
+                self.cancel_scroll_sessions();
                 self.side_panel.reset_for_target_switch(cx);
                 self.alerts = alerts;
                 self.events = self.core.subscribe_events();
@@ -1313,6 +1344,7 @@ impl Workbench {
             Ok(alerts) => {
                 self.close_float_window(cx);
                 self.release_monitor(None, cx);
+                self.cancel_scroll_sessions();
                 self.side_panel.reset_for_target_switch(cx);
                 self.active_remote_entry = Some(entry.clone());
                 self.remote_modal = None;
@@ -1499,6 +1531,7 @@ impl Workbench {
         self.terminal_ctx = None;
         self.find.reset_results();
         if switched {
+            self.cancel_scroll_sessions();
             self.reset_terminal_scroll();
         }
         if let Some(buf) = self.terminals.get_mut(dut_id)
@@ -1538,6 +1571,7 @@ impl Workbench {
             self.term_grid = None;
             self.terminal_ctx = None;
             self.find.reset_results();
+            self.cancel_scroll_sessions();
             self.reset_terminal_scroll();
             if let Some(next_dut) = self.active_tab_dut.clone()
                 && let Some(buf) = self.terminals.get_mut(&next_dut)
@@ -2153,6 +2187,10 @@ impl Workbench {
         let key_char = event.keystroke.key_char.as_deref();
         let ctrl = event.keystroke.modifiers.control;
         let shift = event.keystroke.modifiers.shift;
+
+        if key == "escape" && self.cancel_sticky_autoscroll() {
+            return;
+        }
 
         // Global shortcut: Ctrl+Shift+K toggles the Herdr-style Local/Remote switcher.
         if ctrl && shift && key.eq_ignore_ascii_case("k") {
@@ -3973,6 +4011,7 @@ impl Render for Workbench {
         self.frames.fetch_add(1, Ordering::Relaxed);
         self.main_window = Some(window.window_handle());
         self.sync_brand_theme(cx);
+        self.sync_cursor_hide_mode(cx);
         if !self.close_hook_installed {
             self.close_hook_installed = true;
             let weak = cx.weak_entity();
@@ -4233,9 +4272,27 @@ impl Render for Workbench {
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 let left_pressed = ev.pressed_button == Some(MouseButton::Left);
+                let middle_pressed = ev.pressed_button == Some(MouseButton::Middle);
                 this.update_terminal_selection(ev.position, left_pressed, window, cx);
                 this.update_shell_selection(ev.position, left_pressed, window, cx);
+                this.update_wheel_autoscroll(ev.position, middle_pressed, window, cx);
             }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                    if this.cancel_sticky_autoscroll() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                    if this.cancel_sticky_autoscroll() {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _w, cx| {
@@ -4251,6 +4308,56 @@ impl Render for Workbench {
                     this.finish_shell_selection(cx);
                     cx.notify();
                 }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, _: &MouseUpEvent, _w, cx| {
+                    this.finish_wheel_autoscroll_middle_up(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Middle,
+                cx.listener(|this, _: &MouseUpEvent, _w, cx| {
+                    this.finish_wheel_autoscroll_middle_up(cx);
+                }),
+            )
+            .when_some(
+                self.wheel_autoscroll
+                    .as_ref()
+                    .filter(|w| w.scrolling)
+                    .map(|w| w.origin),
+                |el, origin| {
+                    el.child(
+                        gpui_kit::deferred(
+                            gpui_kit::anchored()
+                                .position(gpui_kit::Point::new(
+                                    origin.x - px(13.),
+                                    origin.y - px(13.),
+                                ))
+                                .snap_to_window()
+                                .child(
+                                    div()
+                                        .id("wheel-autoscroll-indicator")
+                                        .size(px(26.))
+                                        .rounded_full()
+                                        .bg(p.surface)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .shadow_md()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(9.))
+                                        .line_height(px(9.))
+                                        .text_color(p.muted)
+                                        .child("▲")
+                                        .child("▼"),
+                                ),
+                        )
+                        .with_priority(15),
+                    )
+                },
             )
             .child(self.render_titlebar(p, cx))
             .child(self.render_remote_banners(p, cx))

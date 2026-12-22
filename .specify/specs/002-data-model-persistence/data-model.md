@@ -22,6 +22,37 @@ Defined at `crates/duthub-core/src/model.rs:12-58`:
 | `agentAccess` | `AgentAccessSettings` | Omitted when default (`enabled = true`, `lanAccess = true`, `httpPort = 8797`, `leaseTtlSecs = 120`, `experimentalFileUploads = true`) `[crates/duthub-core/src/agent_access.rs:79-115,160-174]` |
 | `serial` | `SerialSettings` | Omitted when default |
 
+### `serial` (`SerialSettings`)
+
+Defined at `crates/duthub-core/src/model.rs` (all default values omitted on serialization so `serial` is omitted when equal to `SerialSettings::default()`):
+
+| JSON Key | Rust Type | Default / Rule |
+| --- | --- | --- |
+| `highlightRules` | `Vec<PromptRule>` | `[]` (seeded with built-in prompt rules on load) |
+| `backspace` | `Option<SerialBackspace>` | `None` (`0x7f` DEL; `ctrlH` = `0x08`) |
+| `enterEnding` | `Option<SerialEnterEnding>` | `None` (CR; `lf` / `crlf` optional) |
+| `pasteOnRightClick` | `bool` | `false` (off shows terminal context menu) |
+| `copyOnSelect` | `bool` | `true` |
+| `playAnimationOnCopy` | `bool` | `true` |
+| `pasteOnMiddleClick` | `bool` | `true` |
+| `trimTrailingWhitespaceOnPaste` | `bool` | `true` |
+| `selectionForeground` | `Option<String>` | `None` (Theme); custom `#RRGGBB` / `#RRGGBBAA` |
+| `selectionBackground` | `Option<String>` | `None` (Theme); custom `#RRGGBB` / `#RRGGBBAA` |
+| `cursorStyle` | `TerminalCursorStyle` | `"block"` (`block` \| `underline` \| `bar` \| `hollow`) |
+| `cursorForceStyle` | `bool` | `false` |
+| `cursorBlink` | `bool` | `true` |
+| `cursorBlinkSpeed` | `CursorBlinkSpeed` | `"system"` (`system` \| `slow` \| `normal` \| `fast` \| `custom`) |
+| `cursorBlinkIntervalMs` | `u32` | `500` (clamped `100..=2000`) |
+| `cursorThickness` | `f32` | `1.0` (clamped `0.5..=3.0`) |
+| `cursorRoundedCorners` | `bool` | `false` |
+| `cursorShader` | `CursorShader` | `"off"` (`off` \| `glow` \| `pulse` \| `smoothFade`) |
+| `hideMouseWhileTyping` | `bool` | `true` |
+| `smoothScrolling` | `bool` | `true` |
+| `scrollSpeedMultiplier` | `f32` | `1.0` (clamped `0.2..=5.0`) |
+| `scrollWithWheelClick` | `bool` | `true` |
+| `ctrlScrollChangesFontSize` | `bool` | `true` |
+| `scrollbackRows` | `Option<u32>` | `None` (effective default `500_000`, range `100..=10_000_000`) |
+
 ### `tools.capture` (`CaptureSettings`)
 
 Defined at `crates/duthub-core/src/model.rs:566-590`:

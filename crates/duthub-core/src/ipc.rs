@@ -73,6 +73,9 @@ pub struct ScreenSnapshot {
     pub rows: Vec<ScreenRow>,
     pub cursor_row: Option<u32>,
     pub cursor_char: Option<u32>,
+    /// Optional non-default cursor shape requested by the device via DECSCUSR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_style: Option<crate::model::TerminalCursorStyle>,
     #[serde(default)]
     pub application_cursor: bool,
     #[serde(default)]
@@ -173,6 +176,7 @@ mod tests {
             }],
             cursor_row: Some(0),
             cursor_char: Some(3),
+            cursor_style: Some(crate::model::TerminalCursorStyle::Bar),
             application_cursor: false,
             bracketed_paste: true,
             garbled: GarbledStats {
@@ -197,6 +201,7 @@ mod tests {
         let parsed: ScreenSnapshot = serde_json::from_value(legacy).unwrap();
         assert_eq!(parsed.garbled, GarbledStats::default());
         assert_eq!(parsed.garbled.level, GarbleLevel::Clean);
+        assert_eq!(parsed.cursor_style, None);
     }
 
     #[test]

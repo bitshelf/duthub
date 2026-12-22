@@ -4,7 +4,8 @@ use std::ffi::c_void;
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    GetCaretBlinkTime, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetWindowPos,
 };
 
 use crate::window::WindowHandle;
@@ -35,4 +36,15 @@ pub(crate) fn set_topmost(handle: WindowHandle, topmost: bool) -> Result<(), Str
         )
     }
     .map_err(|err| format!("SetWindowPos failed: {err}"))
+}
+
+pub(crate) fn system_caret_blink_interval_ms() -> Option<u32> {
+    // SAFETY: `GetCaretBlinkTime` is a read-only Win32 user preference query taking no pointers
+    // and having no side effects; it is safe to call from any thread.
+    let raw = unsafe { GetCaretBlinkTime() };
+    match raw {
+        u32::MAX => None,
+        0 => Some(500),
+        ms => Some(ms.clamp(100, 2_000)),
+    }
 }

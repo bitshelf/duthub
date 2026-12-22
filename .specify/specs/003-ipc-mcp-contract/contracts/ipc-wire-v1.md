@@ -46,3 +46,4 @@ Serialized as `SCREAMING_SNAKE_CASE` (`#[non_exhaustive]`):
 - **DUT Artifact Folder & Daemon Lifecycle**: `dut.takeover_dir`, `daemon.ping`, `daemon.status`, `daemon.shutdown`.
 - **CLI Recovery Escape Hatch**: `duthubd --resolve-inspection <dut-id>` (forwarded by `duthub`) connects via `daemon.json` IPC and calls `lease.resolve_inspection { dutId, safe: true }`.
 - **`LeaseStatusDto` Optional Fields**: `protectedOp` and `inspectionOp` (`skip_serializing_if = "Option::is_none"`). `lease.resolve_inspection` returns `{ ok: true, lease }`.
+- **`ScreenSnapshot` Optional Fields**: `cursorStyle` (`skip_serializing_if = "Option::is_none"`, camelCase `block` \| `underline` \| `bar` \| `hollow`) carries non-default cursor shapes requested by the device via DECSCUSR; default block cursors omit the field.

@@ -230,9 +230,60 @@ fn default_match_color() -> String {
     "#edbe7a".into()
 }
 
-/// Serial terminal settings (top-level `serial` section).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Visual shape of the terminal cursor cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum TerminalCursorStyle {
+    #[default]
+    Block,
+    Underline,
+    Bar,
+    Hollow,
+}
+
+/// Cursor blink cadence preset in serial terminal settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CursorBlinkSpeed {
+    #[default]
+    System,
+    Slow,
+    Normal,
+    Fast,
+    Custom,
+}
+
+impl CursorBlinkSpeed {
+    /// Preset blink half-period in milliseconds (`None` for `System` and `Custom`).
+    #[must_use]
+    pub const fn preset_interval_ms(self) -> Option<u32> {
+        match self {
+            Self::Slow => Some(800),
+            Self::Normal => Some(500),
+            Self::Fast => Some(250),
+            Self::System | Self::Custom => None,
+        }
+    }
+}
+
+/// Optional GPU shadow/animation effect applied to the terminal cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CursorShader {
+    #[default]
+    Off,
+    Glow,
+    Pulse,
+    SmoothFade,
+}
+
+/// Serial terminal settings (top-level `serial` section).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat JSON serial settings schema matches settings.json compatibility contract"
+)]
 pub struct SerialSettings {
     /// Prompt regex highlight rules: applied in order, first-match wins without overlap. Legacy
     /// `terminal.promptHighlight` (single rule, never wired to rendering) is seeded first on load.
@@ -247,12 +298,140 @@ pub struct SerialSettings {
     pub enter_ending: Option<SerialEnterEnding>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub paste_on_right_click: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub copy_on_select: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub play_animation_on_copy: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub paste_on_middle_click: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub trim_trailing_whitespace_on_paste: bool,
+    /// Custom selection foreground color (`#RRGGBB` / `#RRGGBBAA`); `None` follows active theme.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_foreground: Option<String>,
+    /// Custom selection background color (`#RRGGBB` / `#RRGGBBAA`); `None` follows active theme.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_background: Option<String>,
+    #[serde(default, skip_serializing_if = "is_default_cursor_style")]
+    pub cursor_style: TerminalCursorStyle,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cursor_force_style: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub cursor_blink: bool,
+    #[serde(default, skip_serializing_if = "is_default_blink_speed")]
+    pub cursor_blink_speed: CursorBlinkSpeed,
+    #[serde(
+        default = "default_blink_interval_ms",
+        skip_serializing_if = "is_default_blink_interval_ms"
+    )]
+    pub cursor_blink_interval_ms: u32,
+    #[serde(
+        default = "default_one_f32",
+        skip_serializing_if = "is_default_one_f32"
+    )]
+    pub cursor_thickness: f32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cursor_rounded_corners: bool,
+    #[serde(default, skip_serializing_if = "is_default_cursor_shader")]
+    pub cursor_shader: CursorShader,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub hide_mouse_while_typing: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub smooth_scrolling: bool,
+    #[serde(
+        default = "default_one_f32",
+        skip_serializing_if = "is_default_one_f32"
+    )]
+    pub scroll_speed_multiplier: f32,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub scroll_with_wheel_click: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub ctrl_scroll_changes_font_size: bool,
     /// Terminal scrollback buffer size in rows (`None` = [`DEFAULT_SCROLLBACK_ROWS`], allocated lazily on demand).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scrollback_rows: Option<u32>,
 }
+
+impl Default for SerialSettings {
+    fn default() -> Self {
+        Self {
+            highlight_rules: Vec::new(),
+            backspace: None,
+            enter_ending: None,
+            paste_on_right_click: false,
+            copy_on_select: true,
+            play_animation_on_copy: true,
+            paste_on_middle_click: true,
+            trim_trailing_whitespace_on_paste: true,
+            selection_foreground: None,
+            selection_background: None,
+            cursor_style: TerminalCursorStyle::Block,
+            cursor_force_style: false,
+            cursor_blink: true,
+            cursor_blink_speed: CursorBlinkSpeed::System,
+            cursor_blink_interval_ms: DEFAULT_CURSOR_BLINK_INTERVAL_MS,
+            cursor_thickness: DEFAULT_CURSOR_THICKNESS,
+            cursor_rounded_corners: false,
+            cursor_shader: CursorShader::Off,
+            hide_mouse_while_typing: true,
+            smooth_scrolling: true,
+            scroll_speed_multiplier: DEFAULT_SCROLL_SPEED_MULTIPLIER,
+            scroll_with_wheel_click: true,
+            ctrl_scroll_changes_font_size: true,
+            scrollback_rows: None,
+        }
+    }
+}
+
+impl SerialSettings {
+    /// Return the cursor blink half-period clamped to the supported range.
+    #[must_use]
+    pub fn effective_cursor_blink_interval_ms(&self) -> u32 {
+        self.cursor_blink_interval_ms
+            .clamp(MIN_CURSOR_BLINK_INTERVAL_MS, MAX_CURSOR_BLINK_INTERVAL_MS)
+    }
+
+    /// Return a finite cursor thickness multiplier clamped to the supported range.
+    #[must_use]
+    pub fn effective_cursor_thickness(&self) -> f32 {
+        if self.cursor_thickness.is_finite() {
+            self.cursor_thickness
+                .clamp(MIN_CURSOR_THICKNESS, MAX_CURSOR_THICKNESS)
+        } else {
+            DEFAULT_CURSOR_THICKNESS
+        }
+    }
+
+    /// Return a finite scroll speed multiplier clamped to the supported range.
+    #[must_use]
+    pub fn effective_scroll_speed_multiplier(&self) -> f32 {
+        if self.scroll_speed_multiplier.is_finite() {
+            self.scroll_speed_multiplier
+                .clamp(MIN_SCROLL_SPEED_MULTIPLIER, MAX_SCROLL_SPEED_MULTIPLIER)
+        } else {
+            DEFAULT_SCROLL_SPEED_MULTIPLIER
+        }
+    }
+}
+
+/// Default cursor blink half-period in milliseconds.
+pub const DEFAULT_CURSOR_BLINK_INTERVAL_MS: u32 = 500;
+/// Minimum configurable cursor blink half-period in milliseconds.
+pub const MIN_CURSOR_BLINK_INTERVAL_MS: u32 = 100;
+/// Maximum configurable cursor blink half-period in milliseconds.
+pub const MAX_CURSOR_BLINK_INTERVAL_MS: u32 = 2_000;
+/// Default cursor thickness multiplier.
+pub const DEFAULT_CURSOR_THICKNESS: f32 = 1.0;
+/// Minimum configurable cursor thickness multiplier.
+pub const MIN_CURSOR_THICKNESS: f32 = 0.5;
+/// Maximum configurable cursor thickness multiplier.
+pub const MAX_CURSOR_THICKNESS: f32 = 3.0;
+/// Default terminal scroll speed multiplier.
+pub const DEFAULT_SCROLL_SPEED_MULTIPLIER: f32 = 1.0;
+/// Minimum configurable terminal scroll speed multiplier.
+pub const MIN_SCROLL_SPEED_MULTIPLIER: f32 = 0.2;
+/// Maximum configurable terminal scroll speed multiplier.
+pub const MAX_SCROLL_SPEED_MULTIPLIER: f32 = 5.0;
 
 /// Default terminal scrollback buffer size in rows (allocated lazily on demand).
 pub const DEFAULT_SCROLLBACK_ROWS: u32 = 500_000;
@@ -265,12 +444,60 @@ fn serial_is_default(serial: &SerialSettings) -> bool {
     serial == &SerialSettings::default()
 }
 
+const fn default_blink_interval_ms() -> u32 {
+    DEFAULT_CURSOR_BLINK_INTERVAL_MS
+}
+
+const fn default_one_f32() -> f32 {
+    1.0
+}
+
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "serde skip_serializing_if requires &T"
 )]
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T"
+)]
+fn is_default_cursor_style(value: &TerminalCursorStyle) -> bool {
+    *value == TerminalCursorStyle::Block
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T"
+)]
+fn is_default_blink_speed(value: &CursorBlinkSpeed) -> bool {
+    *value == CursorBlinkSpeed::System
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T"
+)]
+fn is_default_blink_interval_ms(value: &u32) -> bool {
+    *value == DEFAULT_CURSOR_BLINK_INTERVAL_MS
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T"
+)]
+fn is_default_one_f32(value: &f32) -> bool {
+    (*value - 1.0).abs() < f32::EPSILON
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T"
+)]
+fn is_default_cursor_shader(value: &CursorShader) -> bool {
+    *value == CursorShader::Off
 }
 
 /// Single prompt regex highlight rule (render-time overlay only; does not alter the byte stream).
@@ -1613,6 +1840,132 @@ mod tests {
         assert_eq!(
             SerialSettings::default().highlight_rules,
             Vec::<PromptRule>::new()
+        );
+    }
+
+    #[test]
+    fn serial_settings_defaults_omission_and_camel_case_roundtrip() {
+        let legacy: SerialSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy, SerialSettings::default());
+        assert!(legacy.copy_on_select);
+        assert!(legacy.play_animation_on_copy);
+        assert!(!legacy.paste_on_right_click);
+        assert!(legacy.paste_on_middle_click);
+        assert!(legacy.trim_trailing_whitespace_on_paste);
+        assert_eq!(legacy.selection_foreground, None);
+        assert_eq!(legacy.selection_background, None);
+        assert_eq!(legacy.cursor_style, TerminalCursorStyle::Block);
+        assert!(!legacy.cursor_force_style);
+        assert!(legacy.cursor_blink);
+        assert_eq!(legacy.cursor_blink_speed, CursorBlinkSpeed::System);
+        assert_eq!(legacy.cursor_blink_interval_ms, 500);
+        assert!((legacy.cursor_thickness - 1.0).abs() < f32::EPSILON);
+        assert!(!legacy.cursor_rounded_corners);
+        assert_eq!(legacy.cursor_shader, CursorShader::Off);
+        assert!(legacy.hide_mouse_while_typing);
+        assert!(legacy.smooth_scrolling);
+        assert!((legacy.scroll_speed_multiplier - 1.0).abs() < f32::EPSILON);
+        assert!(legacy.scroll_with_wheel_click);
+        assert!(legacy.ctrl_scroll_changes_font_size);
+
+        // Default struct serializes to an empty JSON object so SettingsFile omits `serial`.
+        let encoded_default = serde_json::to_value(SerialSettings::default()).unwrap();
+        assert_eq!(encoded_default, serde_json::json!({}));
+        assert!(serial_is_default(&SerialSettings::default()));
+
+        let custom = SerialSettings {
+            copy_on_select: false,
+            play_animation_on_copy: false,
+            paste_on_right_click: true,
+            paste_on_middle_click: false,
+            trim_trailing_whitespace_on_paste: false,
+            selection_foreground: Some("#112233".into()),
+            selection_background: Some("#44556680".into()),
+            cursor_style: TerminalCursorStyle::Bar,
+            cursor_force_style: true,
+            cursor_blink: false,
+            cursor_blink_speed: CursorBlinkSpeed::Custom,
+            cursor_blink_interval_ms: 750,
+            cursor_thickness: 1.75,
+            cursor_rounded_corners: true,
+            cursor_shader: CursorShader::SmoothFade,
+            hide_mouse_while_typing: false,
+            smooth_scrolling: false,
+            scroll_speed_multiplier: 2.5,
+            scroll_with_wheel_click: false,
+            ctrl_scroll_changes_font_size: false,
+            ..SerialSettings::default()
+        };
+        let encoded = serde_json::to_value(&custom).unwrap();
+        assert_eq!(encoded["copyOnSelect"], serde_json::json!(false));
+        assert_eq!(encoded["playAnimationOnCopy"], serde_json::json!(false));
+        assert_eq!(encoded["pasteOnRightClick"], serde_json::json!(true));
+        assert_eq!(encoded["pasteOnMiddleClick"], serde_json::json!(false));
+        assert_eq!(
+            encoded["trimTrailingWhitespaceOnPaste"],
+            serde_json::json!(false)
+        );
+        assert_eq!(encoded["selectionForeground"], serde_json::json!("#112233"));
+        assert_eq!(
+            encoded["selectionBackground"],
+            serde_json::json!("#44556680")
+        );
+        assert_eq!(encoded["cursorStyle"], serde_json::json!("bar"));
+        assert_eq!(encoded["cursorForceStyle"], serde_json::json!(true));
+        assert_eq!(encoded["cursorBlink"], serde_json::json!(false));
+        assert_eq!(encoded["cursorBlinkSpeed"], serde_json::json!("custom"));
+        assert_eq!(encoded["cursorBlinkIntervalMs"], serde_json::json!(750));
+        assert_eq!(encoded["cursorThickness"], serde_json::json!(1.75));
+        assert_eq!(encoded["cursorRoundedCorners"], serde_json::json!(true));
+        assert_eq!(encoded["cursorShader"], serde_json::json!("smoothFade"));
+        assert_eq!(encoded["hideMouseWhileTyping"], serde_json::json!(false));
+        assert_eq!(encoded["smoothScrolling"], serde_json::json!(false));
+        assert_eq!(encoded["scrollSpeedMultiplier"], serde_json::json!(2.5));
+        assert_eq!(encoded["scrollWithWheelClick"], serde_json::json!(false));
+        assert_eq!(
+            encoded["ctrlScrollChangesFontSize"],
+            serde_json::json!(false)
+        );
+
+        let decoded: SerialSettings = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, custom);
+        assert_eq!(CursorBlinkSpeed::Slow.preset_interval_ms(), Some(800));
+        assert_eq!(CursorBlinkSpeed::Normal.preset_interval_ms(), Some(500));
+        assert_eq!(CursorBlinkSpeed::Fast.preset_interval_ms(), Some(250));
+        assert_eq!(CursorBlinkSpeed::System.preset_interval_ms(), None);
+        assert_eq!(CursorBlinkSpeed::Custom.preset_interval_ms(), None);
+    }
+
+    #[test]
+    fn serial_settings_effective_bounds_reject_non_finite_and_clamp() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let s = SerialSettings {
+                cursor_thickness: bad,
+                scroll_speed_multiplier: bad,
+                ..SerialSettings::default()
+            };
+            assert!(
+                (s.effective_cursor_thickness() - DEFAULT_CURSOR_THICKNESS).abs() < f32::EPSILON
+            );
+            assert!(
+                (s.effective_scroll_speed_multiplier() - DEFAULT_SCROLL_SPEED_MULTIPLIER).abs()
+                    < f32::EPSILON
+            );
+        }
+        let extreme = SerialSettings {
+            cursor_blink_interval_ms: 99_999,
+            cursor_thickness: 99.0,
+            scroll_speed_multiplier: 0.01,
+            ..SerialSettings::default()
+        };
+        assert_eq!(
+            extreme.effective_cursor_blink_interval_ms(),
+            MAX_CURSOR_BLINK_INTERVAL_MS
+        );
+        assert!((extreme.effective_cursor_thickness() - MAX_CURSOR_THICKNESS).abs() < f32::EPSILON);
+        assert!(
+            (extreme.effective_scroll_speed_multiplier() - MIN_SCROLL_SPEED_MULTIPLIER).abs()
+                < f32::EPSILON
         );
     }
 

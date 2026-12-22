@@ -35,6 +35,22 @@ pub fn set_topmost(handle: WindowHandle, topmost: bool) -> Result<(), String> {
     }
 }
 
+/// Query the OS caret blink half-period in milliseconds for cursor blink sync.
+///
+/// Returns `None` when the OS explicitly disables caret blinking (`INFINITE`).
+/// On non-Windows platforms this falls back to `Some(500)`.
+#[must_use]
+pub fn system_caret_blink_interval_ms() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        crate::win32::window::system_caret_blink_interval_ms()
+    }
+    #[cfg(not(windows))]
+    {
+        Some(500)
+    }
+}
+
 /// Check whether the current process has a visible or inherited console window.
 ///
 /// Used by native Windows tests to verify background tools spawned by
@@ -53,5 +69,12 @@ mod tests {
     fn window_handle_roundtrips_raw_value() {
         let handle = WindowHandle::from_raw(0x1234);
         assert_eq!(handle.raw(), 0x1234);
+    }
+
+    #[test]
+    fn system_caret_blink_interval_is_bounded_or_disabled() {
+        if let Some(ms) = system_caret_blink_interval_ms() {
+            assert!((100..=2_000).contains(&ms));
+        }
     }
 }

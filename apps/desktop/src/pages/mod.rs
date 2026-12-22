@@ -21,11 +21,13 @@ use duthub_proto::dto::{
     SandboxStatusDto, UsbDeviceDto, VideoModesDto,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::color_picker::ColorPickerState;
 use gpui_kit::component::resizable::{HandleEdge, ResizeHandle, resize_handle};
+use gpui_kit::component::slider::SliderState;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, AppContext, Context, Div, Empty, IntoElement, ParentElement, Pixels, SharedString,
-    Styled, Window, div, px,
+    AnyElement, AppContext, Context, Div, Empty, Entity, IntoElement, ParentElement, Pixels,
+    SharedString, Styled, Subscription, Window, div, px,
 };
 
 use crate::components::{
@@ -154,10 +156,73 @@ pub struct ConnectionUiState {
 /// Probe summary output stored per flash preset (`(exit_code, elapsed_ms, stdout, stderr)`).
 pub type FlashProbeOutput = Result<(Option<i32>, u128, String, String), String>;
 
+/// Cross-frame `gpui-kit` color picker entity paired with its last synchronized hex value.
+pub struct BoundColorPicker {
+    pub state: Entity<ColorPickerState>,
+    pub synced_hex: Option<String>,
+    _subscription: Subscription,
+}
+
+impl BoundColorPicker {
+    /// Wrap a color picker entity together with its change subscription.
+    #[must_use]
+    pub fn new(
+        state: Entity<ColorPickerState>,
+        synced_hex: Option<String>,
+        subscription: Subscription,
+    ) -> Self {
+        Self {
+            state,
+            synced_hex,
+            _subscription: subscription,
+        }
+    }
+}
+
+impl std::fmt::Debug for BoundColorPicker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundColorPicker")
+            .field("synced_hex", &self.synced_hex)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Cross-frame `gpui-kit` slider entity paired with its last synchronized numeric value.
+pub struct BoundSlider {
+    pub state: Entity<SliderState>,
+    pub synced_value: f32,
+    _subscription: Subscription,
+}
+
+impl BoundSlider {
+    /// Wrap a slider entity together with its change/release subscription.
+    #[must_use]
+    pub fn new(state: Entity<SliderState>, synced_value: f32, subscription: Subscription) -> Self {
+        Self {
+            state,
+            synced_value,
+            _subscription: subscription,
+        }
+    }
+}
+
+impl std::fmt::Debug for BoundSlider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundSlider")
+            .field("synced_value", &self.synced_value)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Client-side state for the full Settings overlay pages.
 #[derive(Debug, Default)]
 pub struct SettingsUiState {
     pub serial_rule_selected: usize,
+    pub selection_fg_picker: Option<BoundColorPicker>,
+    pub selection_bg_picker: Option<BoundColorPicker>,
+    pub cursor_blink_slider: Option<BoundSlider>,
+    pub cursor_thickness_slider: Option<BoundSlider>,
+    pub scroll_speed_slider: Option<BoundSlider>,
     pub tool_progress: HashMap<String, (u64, Option<u64>)>,
     pub tool_proxy_mode_draft: Option<DownloadProxyMode>,
     pub preset_editor_id: Option<String>,
@@ -181,6 +246,11 @@ pub struct SettingsUiState {
 impl SettingsUiState {
     /// Reset server-scoped caches when switching daemon targets.
     pub fn reset_for_target_switch(&mut self) {
+        self.selection_fg_picker = None;
+        self.selection_bg_picker = None;
+        self.cursor_blink_slider = None;
+        self.cursor_thickness_slider = None;
+        self.scroll_speed_slider = None;
         self.tool_progress.clear();
         self.tool_proxy_mode_draft = None;
         self.flash_probe_outputs.clear();

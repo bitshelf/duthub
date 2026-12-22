@@ -6,13 +6,18 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use duthub_core::ipc::{ChunkStyle, GarbleLevel, ScreenRow, ScreenSnapshot};
-use duthub_core::model::{SerialBackspace, SerialEnterEnding};
+use duthub_core::model::{
+    CursorBlinkSpeed, CursorShader, SerialBackspace, SerialEnterEnding, SerialSettings,
+    TerminalCursorStyle,
+};
 use duthub_proto::dto::SerialChunkDto;
 use gpui_kit::{
-    AnyElement, Div, FontWeight, Hsla, IntoElement, ParentElement, Pixels, Rgba, SharedString,
-    Styled, TextRun, Window, div, px,
+    Animation, AnimationExt, AnyElement, BoxShadow, Div, FontWeight, Hsla, IntoElement,
+    ParentElement, Pixels, Rgba, SharedString, Styled, TextRun, Window, div, ease_out_quint, point,
+    px,
 };
 use smallvec::SmallVec;
 
@@ -23,8 +28,61 @@ use crate::terminal_selection::TerminalSelection;
 use crate::theme::{self, Palette, ThemeMode};
 
 pub const DEFAULT_TERMINAL_FONT_SIZE: f32 = 12.5;
+pub const COPY_FLASH_DURATION: Duration = Duration::from_millis(260);
 const MAX_CHUNKS: usize = 2_000;
 const HISTORY_OVERLAP: usize = 128;
+
+/// Resolved selection foreground/background colors applied in terminal rendering and preview.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SelectionColors {
+    pub fg: Option<Rgba>,
+    pub bg: Rgba,
+}
+
+/// Active one-shot copy pulse overlay stored on a terminal buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyFlash {
+    pub selection: TerminalSelection,
+    pub generation: u64,
+}
+
+/// Per-row copy flash animation descriptor passed into segment rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyFlashVisual {
+    pub generation: u64,
+    pub keep_selection: bool,
+}
+
+/// Selection styling bundle passed into virtualized terminal row builders.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SelectionVisual {
+    pub colors: SelectionColors,
+    pub flash: Option<CopyFlashVisual>,
+}
+
+/// Resolved terminal cursor appearance and blink/shader parameters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorVisual {
+    pub style: TerminalCursorStyle,
+    pub blink_interval_ms: Option<u32>,
+    pub thickness: f32,
+    pub rounded_corners: bool,
+    pub shader: CursorShader,
+    pub typing_solid: bool,
+}
+
+impl Default for CursorVisual {
+    fn default() -> Self {
+        Self {
+            style: TerminalCursorStyle::Block,
+            blink_interval_ms: None,
+            thickness: 1.0,
+            rounded_corners: false,
+            shader: CursorShader::Off,
+            typing_solid: false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EarlierHistory {
@@ -107,6 +165,7 @@ pub struct TerminalBuffer {
     pub scrollback: Option<TerminalScrollback>,
     pub scrollback_pending: Option<uuid::Uuid>,
     pub selection: Option<TerminalSelection>,
+    pub copy_flash: Option<CopyFlash>,
     pub line_ending: &'static str,
     pub baud_draft: Option<String>,
     pub last_garbled_level: GarbleLevel,
@@ -137,6 +196,7 @@ impl TerminalBuffer {
         self.scrollback = None;
         self.scrollback_pending = None;
         self.selection = None;
+        self.copy_flash = None;
         self.disconnected_reason = None;
         self.min_seq = fence;
         self.seq = fence;
@@ -155,6 +215,7 @@ impl TerminalBuffer {
         self.scrollback = None;
         self.scrollback_pending = None;
         self.selection = None;
+        self.copy_flash = None;
         self.screen_text.clear();
         self.last_garbled_level = GarbleLevel::Clean;
         self.scroll_to_bottom_pending = true;
@@ -397,6 +458,9 @@ impl TerminalBuffer {
         if let Some(selection) = self.selection.as_mut() {
             selection.shift_rows(added);
         }
+        if let Some(flash) = self.copy_flash.as_mut() {
+            flash.selection.shift_rows(added);
+        }
         added
     }
 
@@ -589,11 +653,28 @@ pub fn normalize_paste_bytes(text: &str) -> Vec<u8> {
     text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
 }
 
-/// Sanitize clipboard text for serial paste and wrap with bracketed paste escapes when active.
+/// Sanitize clipboard text for serial paste, optionally trimming trailing whitespace,
+/// and wrap with bracketed paste escapes when active.
 #[must_use]
-pub fn prepare_paste_bytes(raw: &str, bracketed_paste: bool) -> Option<Vec<u8>> {
+pub fn prepare_paste_bytes(
+    raw: &str,
+    bracketed_paste: bool,
+    trim_trailing_whitespace: bool,
+) -> Option<Vec<u8>> {
     let mut text = raw.replace("\r\n", "\r").replace('\n', "\r");
     text.retain(|ch| !ch.is_control() || matches!(ch, '\r' | '\t'));
+    if trim_trailing_whitespace {
+        let mut trimmed = String::with_capacity(text.len());
+        for (idx, line) in text.split('\r').enumerate() {
+            if idx > 0 {
+                trimmed.push('\r');
+            }
+            trimmed.push_str(line.trim_end_matches(|ch: char| ch.is_whitespace() && ch != '\r'));
+        }
+        let final_len = trimmed.trim_end().len();
+        trimmed.truncate(final_len);
+        text = trimmed;
+    }
     if text.is_empty() {
         return None;
     }
@@ -713,18 +794,300 @@ pub fn terminal_selection_bg(p: &Palette, mode: ThemeMode) -> Rgba {
     }
 }
 
+/// Resolve effective selection foreground and background colors from serial settings and theme.
+#[must_use]
+pub fn resolve_selection_colors(
+    serial: &SerialSettings,
+    p: &Palette,
+    mode: ThemeMode,
+) -> SelectionColors {
+    let fg = serial
+        .selection_foreground
+        .as_deref()
+        .and_then(theme::parse_hex_color);
+    let bg = serial
+        .selection_background
+        .as_deref()
+        .and_then(theme::parse_hex_color)
+        .unwrap_or_else(|| terminal_selection_bg(p, mode));
+    SelectionColors { fg, bg }
+}
+
+/// Resolve effective cursor shape, blink interval, thickness, corner rounding, and shader.
+#[must_use]
+pub fn resolve_cursor_visual(
+    serial: &SerialSettings,
+    device_style: Option<TerminalCursorStyle>,
+    system_blink_ms: Option<u32>,
+    typing_solid: bool,
+) -> CursorVisual {
+    let style = if serial.cursor_force_style {
+        serial.cursor_style
+    } else {
+        device_style.unwrap_or(serial.cursor_style)
+    };
+    let blink_interval_ms = if serial.cursor_blink {
+        match serial.cursor_blink_speed {
+            CursorBlinkSpeed::System => system_blink_ms,
+            CursorBlinkSpeed::Slow | CursorBlinkSpeed::Normal | CursorBlinkSpeed::Fast => {
+                serial.cursor_blink_speed.preset_interval_ms()
+            }
+            CursorBlinkSpeed::Custom => Some(serial.effective_cursor_blink_interval_ms()),
+        }
+    } else {
+        None
+    };
+    let thickness = serial.effective_cursor_thickness();
+    CursorVisual {
+        style,
+        blink_interval_ms,
+        thickness,
+        rounded_corners: serial.cursor_rounded_corners,
+        shader: serial.cursor_shader,
+        typing_solid,
+    }
+}
+
+fn lerp_rgba(from: Rgba, to: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    Rgba {
+        r: from.r * inv + to.r * t,
+        g: from.g * inv + to.g * t,
+        b: from.b * inv + to.b * t,
+        a: from.a * inv + to.a * t,
+    }
+}
+
+fn cursor_glow_shadow(accent: Rgba, alpha: f32, blur: f32, spread: f32) -> BoxShadow {
+    BoxShadow {
+        color: Rgba { a: alpha, ..accent }.into(),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(blur),
+        spread_radius: px(spread),
+        inset: false,
+    }
+}
+
+fn cursor_alpha_for_phase(cursor: CursorVisual, phase: f32) -> f32 {
+    if cursor.typing_solid {
+        return 1.0;
+    }
+    let blinking = cursor.blink_interval_ms.is_some();
+    match (cursor.shader, blinking) {
+        (CursorShader::SmoothFade, true) => {
+            let wave = (phase * std::f32::consts::TAU).cos() * 0.5 + 0.5;
+            0.15 + 0.85 * wave
+        }
+        (CursorShader::Pulse, true) => {
+            if phase < 0.5 {
+                let sub = phase * 2.0;
+                let wave = (sub * std::f32::consts::TAU).cos() * 0.5 + 0.5;
+                0.55 + 0.45 * wave
+            } else {
+                0.0
+            }
+        }
+        (CursorShader::Pulse, false) => {
+            let wave = (phase * std::f32::consts::TAU).cos() * 0.5 + 0.5;
+            0.55 + 0.45 * wave
+        }
+        (CursorShader::Off | CursorShader::Glow, true) => {
+            if phase < 0.5 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        (CursorShader::Off | CursorShader::Glow | CursorShader::SmoothFade, false) => 1.0,
+    }
+}
+
+fn render_cursor_segment(
+    text: String,
+    default_fg: Rgba,
+    row_height: Pixels,
+    cursor: CursorVisual,
+    p: &Palette,
+    anim_id: SharedString,
+) -> AnyElement {
+    let accent = p.accent;
+    let contrast = p.accent_contrast;
+    let thickness = cursor.thickness;
+    let rounded = cursor.rounded_corners;
+    let shader = cursor.shader;
+    let needs_anim = !cursor.typing_solid
+        && (cursor.blink_interval_ms.is_some() || matches!(shader, CursorShader::Pulse));
+    let cycle_ms = match cursor.blink_interval_ms {
+        Some(ms) => u64::from(ms).saturating_mul(2).max(200),
+        None => 1_200,
+    };
+
+    let build_cell = move |alpha: f32| -> Div {
+        let fg = if cursor.style == TerminalCursorStyle::Block {
+            lerp_rgba(default_fg, contrast, alpha)
+        } else {
+            default_fg
+        };
+        let mut cell = div()
+            .relative()
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .h(row_height)
+            .text_color(fg);
+
+        let indicator_color = Rgba {
+            a: accent.a * alpha,
+            ..accent
+        };
+        let apply_shader = |mut el: Div| -> Div {
+            match shader {
+                CursorShader::Glow => {
+                    el = el.shadow(vec![cursor_glow_shadow(accent, 0.65 * alpha, 8.0, 1.0)]);
+                }
+                CursorShader::Pulse => {
+                    el = el.shadow(vec![cursor_glow_shadow(
+                        accent,
+                        0.75 * alpha,
+                        6.0 + 4.0 * alpha,
+                        1.0,
+                    )]);
+                }
+                CursorShader::SmoothFade => {
+                    el = el.shadow(vec![cursor_glow_shadow(accent, 0.45 * alpha, 6.0, 0.5)]);
+                }
+                CursorShader::Off => {}
+            }
+            el
+        };
+
+        match cursor.style {
+            TerminalCursorStyle::Block => {
+                cell = cell.bg(indicator_color);
+                if rounded {
+                    cell = cell.rounded(px(2.5));
+                }
+                cell = apply_shader(cell);
+                cell.child(SharedString::from(text.clone()))
+            }
+            TerminalCursorStyle::Bar => {
+                let width = (2.0 * thickness).clamp(1.0, 8.0);
+                let mut bar = div()
+                    .absolute()
+                    .left_0()
+                    .top(px(1.0))
+                    .bottom(px(1.0))
+                    .w(px(width))
+                    .bg(indicator_color);
+                if rounded {
+                    bar = bar.rounded(px(1.5));
+                }
+                bar = apply_shader(bar);
+                cell.child(SharedString::from(text.clone())).child(bar)
+            }
+            TerminalCursorStyle::Underline => {
+                let height = (2.0 * thickness).clamp(1.0, 8.0);
+                let mut bar = div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(0.5))
+                    .h(px(height))
+                    .bg(indicator_color);
+                if rounded {
+                    bar = bar.rounded(px(1.5));
+                }
+                bar = apply_shader(bar);
+                cell.child(SharedString::from(text.clone())).child(bar)
+            }
+            TerminalCursorStyle::Hollow => {
+                let border = (1.0 * thickness).clamp(1.0, 4.0);
+                let mut outline = div()
+                    .absolute()
+                    .inset_0()
+                    .border(px(border))
+                    .border_color(indicator_color);
+                if rounded {
+                    outline = outline.rounded(px(2.5));
+                }
+                outline = apply_shader(outline);
+                cell.child(SharedString::from(text.clone())).child(outline)
+            }
+        }
+    };
+
+    if needs_anim {
+        let animation = Animation::new(Duration::from_millis(cycle_ms)).repeat_synced();
+        div()
+            .flex_shrink_0()
+            .child(build_cell(1.0))
+            .with_animation(anim_id, animation, move |_, delta| {
+                let alpha = cursor_alpha_for_phase(cursor, delta);
+                div().flex_shrink_0().child(build_cell(alpha))
+            })
+            .into_any_element()
+    } else {
+        build_cell(1.0).into_any_element()
+    }
+}
+
+fn render_selected_segment(
+    text: String,
+    base_fg: Rgba,
+    selection_visual: SelectionVisual,
+    p: &Palette,
+    anim_id: SharedString,
+) -> AnyElement {
+    let rest_background = selection_visual.colors.bg;
+    let rest_text = selection_visual.colors.fg.unwrap_or(base_fg);
+    if let Some(flash) = selection_visual.flash {
+        let pulse_background = Rgba {
+            a: 0.82,
+            ..p.accent
+        };
+        let pulse_text = p.accent_contrast;
+        let (final_background, final_text) = if flash.keep_selection {
+            (rest_background, rest_text)
+        } else {
+            (Rgba { a: 0.0, ..p.accent }, base_fg)
+        };
+        let animation = Animation::new(COPY_FLASH_DURATION).with_easing(ease_out_quint());
+        div()
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .bg(final_background)
+            .text_color(final_text)
+            .child(SharedString::from(text))
+            .with_animation(anim_id, animation, move |el, delta| {
+                el.bg(lerp_rgba(pulse_background, final_background, delta))
+                    .text_color(lerp_rgba(pulse_text, final_text, delta))
+            })
+            .into_any_element()
+    } else {
+        div()
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .bg(rest_background)
+            .text_color(rest_text)
+            .child(SharedString::from(text))
+            .into_any_element()
+    }
+}
+
 /// Build one virtualized snapshot row item with prompt rules, cursor cell, search hits, and selection.
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
-    reason = "virtualized row builder receives row metadata, match highlights, selection range, font metrics, and palette"
+    reason = "virtualized row builder receives row metadata, match highlights, selection/cursor visuals, font metrics, and palette"
 )]
 pub fn render_snapshot_row_item(
+    row_idx: usize,
     row: &ScreenRow,
     cursor_char: Option<u32>,
     rules: &[CompiledRule],
     selection: Option<(usize, usize)>,
-    selection_bg: Rgba,
+    selection_visual: SelectionVisual,
+    cursor_visual: CursorVisual,
     search: RowMatches<'_>,
     row_height: Pixels,
     font_size: Pixels,
@@ -757,40 +1120,60 @@ pub fn render_snapshot_row_item(
             .into_any_element();
     }
     el.flex()
-        .children(segments.into_iter().map(|seg| {
-            let mut cell = div().flex_shrink_0().whitespace_nowrap();
+        .children(segments.into_iter().enumerate().map(|(seg_idx, seg)| {
+            let fg = seg
+                .color
+                .as_deref()
+                .and_then(theme::parse_hex_color)
+                .unwrap_or(default_fg);
             if seg.is_cursor {
-                cell = cell.bg(p.accent).text_color(p.accent_contrast);
-            } else {
-                let fg = seg
-                    .color
-                    .as_deref()
-                    .and_then(theme::parse_hex_color)
-                    .unwrap_or(default_fg);
-                cell = cell.text_color(fg);
-                if seg.selected {
-                    cell = cell.bg(selection_bg);
-                } else if let Some(style) = seg.search_match {
-                    cell = match style {
-                        SearchStyle::Current => cell
-                            .bg(p.current_match)
-                            .text_color(p.current_match_fg)
-                            .underline(),
-                        SearchStyle::Ordinary => cell.bg(p.match_).text_color(p.match_fg),
-                    };
-                }
+                return render_cursor_segment(
+                    seg.text,
+                    fg,
+                    row_height,
+                    cursor_visual,
+                    p,
+                    SharedString::from(format!("term-cursor-{row_idx}-{seg_idx}")),
+                );
             }
-            cell.child(SharedString::from(seg.text))
+            if seg.selected {
+                return render_selected_segment(
+                    seg.text,
+                    fg,
+                    selection_visual,
+                    p,
+                    SharedString::from(format!(
+                        "copy-flash-{}-{row_idx}-{seg_idx}",
+                        selection_visual.flash.map_or(0, |f| f.generation)
+                    )),
+                );
+            }
+            let mut cell = div().flex_shrink_0().whitespace_nowrap().text_color(fg);
+            if let Some(style) = seg.search_match {
+                cell = match style {
+                    SearchStyle::Current => cell
+                        .bg(p.current_match)
+                        .text_color(p.current_match_fg)
+                        .underline(),
+                    SearchStyle::Ordinary => cell.bg(p.match_).text_color(p.match_fg),
+                };
+            }
+            cell.child(SharedString::from(seg.text)).into_any_element()
         }))
         .into_any_element()
 }
 
 /// Build one virtualized chunk/annotation row item supporting selection and search hits.
 #[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "virtualized chunk builder receives row index, chunk payload, selection visual, search matches, font metrics, and palette"
+)]
 pub fn render_chunk_line_item(
+    row_idx: usize,
     chunk: &SerialChunkDto,
     selection: Option<(usize, usize)>,
-    selection_bg: Rgba,
+    selection_visual: SelectionVisual,
     search: RowMatches<'_>,
     row_height: Pixels,
     font_size: Pixels,
@@ -822,11 +1205,21 @@ pub fn render_chunk_line_item(
             .into_any_element();
     }
     el.flex()
-        .children(segments.into_iter().map(|seg| {
-            let mut cell = div().flex_shrink_0().whitespace_nowrap().text_color(fg);
+        .children(segments.into_iter().enumerate().map(|(seg_idx, seg)| {
             if seg.selected {
-                cell = cell.bg(selection_bg);
-            } else if let Some(style) = seg.search_match {
+                return render_selected_segment(
+                    seg.text,
+                    fg,
+                    selection_visual,
+                    p,
+                    SharedString::from(format!(
+                        "copy-flash-chunk-{}-{row_idx}-{seg_idx}",
+                        selection_visual.flash.map_or(0, |f| f.generation)
+                    )),
+                );
+            }
+            let mut cell = div().flex_shrink_0().whitespace_nowrap().text_color(fg);
+            if let Some(style) = seg.search_match {
                 cell = match style {
                     SearchStyle::Current => cell
                         .bg(p.current_match)
@@ -835,7 +1228,70 @@ pub fn render_chunk_line_item(
                     SearchStyle::Ordinary => cell.bg(p.match_).text_color(p.match_fg),
                 };
             }
-            cell.child(SharedString::from(seg.text))
+            cell.child(SharedString::from(seg.text)).into_any_element()
+        }))
+        .into_any_element()
+}
+
+/// Build one plain-text terminal fallback line item supporting selection and copy flash.
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "virtualized plain-line builder matches chunk row builder parameters"
+)]
+pub fn render_plain_line_item(
+    row_idx: usize,
+    line: &str,
+    selection: Option<(usize, usize)>,
+    selection_visual: SelectionVisual,
+    search: RowMatches<'_>,
+    row_height: Pixels,
+    font_size: Pixels,
+    p: &Palette,
+) -> AnyElement {
+    let fg = p.term_fg;
+    let el = div()
+        .h(row_height)
+        .overflow_hidden()
+        .pr(px(19.))
+        .line_height(row_height)
+        .text_size(font_size)
+        .whitespace_nowrap()
+        .text_color(fg);
+    let segments = row_segments_with_selection(line, &[], None, selection, search);
+    if segments.is_empty() {
+        return el.child(" ").into_any_element();
+    }
+    if segments.len() == 1 && !segments[0].selected && segments[0].search_match.is_none() {
+        return el
+            .child(SharedString::from(segments[0].text.clone()))
+            .into_any_element();
+    }
+    el.flex()
+        .children(segments.into_iter().enumerate().map(|(seg_idx, seg)| {
+            if seg.selected {
+                return render_selected_segment(
+                    seg.text,
+                    fg,
+                    selection_visual,
+                    p,
+                    SharedString::from(format!(
+                        "copy-flash-plain-{}-{row_idx}-{seg_idx}",
+                        selection_visual.flash.map_or(0, |f| f.generation)
+                    )),
+                );
+            }
+            let mut cell = div().flex_shrink_0().whitespace_nowrap().text_color(fg);
+            if let Some(style) = seg.search_match {
+                cell = match style {
+                    SearchStyle::Current => cell
+                        .bg(p.current_match)
+                        .text_color(p.current_match_fg)
+                        .underline(),
+                    SearchStyle::Ordinary => cell.bg(p.match_).text_color(p.match_fg),
+                };
+            }
+            cell.child(SharedString::from(seg.text)).into_any_element()
         }))
         .into_any_element()
 }
@@ -854,6 +1310,13 @@ pub fn render_snapshot_rows(
         .flatten();
     let row_height = px((font_size * 1.42).max(16.0));
     let font_px = px(font_size);
+    let default_selection = SelectionVisual {
+        colors: SelectionColors {
+            fg: None,
+            bg: Rgba::default(),
+        },
+        flash: None,
+    };
 
     snapshot
         .rows
@@ -874,11 +1337,13 @@ pub fn render_snapshot_rows(
                 current: None,
             };
             render_snapshot_row_item(
+                row_idx,
                 row,
                 cursor_char,
                 rules,
                 None,
-                Rgba::default(),
+                default_selection,
+                CursorVisual::default(),
                 matches,
                 row_height,
                 font_px,
@@ -897,13 +1362,22 @@ pub fn render_chunk_lines(
 ) -> Vec<AnyElement> {
     let row_height = px((font_size * 1.42).max(16.0));
     let font_px = px(font_size);
+    let default_selection = SelectionVisual {
+        colors: SelectionColors {
+            fg: None,
+            bg: Rgba::default(),
+        },
+        flash: None,
+    };
     chunks
         .iter()
-        .map(|chunk| {
+        .enumerate()
+        .map(|(row_idx, chunk)| {
             render_chunk_line_item(
+                row_idx,
                 chunk,
                 None,
-                Rgba::default(),
+                default_selection,
                 RowMatches::default(),
                 row_height,
                 font_px,
@@ -952,14 +1426,107 @@ mod tests {
     fn paste_normalization_and_bracketed_sanitization() {
         assert_eq!(normalize_paste_bytes("a\r\nb\nc"), b"a\rb\rc");
         assert_eq!(
-            prepare_paste_bytes("a\r\nb\nc", true).as_deref(),
+            prepare_paste_bytes("a\r\nb\nc", true, false).as_deref(),
             Some(&b"\x1b[200~a\rb\rc\x1b[201~"[..])
         );
         assert_eq!(
-            prepare_paste_bytes("a\x07b\tc", false).as_deref(),
+            prepare_paste_bytes("a\x07b\tc", false, false).as_deref(),
             Some(&b"ab\tc"[..])
         );
-        assert_eq!(prepare_paste_bytes("\x07\x1b", true), None);
+        assert_eq!(prepare_paste_bytes("\x07\x1b", true, false), None);
+
+        // Trailing whitespace trimming strips per-line horizontal blanks AND final newlines.
+        assert_eq!(
+            prepare_paste_bytes("echo hi  \t\r\nls -la   \n\n  ", false, true).as_deref(),
+            Some(&b"echo hi\rls -la"[..])
+        );
+        assert_eq!(
+            prepare_paste_bytes("echo hi  \n", false, false).as_deref(),
+            Some(&b"echo hi  \r"[..])
+        );
+        assert_eq!(prepare_paste_bytes("   \t\r\n  ", false, true), None);
+    }
+
+    #[test]
+    fn selection_colors_and_cursor_visual_resolve_from_settings() {
+        let p = ThemeMode::CatppuccinMocha.palette();
+        let defaults = SerialSettings::default();
+        let theme_colors = resolve_selection_colors(&defaults, p, ThemeMode::CatppuccinMocha);
+        assert_eq!(theme_colors.fg, None);
+        assert_eq!(
+            theme_colors.bg,
+            terminal_selection_bg(p, ThemeMode::CatppuccinMocha)
+        );
+
+        let custom = SerialSettings {
+            selection_foreground: Some("#112233".into()),
+            selection_background: Some("#44556680".into()),
+            ..SerialSettings::default()
+        };
+        let custom_colors = resolve_selection_colors(&custom, p, ThemeMode::CatppuccinMocha);
+        assert_eq!(custom_colors.fg, theme::parse_hex_color("#112233"));
+        assert_eq!(
+            custom_colors.bg,
+            theme::parse_hex_color("#44556680").unwrap()
+        );
+
+        let invalid = SerialSettings {
+            selection_foreground: Some("not-a-color".into()),
+            selection_background: Some("#xyz".into()),
+            ..SerialSettings::default()
+        };
+        let fallback_colors = resolve_selection_colors(&invalid, p, ThemeMode::CatppuccinMocha);
+        assert_eq!(fallback_colors.fg, None);
+        assert_eq!(
+            fallback_colors.bg,
+            terminal_selection_bg(p, ThemeMode::CatppuccinMocha)
+        );
+
+        // Device style respected unless force_style is enabled.
+        let respecting = resolve_cursor_visual(
+            &defaults,
+            Some(TerminalCursorStyle::Underline),
+            Some(620),
+            false,
+        );
+        assert_eq!(respecting.style, TerminalCursorStyle::Underline);
+        assert_eq!(respecting.blink_interval_ms, Some(620));
+
+        let forced = SerialSettings {
+            cursor_style: TerminalCursorStyle::Bar,
+            cursor_force_style: true,
+            cursor_blink_speed: CursorBlinkSpeed::Custom,
+            cursor_blink_interval_ms: 9_999,
+            cursor_thickness: 9.0,
+            cursor_rounded_corners: true,
+            cursor_shader: CursorShader::Glow,
+            ..SerialSettings::default()
+        };
+        let resolved_forced = resolve_cursor_visual(
+            &forced,
+            Some(TerminalCursorStyle::Underline),
+            Some(500),
+            true,
+        );
+        assert_eq!(resolved_forced.style, TerminalCursorStyle::Bar);
+        assert_eq!(resolved_forced.blink_interval_ms, Some(2_000));
+        assert!((resolved_forced.thickness - 3.0).abs() < f32::EPSILON);
+        assert!(resolved_forced.rounded_corners);
+        assert_eq!(resolved_forced.shader, CursorShader::Glow);
+        assert!(resolved_forced.typing_solid);
+        assert_eq!(
+            resolve_cursor_visual(
+                &SerialSettings {
+                    cursor_blink: false,
+                    ..SerialSettings::default()
+                },
+                None,
+                Some(500),
+                false,
+            )
+            .blink_interval_ms,
+            None
+        );
     }
 
     #[test]
@@ -989,6 +1556,10 @@ mod tests {
         sel.update(TextPoint { row: 12, col: 2 }, "112");
         sel.dragging = false;
         buf.selection = Some(sel);
+        buf.copy_flash = Some(CopyFlash {
+            selection: sel,
+            generation: 7,
+        });
 
         let added = buf.prepend_terminal_history(
             ScreenSnapshot {
@@ -1004,6 +1575,12 @@ mod tests {
             buf.selection.unwrap().normalized(),
             (TextPoint { row: 60, col: 0 }, TextPoint { row: 62, col: 2 })
         );
+        assert_eq!(
+            buf.copy_flash.unwrap().selection.normalized(),
+            (TextPoint { row: 60, col: 0 }, TextPoint { row: 62, col: 2 })
+        );
+        buf.reset_display();
+        assert!(buf.copy_flash.is_none());
 
         // New output does not snap while dragging
         let mut dragging = TerminalSelection::start_char(TextPoint { row: 5, col: 0 });

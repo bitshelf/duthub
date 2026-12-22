@@ -11,9 +11,10 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, ClipboardItem, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled,
-    TestSupportExt, Window, anchored, deferred, div, px, uniform_list,
+    AnyElement, ClipboardItem, Context, DispatchPhase, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, SharedString,
+    StatefulInteractiveElement, Styled, TestSupportExt, Window, anchored, canvas, deferred, div,
+    px, uniform_list,
 };
 
 use crate::components::copy_text;
@@ -26,16 +27,48 @@ use crate::terminal_selection::{
     RowHit, SelectionGranularity, TerminalSelection, TextPoint, hit_test_row,
 };
 use crate::terminal_view::{
-    TerminalBuffer, TerminalListItem, arrow_escape_prefix, prepare_paste_bytes,
-    render_chunk_line_item, render_snapshot_row_item, serial_backspace_byte, serial_enter_bytes,
-    terminal_col_for_x, terminal_grid_for, terminal_row_height, terminal_selection_bg,
+    COPY_FLASH_DURATION, CopyFlash, CopyFlashVisual, SelectionVisual, TerminalBuffer,
+    TerminalListItem, arrow_escape_prefix, prepare_paste_bytes, render_chunk_line_item,
+    render_plain_line_item, render_snapshot_row_item, resolve_cursor_visual,
+    resolve_selection_colors, serial_backspace_byte, serial_enter_bytes, terminal_col_for_x,
+    terminal_grid_for, terminal_row_height,
 };
 use crate::theme::{self, Palette};
 use crate::workbench::Workbench;
 
 const LIVE_SCROLLBACK_CAP_HINT: usize = 400;
 const GARBLE_BAUD_CHOICES: [u32; 4] = [9_600, 115_200, 921_600, 1_500_000];
+const AUTOSCROLL_DRAG_THRESHOLD_PX: f32 = 6.0;
+const AUTOSCROLL_DEADZONE_PX: f32 = 8.0;
+const TYPING_SOLID_WINDOW_MS: u64 = 400;
 pub(crate) const TERMINAL_KEY_CONTEXT: &str = "DuthubTerminal";
+
+/// Target scrollable terminal viewport for smooth scroll and wheel-click autoscroll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WheelScrollTarget {
+    MainTerminal,
+    SideShell,
+}
+
+/// Smooth-scrolling interpolation state per terminal viewport.
+#[derive(Debug, Default)]
+pub(crate) struct SmoothScrollState {
+    pub(crate) target_y: f32,
+    pub(crate) active: bool,
+    pub(crate) generation: u64,
+}
+
+/// Active or pending middle-button autoscroll session.
+#[derive(Debug, Clone)]
+pub(crate) struct WheelAutoscroll {
+    pub(crate) target: WheelScrollTarget,
+    pub(crate) dut_id: String,
+    pub(crate) origin: Point<Pixels>,
+    pub(crate) current: Point<Pixels>,
+    pub(crate) scrolling: bool,
+    pub(crate) sticky: bool,
+    pub(crate) generation: u64,
+}
 
 gpui_kit::actions!(duthub_terminal, [TerminalTab, TerminalBackTab]);
 
@@ -170,6 +203,8 @@ impl Workbench {
     }
 
     pub(crate) fn reset_terminal_scroll(&mut self) {
+        self.smooth_scroll_main.active = false;
+        self.smooth_scroll_main.target_y = 0.0;
         let base_handle = {
             let mut state = self.terminal_scroll.0.borrow_mut();
             state.deferred_scroll_to_item = None;
@@ -183,16 +218,356 @@ impl Workbench {
         if !self.settings.terminal.jump_to_latest {
             return;
         }
+        self.smooth_scroll_main.active = false;
         if let Some(dut_id) = self.active_tab_dut.as_deref()
             && let Some(buf) = self.terminals.get_mut(dut_id)
         {
             let had_scrollback = buf.scrollback.take().is_some();
             if buf.scrollback_pending.take().is_some() || had_scrollback {
                 buf.selection = None;
+                buf.copy_flash = None;
             }
             buf.scroll_to_bottom_pending = true;
         }
         self.terminal_scroll.scroll_to_bottom();
+    }
+
+    pub(crate) fn is_cursor_typing_solid(&self) -> bool {
+        self.last_terminal_key_at.is_some_and(|at| {
+            at.elapsed() < std::time::Duration::from_millis(TYPING_SOLID_WINDOW_MS)
+        })
+    }
+
+    pub(crate) fn note_terminal_key_input(&mut self, cx: &mut Context<Self>) {
+        self.last_terminal_key_at = Some(std::time::Instant::now());
+        self.typing_solid_gen = self.typing_solid_gen.wrapping_add(1);
+        let generation = self.typing_solid_gen;
+        if self.settings.serial.cursor_blink
+            || matches!(
+                self.settings.serial.cursor_shader,
+                duthub_core::model::CursorShader::Pulse
+            )
+        {
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(
+                        TYPING_SOLID_WINDOW_MS + 20,
+                    ))
+                    .await;
+                // Ignore if the workbench entity was dropped before the timer fired.
+                let _ = weak.update(cx, |this, cx| {
+                    if this.typing_solid_gen == generation {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub(crate) fn cancel_scroll_sessions(&mut self) {
+        self.wheel_autoscroll = None;
+        self.smooth_scroll_main.active = false;
+        self.smooth_scroll_shell.active = false;
+    }
+
+    fn scroll_handle_for(&self, target: WheelScrollTarget) -> gpui_kit::ScrollHandle {
+        match target {
+            WheelScrollTarget::MainTerminal => self.terminal_scroll.0.borrow().base_handle.clone(),
+            WheelScrollTarget::SideShell => self.side_panel.shell_scroll.clone(),
+        }
+    }
+
+    fn smooth_scroll_mut(&mut self, target: WheelScrollTarget) -> &mut SmoothScrollState {
+        match target {
+            WheelScrollTarget::MainTerminal => &mut self.smooth_scroll_main,
+            WheelScrollTarget::SideShell => &mut self.smooth_scroll_shell,
+        }
+    }
+
+    fn schedule_smooth_scroll_frame(
+        target: WheelScrollTarget,
+        generation: u64,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.entity().downgrade();
+        window.on_next_frame(move |window, cx| {
+            // Ignore if the workbench entity was dropped before the next frame.
+            let _ = weak.update(cx, |this, cx| {
+                let handle = this.scroll_handle_for(target);
+                let (active, current_gen, target_y) = {
+                    let state = this.smooth_scroll_mut(target);
+                    (state.active, state.generation, state.target_y)
+                };
+                if !active || current_gen != generation {
+                    return;
+                }
+                if !this.settings.serial.smooth_scrolling || !target_y.is_finite() {
+                    this.smooth_scroll_mut(target).active = false;
+                    return;
+                }
+                let mut offset = handle.offset();
+                let cur_y = f32::from(offset.y);
+                let max_y = f32::from(handle.max_offset().y).max(0.0);
+                let clamped_target = target_y.clamp(-max_y, 0.0);
+                let diff = clamped_target - cur_y;
+                if diff.abs() < 0.5 {
+                    offset.y = px(clamped_target);
+                    handle.set_offset(offset);
+                    let state = this.smooth_scroll_mut(target);
+                    state.active = false;
+                    state.target_y = clamped_target;
+                    cx.notify();
+                    return;
+                }
+                offset.y = px(cur_y + diff * 0.28);
+                handle.set_offset(offset);
+                this.smooth_scroll_mut(target).target_y = clamped_target;
+                Self::schedule_smooth_scroll_frame(target, generation, window, cx);
+                cx.notify();
+            });
+        });
+    }
+
+    pub(crate) fn handle_viewport_scroll(
+        &mut self,
+        target: WheelScrollTarget,
+        dut_id: &str,
+        event: &gpui_kit::ScrollEvent,
+        row_height: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.overlay_blocks_terminal(window, cx) {
+            return false;
+        }
+        if (event.modifiers.control || event.modifiers.platform)
+            && self.settings.serial.ctrl_scroll_changes_font_size
+        {
+            let dy = f32::from(event.delta.pixel_delta(row_height).y);
+            if dy > 0.0 {
+                self.adjust_font_size(0.5);
+            } else if dy < 0.0 {
+                self.adjust_font_size(-0.5);
+            }
+            cx.notify();
+            return true;
+        }
+        let raw_y = event.delta.pixel_delta(row_height).y;
+        if raw_y == px(0.0) {
+            return false;
+        }
+        if self.wheel_autoscroll.take().is_some() {
+            cx.notify();
+        }
+        let mult = self.settings.serial.effective_scroll_speed_multiplier();
+        let scaled_y = raw_y * mult;
+        if target == WheelScrollTarget::MainTerminal {
+            self.scroll_terminal_history(dut_id, scaled_y, row_height, cx);
+        }
+        let handle = self.scroll_handle_for(target);
+        let mut offset = handle.offset();
+        let cur_y = f32::from(offset.y);
+        let max_y = f32::from(handle.max_offset().y).max(0.0);
+        if self.settings.serial.smooth_scrolling && !cx.reduce_motion() && !event.delta.precise() {
+            let (launch_gen, _) = {
+                let state = self.smooth_scroll_mut(target);
+                let base = if state.active { state.target_y } else { cur_y };
+                state.target_y = (base + f32::from(scaled_y)).clamp(-max_y, 0.0);
+                if state.active {
+                    (None, state.target_y)
+                } else {
+                    state.active = true;
+                    state.generation = state.generation.wrapping_add(1);
+                    (Some(state.generation), state.target_y)
+                }
+            };
+            if let Some(generation) = launch_gen {
+                Self::schedule_smooth_scroll_frame(target, generation, window, cx);
+            }
+        } else {
+            self.smooth_scroll_mut(target).active = false;
+            offset.y = px((cur_y + f32::from(scaled_y)).clamp(-max_y, 0.0));
+            handle.set_offset(offset);
+            cx.notify();
+        }
+        true
+    }
+
+    fn schedule_autoscroll_tick(
+        generation: u64,
+        row_height: Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.entity().downgrade();
+        window.on_next_frame(move |window, cx| {
+            // Ignore if the workbench entity was dropped before the next frame.
+            let _ = weak.update(cx, |this, cx| {
+                let Some(active) = this.wheel_autoscroll.clone() else {
+                    return;
+                };
+                if !active.scrolling || active.generation != generation {
+                    return;
+                }
+                let target_active = match active.target {
+                    WheelScrollTarget::MainTerminal => {
+                        this.active_tab_dut.as_deref() == Some(active.dut_id.as_str())
+                    }
+                    WheelScrollTarget::SideShell => {
+                        this.side_panel.shell_open
+                            && this.active_tab_dut.as_deref() == Some(active.dut_id.as_str())
+                    }
+                };
+                if this.overlay_blocks_terminal(window, cx)
+                    || !this.settings.serial.scroll_with_wheel_click
+                    || !target_active
+                {
+                    this.wheel_autoscroll = None;
+                    cx.notify();
+                    return;
+                }
+                let dy = f32::from(active.current.y - active.origin.y);
+                let mag = dy.abs();
+                if mag > AUTOSCROLL_DEADZONE_PX {
+                    let mult = this.settings.serial.effective_scroll_speed_multiplier();
+                    let step = -dy.signum() * ((mag - AUTOSCROLL_DEADZONE_PX) * 0.14 * mult);
+                    if active.target == WheelScrollTarget::MainTerminal {
+                        this.scroll_terminal_history(&active.dut_id, px(step), row_height, cx);
+                    }
+                    let handle = this.scroll_handle_for(active.target);
+                    let mut offset = handle.offset();
+                    let max_y = f32::from(handle.max_offset().y).max(0.0);
+                    offset.y = px((f32::from(offset.y) + step).clamp(-max_y, 0.0));
+                    handle.set_offset(offset);
+                    cx.notify();
+                }
+                Self::schedule_autoscroll_tick(generation, row_height, window, cx);
+            });
+        });
+    }
+
+    pub(crate) fn handle_viewport_middle_down(
+        &mut self,
+        target: WheelScrollTarget,
+        dut_id: &str,
+        position: Point<Pixels>,
+        row_height: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.wheel_autoscroll.as_ref().is_some_and(|w| w.sticky) {
+            self.wheel_autoscroll = None;
+            return;
+        }
+        match (
+            self.settings.serial.scroll_with_wheel_click,
+            self.settings.serial.paste_on_middle_click,
+        ) {
+            (false, false) => {}
+            (false, true) => self.paste_into_target(target, dut_id, cx),
+            (true, false) => {
+                self.wheel_autoscroll_gen = self.wheel_autoscroll_gen.wrapping_add(1);
+                let generation = self.wheel_autoscroll_gen;
+                self.smooth_scroll_mut(target).active = false;
+                self.wheel_autoscroll = Some(WheelAutoscroll {
+                    target,
+                    dut_id: dut_id.to_owned(),
+                    origin: position,
+                    current: position,
+                    scrolling: true,
+                    sticky: true,
+                    generation,
+                });
+                Self::schedule_autoscroll_tick(generation, row_height, window, cx);
+            }
+            (true, true) => {
+                self.wheel_autoscroll_gen = self.wheel_autoscroll_gen.wrapping_add(1);
+                let generation = self.wheel_autoscroll_gen;
+                self.wheel_autoscroll = Some(WheelAutoscroll {
+                    target,
+                    dut_id: dut_id.to_owned(),
+                    origin: position,
+                    current: position,
+                    scrolling: false,
+                    sticky: false,
+                    generation,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn update_wheel_autoscroll(
+        &mut self,
+        position: Point<Pixels>,
+        middle_pressed: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.wheel_autoscroll.as_mut() else {
+            return;
+        };
+        if !state.sticky && !middle_pressed {
+            self.finish_wheel_autoscroll_middle_up(cx);
+            return;
+        }
+        state.current = position;
+        if !state.scrolling {
+            let delta = position - state.origin;
+            let dist = f32::from(delta.x).hypot(f32::from(delta.y));
+            if dist > AUTOSCROLL_DRAG_THRESHOLD_PX {
+                let target = state.target;
+                let generation = state.generation;
+                state.scrolling = true;
+                self.smooth_scroll_mut(target).active = false;
+                let (_, font_size, _) = self.terminal_font_metrics(window);
+                let row_height = terminal_row_height(font_size, window);
+                Self::schedule_autoscroll_tick(generation, row_height, window, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn finish_wheel_autoscroll_middle_up(&mut self, cx: &mut Context<Self>) {
+        if self.wheel_autoscroll.as_ref().is_some_and(|w| w.sticky) {
+            return;
+        }
+        let Some(state) = self.wheel_autoscroll.take() else {
+            return;
+        };
+        if !state.scrolling && self.settings.serial.paste_on_middle_click {
+            self.paste_into_target(state.target, &state.dut_id, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_sticky_autoscroll(&mut self) -> bool {
+        if self.wheel_autoscroll.as_ref().is_some_and(|w| w.sticky) {
+            self.wheel_autoscroll = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn paste_into_target(
+        &mut self,
+        target: WheelScrollTarget,
+        dut_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            WheelScrollTarget::MainTerminal => {
+                self.clear_terminal_selection(dut_id);
+                self.paste_terminal(dut_id, cx);
+            }
+            WheelScrollTarget::SideShell => {
+                self.side_panel.shell_selection = None;
+                self.side_panel.shell_copy_flash = None;
+                self.paste_shell(dut_id, cx);
+            }
+        }
     }
 
     pub(crate) fn has_terminal_selection(&self, dut_id: &str) -> bool {
@@ -203,9 +578,11 @@ impl Workbench {
     }
 
     pub(crate) fn clear_terminal_selection(&mut self, dut_id: &str) -> bool {
-        self.terminals
-            .get_mut(dut_id)
-            .is_some_and(|buf| buf.selection.take().is_some())
+        self.terminals.get_mut(dut_id).is_some_and(|buf| {
+            let cleared = buf.selection.take().is_some();
+            buf.copy_flash = None;
+            cleared
+        })
     }
 
     fn hit_test_terminal_point(
@@ -284,6 +661,7 @@ impl Workbench {
         };
         if let Some(buf) = self.terminals.get_mut(dut_id) {
             buf.selection = Some(selection);
+            buf.copy_flash = None;
         }
     }
 
@@ -375,6 +753,34 @@ impl Workbench {
         if clear_after && let Some(buf) = self.terminals.get_mut(dut_id) {
             buf.selection = None;
         }
+        if self.settings.serial.play_animation_on_copy {
+            self.copy_flash_gen = self.copy_flash_gen.wrapping_add(1);
+            let generation = self.copy_flash_gen;
+            if let Some(buf) = self.terminals.get_mut(dut_id) {
+                buf.copy_flash = Some(CopyFlash {
+                    selection,
+                    generation,
+                });
+            }
+            let target_dut = dut_id.to_owned();
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor()
+                    .timer(COPY_FLASH_DURATION + std::time::Duration::from_millis(40))
+                    .await;
+                // Ignore if the workbench entity was dropped before the timer fired.
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(buf) = this.terminals.get_mut(&target_dut)
+                        && buf
+                            .copy_flash
+                            .is_some_and(|flash| flash.generation == generation)
+                    {
+                        buf.copy_flash = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         true
     }
 
@@ -393,7 +799,11 @@ impl Workbench {
             .get(dut_id)
             .and_then(|b| b.snapshot.as_ref())
             .is_some_and(|s| s.bracketed_paste);
-        let Some(bytes) = prepare_paste_bytes(&text, bracketed_paste) else {
+        let Some(bytes) = prepare_paste_bytes(
+            &text,
+            bracketed_paste,
+            self.settings.serial.trim_trailing_whitespace_on_paste,
+        ) else {
             return;
         };
         self.scroll_terminal_on_input();
@@ -482,6 +892,8 @@ impl Workbench {
                             - effective_row_h * f32::from(u16::try_from(added).unwrap_or(u16::MAX));
                         offset.y = offset.y.min(px(0.));
                         scroll.set_offset(offset);
+                        this.smooth_scroll_main.active = false;
+                        this.smooth_scroll_main.target_y = f32::from(offset.y);
                         cx.notify();
                     }
                 }
@@ -751,6 +1163,7 @@ impl Workbench {
         if let Some(buf) = self.terminals.get_mut(dut_id)
             && buf.follow_terminal_tail(near_bottom, scroll_on_output)
         {
+            self.smooth_scroll_main.active = false;
             self.terminal_scroll.scroll_to_bottom();
         }
         if self.find.open {
@@ -775,21 +1188,34 @@ impl Workbench {
             .and_then(|b| b.snapshot.as_ref())
             .filter(|s| s.garbled.level == GarbleLevel::Garbled)
             .map(|s| s.garbled.clone());
+        let device_cursor_style = self
+            .terminals
+            .get(dut_id)
+            .and_then(|b| b.snapshot.as_ref())
+            .and_then(|s| s.cursor_style);
         let item_count = self
             .terminals
             .get(dut_id)
             .map_or(0, TerminalBuffer::list_item_count);
-        let selection_bg = terminal_selection_bg(p, self.theme_mode);
+        let selection_colors = resolve_selection_colors(&self.settings.serial, p, self.theme_mode);
+        let cursor_visual = resolve_cursor_visual(
+            &self.settings.serial,
+            device_cursor_style,
+            self.system_blink_ms,
+            self.is_cursor_typing_solid(),
+        );
         let scroll_dut = dut_id.to_owned();
         let left_dut = dut_id.to_owned();
         let middle_dut = dut_id.to_owned();
         let right_dut = dut_id.to_owned();
         let list_dut = dut_id.to_owned();
         let weak = cx.entity().downgrade();
+        let weak_scroll = weak.clone();
 
         let mut viewport = div()
             .id("terminal-viewport")
             .test_support()
+            .relative()
             .flex()
             .flex_1()
             .flex_col()
@@ -802,21 +1228,17 @@ impl Workbench {
             .line_height(row_height)
             .font_family(font_family)
             .cursor_text()
-            .on_scroll(
-                cx.listener(move |this, event: &gpui_kit::ScrollEvent, window, cx| {
-                    if !this.overlay_blocks_terminal(window, cx) {
-                        this.scroll_terminal_history(
-                            &scroll_dut,
-                            event.delta.pixel_delta(row_height).y,
-                            row_height,
-                            cx,
-                        );
-                    }
-                }),
-            )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    if this.overlay_blocks_terminal(window, cx) {
+                        return;
+                    }
+                    if this.cancel_sticky_autoscroll() {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                     window.focus(&this.focus, cx);
                     if this.settings.serial.paste_on_right_click {
                         this.terminal_ctx = None;
@@ -835,6 +1257,11 @@ impl Workbench {
                     if this.overlay_blocks_terminal(window, cx) {
                         return;
                     }
+                    if this.cancel_sticky_autoscroll() {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                     this.terminal_ctx = None;
                     window.focus(&this.focus, cx);
                     this.begin_terminal_selection(&left_dut, ev, window);
@@ -843,17 +1270,58 @@ impl Workbench {
             )
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(move |this, _ev: &MouseDownEvent, window, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     if this.overlay_blocks_terminal(window, cx) {
                         return;
                     }
                     this.terminal_ctx = None;
                     window.focus(&this.focus, cx);
-                    this.clear_terminal_selection(&middle_dut);
-                    this.paste_terminal(&middle_dut, cx);
+                    this.handle_viewport_middle_down(
+                        WheelScrollTarget::MainTerminal,
+                        &middle_dut,
+                        ev.position,
+                        row_height,
+                        window,
+                        cx,
+                    );
                     cx.stop_propagation();
                     cx.notify();
                 }),
+            )
+            .child(
+                canvas(
+                    |bounds, _, _| bounds,
+                    move |bounds, _, window, _| {
+                        let weak_inner = weak_scroll.clone();
+                        let dut_inner = scroll_dut.clone();
+                        window.on_mouse_event(
+                            move |event: &gpui_kit::ScrollEvent, phase, window, cx| {
+                                if phase != DispatchPhase::Capture
+                                    || !bounds.contains(&event.position)
+                                {
+                                    return;
+                                }
+                                let handled = weak_inner
+                                    .update(cx, |this, cx| {
+                                        this.handle_viewport_scroll(
+                                            WheelScrollTarget::MainTerminal,
+                                            &dut_inner,
+                                            event,
+                                            row_height,
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                                    .unwrap_or(false);
+                                if handled {
+                                    cx.stop_propagation();
+                                }
+                            },
+                        );
+                    },
+                )
+                .absolute()
+                .inset_0(),
             );
 
         if item_count == 0 {
@@ -874,22 +1342,50 @@ impl Workbench {
                     return Vec::new();
                 };
                 let selection = buf.selection;
+                let copy_flash = buf.copy_flash;
                 let mut items = Vec::with_capacity(range.end.saturating_sub(range.start));
                 for idx in range {
-                    let sel_range = selection.and_then(|sel| {
-                        let len = buf
-                            .list_item_text(idx)
-                            .map_or(0, |text| text.chars().count());
-                        sel.row_range(idx, len)
+                    let row_char_len = buf
+                        .list_item_text(idx)
+                        .map_or(0, |text| text.chars().count());
+                    let sel_range = selection.and_then(|sel| sel.row_range(idx, row_char_len));
+                    let flash_range = copy_flash.and_then(|flash| {
+                        flash
+                            .selection
+                            .row_range(idx, row_char_len)
+                            .map(|r| (r, flash.generation))
                     });
+                    let (effective_range, flash_visual) = match (sel_range, flash_range) {
+                        (Some(sel_r), Some((_, generation))) => (
+                            Some(sel_r),
+                            Some(CopyFlashVisual {
+                                generation,
+                                keep_selection: true,
+                            }),
+                        ),
+                        (None, Some((flash_r, generation))) => (
+                            Some(flash_r),
+                            Some(CopyFlashVisual {
+                                generation,
+                                keep_selection: false,
+                            }),
+                        ),
+                        (sel_r, None) => (sel_r, None),
+                    };
+                    let selection_visual = SelectionVisual {
+                        colors: selection_colors,
+                        flash: flash_visual,
+                    };
                     match buf.list_item(idx) {
                         Some(TerminalListItem::SnapshotRow { row, cursor_char }) => {
                             items.push(render_snapshot_row_item(
+                                idx,
                                 row,
                                 cursor_char,
                                 &this.compiled_highlight_rules,
-                                sel_range,
-                                selection_bg,
+                                effective_range,
+                                selection_visual,
+                                cursor_visual,
                                 this.find.row(idx),
                                 row_height,
                                 font_size,
@@ -898,9 +1394,10 @@ impl Workbench {
                         }
                         Some(TerminalListItem::Chunk(chunk)) => {
                             items.push(render_chunk_line_item(
+                                idx,
                                 chunk,
-                                sel_range,
-                                selection_bg,
+                                effective_range,
+                                selection_visual,
                                 this.find.row(idx),
                                 row_height,
                                 font_size,
@@ -908,18 +1405,16 @@ impl Workbench {
                             ));
                         }
                         Some(TerminalListItem::PlainLine(line)) => {
-                            items.push(
-                                div()
-                                    .h(row_height)
-                                    .overflow_hidden()
-                                    .pr(px(19.))
-                                    .line_height(row_height)
-                                    .text_size(font_size)
-                                    .whitespace_nowrap()
-                                    .text_color(p.term_fg)
-                                    .child(SharedString::from(line.to_owned()))
-                                    .into_any_element(),
-                            );
+                            items.push(render_plain_line_item(
+                                idx,
+                                line,
+                                effective_range,
+                                selection_visual,
+                                this.find.row(idx),
+                                row_height,
+                                font_size,
+                                p,
+                            ));
                         }
                         None => {}
                     }
@@ -1110,6 +1605,7 @@ impl Workbench {
                             buf.scrollback = None;
                             buf.scrollback_pending = None;
                             buf.selection = None;
+                            buf.copy_flash = None;
                         }
                         this.reset_terminal_scroll();
                         cx.notify();
@@ -1289,6 +1785,7 @@ impl Workbench {
 
         if ctrl {
             if let [b @ b'a'..=b'z'] = key.as_bytes() {
+                self.note_terminal_key_input(cx);
                 self.clear_terminal_selection(dut_id);
                 self.scroll_terminal_on_input();
                 let _ = self
@@ -1331,6 +1828,7 @@ impl Workbench {
         };
 
         if let Some(raw) = bytes {
+            self.note_terminal_key_input(cx);
             self.clear_terminal_selection(dut_id);
             self.scroll_terminal_on_input();
             let _ = self.core.enqueue_session_write_bytes(dut_id, raw);
@@ -1357,6 +1855,7 @@ impl Workbench {
             } else {
                 b"\t".to_vec()
             };
+            self.note_terminal_key_input(cx);
             self.clear_terminal_selection(&dut_id);
             self.scroll_terminal_on_input();
             let _ = self.core.enqueue_session_write_bytes(&dut_id, raw);

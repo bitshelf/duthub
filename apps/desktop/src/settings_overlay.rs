@@ -329,6 +329,7 @@ pub fn render_settings_overlay(
                         .child(
                             div()
                                 .id("settings-scroll-body")
+                                .test_support()
                                 .flex_1()
                                 .min_h(px(0.0))
                                 .overflow_y_scroll()

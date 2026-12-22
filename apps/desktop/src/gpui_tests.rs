@@ -172,6 +172,7 @@ fn closing_and_reopening_dut_tab_resets_terminal_buffer_and_scroll(cx: &mut Test
                     .collect(),
                 cursor_row: Some(39),
                 cursor_char: Some(0),
+                cursor_style: None,
                 application_cursor: false,
                 bracketed_paste: false,
                 garbled: GarbledStats::default(),
@@ -282,6 +283,7 @@ fn terminal_find_bar_searches_snapshot_and_restores_focus(cx: &mut TestAppContex
             ],
             cursor_row: Some(1),
             cursor_char: Some(0),
+            cursor_style: None,
             application_cursor: false,
             bracketed_paste: false,
             garbled: GarbledStats::default(),
@@ -359,6 +361,7 @@ fn randomized_workbench_navigation_preserves_invariants(cx: &mut TestAppContext,
         SettingsPage::Agent,
         SettingsPage::Mcp,
         SettingsPage::Relay,
+        SettingsPage::Serial,
         SettingsPage::General,
         SettingsPage::RemoteHosts,
         SettingsPage::About,
@@ -877,6 +880,131 @@ fn connection_header_dut_name_stays_visible_when_serial_collapsed_and_edits_name
         assert!(wb.conn.dirty);
         // Saved DUT list remains untouched until the user explicitly saves.
         assert_eq!(wb.duts[0].name, "Board Alpha");
+    });
+}
+
+#[gpui_kit::test]
+fn serial_settings_panels_render_and_wire_cursor_hide_and_copy_flash(cx: &mut TestAppContext) {
+    let harness = open_test_workbench(cx);
+
+    harness.workbench.update(cx, |wb, cx| {
+        wb.duts = vec![sample_dut("dut-a", "Board Alpha")];
+        wb.settings.serial.selection_foreground = Some("#112233".into());
+        wb.settings.serial.selection_background = Some("#44556680".into());
+        wb.smooth_scroll_main.active = true;
+        wb.wheel_autoscroll = Some(crate::terminal_panel::WheelAutoscroll {
+            target: crate::terminal_panel::WheelScrollTarget::MainTerminal,
+            dut_id: "dut-a".to_owned(),
+            origin: Point::new(px(100.), px(100.)),
+            current: Point::new(px(100.), px(120.)),
+            scrolling: true,
+            sticky: true,
+            generation: 1,
+        });
+        wb.open_settings_page(SettingsPage::Serial);
+        assert!(wb.wheel_autoscroll.is_none());
+        assert!(!wb.smooth_scroll_main.active);
+        cx.notify();
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        for id in [
+            "serial-cursor-force-style",
+            "serial-cursor-blink",
+            "serial-cursor-rounded",
+            "serial-hide-mouse-typing",
+            "terminal-copy-on-select",
+            "terminal-copy-animation",
+            "terminal-paste-right-click",
+            "terminal-paste-middle-click",
+            "terminal-paste-trim-whitespace",
+            "selection-colors-preview",
+            "serial-smooth-scrolling",
+            "serial-scroll-wheel-click",
+            "serial-ctrl-scroll-font-size",
+        ] {
+            let mut steps = 0;
+            while !window.find(id).visible() && steps < 20 {
+                window.scroll(
+                    "settings-scroll-body",
+                    gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-220.))),
+                    cx,
+                );
+                window.render_frame(cx);
+                steps += 1;
+            }
+            assert!(
+                window.find(id).visible(),
+                "expected serial settings control {id} to be visible after scrolling"
+            );
+        }
+        assert_eq!(cx.cursor_hide_mode(), gpui_kit::CursorHideMode::OnTyping);
+    })
+    .expect("render serial settings panels");
+
+    harness.workbench.update(cx, |wb, cx| {
+        wb.settings.serial.hide_mouse_while_typing = false;
+        wb.sync_cursor_hide_mode(cx);
+        assert_eq!(cx.cursor_hide_mode(), gpui_kit::CursorHideMode::Never);
+
+        let colors = crate::terminal_view::resolve_selection_colors(
+            &wb.settings.serial,
+            wb.palette(),
+            wb.theme_mode,
+        );
+        assert_eq!(colors.fg, crate::theme::parse_hex_color("#112233"));
+        assert_eq!(
+            colors.bg,
+            crate::theme::parse_hex_color("#44556680").unwrap()
+        );
+
+        wb.settings.serial.selection_foreground = None;
+        wb.settings.serial.selection_background = None;
+        let theme_colors = crate::terminal_view::resolve_selection_colors(
+            &wb.settings.serial,
+            wb.palette(),
+            wb.theme_mode,
+        );
+        assert_eq!(theme_colors.fg, None);
+        assert_eq!(
+            theme_colors.bg,
+            crate::terminal_view::terminal_selection_bg(wb.palette(), wb.theme_mode)
+        );
+
+        let mut buf = TerminalBuffer::new();
+        buf.update_snapshot(
+            1,
+            ScreenSnapshot {
+                rows: vec![ScreenRow {
+                    text: "hello world".to_owned(),
+                    fg: None,
+                    bg: None,
+                }],
+                ..ScreenSnapshot::default()
+            },
+        );
+        let mut sel = crate::terminal_selection::TerminalSelection::start_char(
+            crate::terminal_selection::TextPoint { row: 0, col: 0 },
+        );
+        sel.update(
+            crate::terminal_selection::TextPoint { row: 0, col: 5 },
+            "hello world",
+        );
+        sel.dragging = false;
+        buf.selection = Some(sel);
+        wb.terminals.insert("dut-a".to_owned(), buf);
+
+        wb.settings.serial.play_animation_on_copy = true;
+        assert!(wb.copy_terminal_selection("dut-a", true, cx));
+        assert!(wb.terminals["dut-a"].selection.is_none());
+        assert!(wb.terminals["dut-a"].copy_flash.is_some());
+
+        wb.terminals.get_mut("dut-a").unwrap().copy_flash = None;
+        wb.terminals.get_mut("dut-a").unwrap().selection = Some(sel);
+        wb.settings.serial.play_animation_on_copy = false;
+        assert!(wb.copy_terminal_selection("dut-a", true, cx));
+        assert!(wb.terminals["dut-a"].copy_flash.is_none());
     });
 }
 

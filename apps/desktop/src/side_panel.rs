@@ -16,10 +16,10 @@ use gpui_kit::base::Selectable;
 use gpui_kit::component::Disableable;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::{
-    AnyElement, Context, Div, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    Keystroke, MouseButton, MouseDownEvent, ObjectFit, ParentElement, Pixels, Point, RenderImage,
-    Rgba, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div,
-    img, px,
+    AnyElement, Context, DispatchPhase, Div, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, ObjectFit, ParentElement, Pixels, Point,
+    RenderImage, Rgba, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    Window, canvas, div, img, px,
 };
 
 use crate::capture_ui::{MonitorAction, MonitorEvent, MonitorPlacement, next};
@@ -28,12 +28,14 @@ use crate::highlight::RowMatches;
 use crate::i18n;
 use crate::monitor_window::{MonitorNotice, MonitorNoticeKind, decode_render_image};
 use crate::pages::agent_panel::format_sandbox_status;
+use crate::terminal_panel::WheelScrollTarget;
 use crate::terminal_selection::{
     RowHit, SelectionGranularity, TerminalSelection, TextPoint, hit_test_row,
 };
 use crate::terminal_view::{
-    arrow_escape_prefix, prepare_paste_bytes, render_snapshot_row_item, serial_backspace_byte,
-    terminal_col_for_x, terminal_row_height, terminal_selection_bg,
+    COPY_FLASH_DURATION, CopyFlash, CopyFlashVisual, SelectionVisual, arrow_escape_prefix,
+    prepare_paste_bytes, render_snapshot_row_item, resolve_cursor_visual, resolve_selection_colors,
+    serial_backspace_byte, terminal_col_for_x, terminal_row_height,
 };
 use crate::theme::{MONO_FONT, Palette};
 use crate::workbench::Workbench;
@@ -67,6 +69,7 @@ pub struct SidePanelState {
     pub shell_scroll: ScrollHandle,
     pub shell_grid: Option<(u16, u16)>,
     pub shell_selection: Option<TerminalSelection>,
+    pub shell_copy_flash: Option<CopyFlash>,
     pub shell_follow_tail: bool,
     pub last_shell_poll: Option<Instant>,
     pub adb_preview_active: bool,
@@ -109,6 +112,7 @@ impl Default for SidePanelState {
             shell_scroll: ScrollHandle::new(),
             shell_grid: None,
             shell_selection: None,
+            shell_copy_flash: None,
             shell_follow_tail: true,
             last_shell_poll: None,
             adb_preview_active: false,
@@ -182,6 +186,7 @@ impl SidePanelState {
         self.shell_error = None;
         self.shell_grid = None;
         self.shell_selection = None;
+        self.shell_copy_flash = None;
         self.shell_follow_tail = true;
         self.last_shell_poll = None;
         self.adb_preview_active = false;
@@ -319,6 +324,7 @@ impl Workbench {
         self.side_panel.shell_error = None;
         self.side_panel.shell_grid = None;
         self.side_panel.shell_selection = None;
+        self.side_panel.shell_copy_flash = None;
         self.side_panel.shell_follow_tail = true;
         self.side_panel.last_shell_poll = None;
         self.side_panel.adb_preview_active = false;
@@ -355,6 +361,7 @@ impl Workbench {
         self.side_panel.shell_error = None;
         self.side_panel.shell_stopped = false;
         self.side_panel.shell_selection = None;
+        self.side_panel.shell_copy_flash = None;
         self.side_panel.shell_follow_tail = true;
         self.side_panel.shell_grid = None;
         self.side_panel.last_shell_poll = None;
@@ -1050,7 +1057,21 @@ impl Workbench {
         let dut_back_tab = dut.id.clone();
         let bs_byte = serial_backspace_byte(self.settings.serial.backspace);
         let selection = self.side_panel.shell_selection;
-        let selection_bg = terminal_selection_bg(p, self.theme_mode);
+        let copy_flash = self.side_panel.shell_copy_flash;
+        let selection_colors = resolve_selection_colors(&self.settings.serial, p, self.theme_mode);
+        let device_cursor_style = self
+            .side_panel
+            .shell_screen
+            .as_ref()
+            .and_then(|s| s.cursor_style);
+        let cursor_visual = resolve_cursor_visual(
+            &self.settings.serial,
+            device_cursor_style,
+            self.system_blink_ms,
+            self.is_cursor_typing_solid(),
+        );
+        let dut_scroll = dut.id.clone();
+        let weak_shell = cx.entity().downgrade();
 
         let mut term = div()
             .id("side-shell-terminal")
@@ -1069,19 +1090,24 @@ impl Workbench {
             .key_context(crate::terminal_panel::TERMINAL_KEY_CONTEXT)
             .on_action(
                 cx.listener(move |this, _: &crate::terminal_panel::TerminalTab, _, cx| {
-                    this.send_usb_shell_bytes(&dut_tab, b"\t");
+                    this.send_usb_shell_bytes(&dut_tab, b"\t", cx);
                     cx.notify();
                 }),
             )
             .on_action(cx.listener(
                 move |this, _: &crate::terminal_panel::TerminalBackTab, _, cx| {
-                    this.send_usb_shell_bytes(&dut_back_tab, b"\x1b[Z");
+                    this.send_usb_shell_bytes(&dut_back_tab, b"\x1b[Z", cx);
                     cx.notify();
                 },
             ))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, win, cx| {
+                    if this.cancel_sticky_autoscroll() {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                     win.focus(&focus_left, cx);
                     this.begin_shell_selection(ev, win);
                     let _ = &dut_left;
@@ -1090,10 +1116,16 @@ impl Workbench {
             )
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(move |this, _: &MouseDownEvent, win, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, win, cx| {
                     win.focus(&focus_middle, cx);
-                    this.side_panel.shell_selection = None;
-                    this.paste_shell(&dut_middle, cx);
+                    this.handle_viewport_middle_down(
+                        WheelScrollTarget::SideShell,
+                        &dut_middle,
+                        ev.position,
+                        row_height,
+                        win,
+                        cx,
+                    );
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -1101,6 +1133,11 @@ impl Workbench {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, _: &MouseDownEvent, win, cx| {
+                    if this.cancel_sticky_autoscroll() {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                     win.focus(&focus_right, cx);
                     if this.settings.serial.paste_on_right_click {
                         this.side_panel.shell_selection = None;
@@ -1170,7 +1207,7 @@ impl Workbench {
                 if let Some(bytes) =
                     usb_shell_key_bytes(k, this.side_panel.shell_screen.as_ref(), bs_byte)
                 {
-                    this.send_usb_shell_bytes(&dut_key, &bytes);
+                    this.send_usb_shell_bytes(&dut_key, &bytes, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -1187,12 +1224,41 @@ impl Workbench {
                     .and(screen.cursor_char);
                 let sel_range =
                     selection.and_then(|sel| sel.row_range(vis_idx, row.text.chars().count()));
+                let flash_range = copy_flash.and_then(|flash| {
+                    flash
+                        .selection
+                        .row_range(vis_idx, row.text.chars().count())
+                        .map(|r| (r, flash.generation))
+                });
+                let (effective_range, flash_visual) = match (sel_range, flash_range) {
+                    (Some(sel_r), Some((_, generation))) => (
+                        Some(sel_r),
+                        Some(CopyFlashVisual {
+                            generation,
+                            keep_selection: true,
+                        }),
+                    ),
+                    (None, Some((flash_r, generation))) => (
+                        Some(flash_r),
+                        Some(CopyFlashVisual {
+                            generation,
+                            keep_selection: false,
+                        }),
+                    ),
+                    (sel_r, None) => (sel_r, None),
+                };
+                let selection_visual = SelectionVisual {
+                    colors: selection_colors,
+                    flash: flash_visual,
+                };
                 term = term.child(render_snapshot_row_item(
+                    vis_idx,
                     row,
                     cursor_char,
                     &self.compiled_highlight_rules,
-                    sel_range,
-                    selection_bg,
+                    effective_range,
+                    selection_visual,
+                    cursor_visual,
                     RowMatches::default(),
                     row_height,
                     font_size,
@@ -1213,6 +1279,41 @@ impl Workbench {
                 .flex_1()
                 .min_h_0()
                 .child(term)
+                .child(
+                    canvas(
+                        |bounds, _, _| bounds,
+                        move |bounds, _, window, _| {
+                            let weak_inner = weak_shell.clone();
+                            let dut_inner = dut_scroll.clone();
+                            window.on_mouse_event(
+                                move |event: &gpui_kit::ScrollEvent, phase, window, cx| {
+                                    if phase != DispatchPhase::Capture
+                                        || !bounds.contains(&event.position)
+                                    {
+                                        return;
+                                    }
+                                    let handled = weak_inner
+                                        .update(cx, |this, cx| {
+                                            this.handle_viewport_scroll(
+                                                WheelScrollTarget::SideShell,
+                                                &dut_inner,
+                                                event,
+                                                row_height,
+                                                window,
+                                                cx,
+                                            )
+                                        })
+                                        .unwrap_or(false);
+                                    if handled {
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            );
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
                 .child(
                     div().absolute().inset_0().child(
                         Scrollbar::vertical(&self.side_panel.shell_scroll)
@@ -1631,6 +1732,7 @@ impl Workbench {
             2 => TerminalSelection::start_word(point.row, point.col, &row_text),
             _ => TerminalSelection::start_line(point.row, &row_text),
         });
+        self.side_panel.shell_copy_flash = None;
     }
 
     pub(crate) fn update_shell_selection(
@@ -1703,10 +1805,35 @@ impl Workbench {
         if clear_after {
             self.side_panel.shell_selection = None;
         }
+        if self.settings.serial.play_animation_on_copy {
+            self.copy_flash_gen = self.copy_flash_gen.wrapping_add(1);
+            let generation = self.copy_flash_gen;
+            self.side_panel.shell_copy_flash = Some(CopyFlash {
+                selection,
+                generation,
+            });
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor()
+                    .timer(COPY_FLASH_DURATION + std::time::Duration::from_millis(40))
+                    .await;
+                // Ignore if the workbench entity was dropped before the timer fired.
+                let _ = weak.update(cx, |this, cx| {
+                    if this
+                        .side_panel
+                        .shell_copy_flash
+                        .is_some_and(|flash| flash.generation == generation)
+                    {
+                        this.side_panel.shell_copy_flash = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         true
     }
 
-    fn paste_shell(&mut self, dut_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn paste_shell(&mut self, dut_id: &str, cx: &mut Context<Self>) {
         if !self.is_live() || !self.side_panel.shell_open {
             return;
         }
@@ -1718,18 +1845,26 @@ impl Workbench {
             .shell_screen
             .as_ref()
             .is_some_and(|screen| screen.bracketed_paste);
-        let Some(bytes) = prepare_paste_bytes(&text, bracketed_paste) else {
+        let Some(bytes) = prepare_paste_bytes(
+            &text,
+            bracketed_paste,
+            self.settings.serial.trim_trailing_whitespace_on_paste,
+        ) else {
             return;
         };
         if self.settings.terminal.jump_to_latest {
+            self.smooth_scroll_shell.active = false;
             self.side_panel.shell_scroll.scroll_to_bottom();
         }
         let _ = self.core.usb_shell_write(dut_id, &bytes);
         self.poll_usb_shell_screen(dut_id);
     }
-    fn send_usb_shell_bytes(&mut self, dut_id: &str, bytes: &[u8]) {
+    fn send_usb_shell_bytes(&mut self, dut_id: &str, bytes: &[u8], cx: &mut Context<Self>) {
+        self.note_terminal_key_input(cx);
         self.side_panel.shell_selection = None;
+        self.side_panel.shell_copy_flash = None;
         if self.settings.terminal.jump_to_latest {
+            self.smooth_scroll_shell.active = false;
             self.side_panel.shell_scroll.scroll_to_bottom();
         }
         let _ = self.core.usb_shell_write(dut_id, bytes);

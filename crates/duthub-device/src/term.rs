@@ -13,7 +13,7 @@ use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
 use ghostty_vt::fmt::{Format, Formatter, FormatterOptions};
-use ghostty_vt::render::{CellIterator, Overscan, RenderState, RowIterator};
+use ghostty_vt::render::{CellIterator, CursorVisualStyle, Overscan, RenderState, RowIterator};
 use ghostty_vt::screen::{Cell as VtCell, CellWide, Screen};
 use ghostty_vt::style::{Palette, RgbColor};
 use ghostty_vt::terminal::{
@@ -22,6 +22,7 @@ use ghostty_vt::terminal::{
 use tokio::sync::{mpsc, oneshot};
 
 use duthub_core::ipc::{ScreenRow, ScreenSnapshot};
+use duthub_core::model::TerminalCursorStyle;
 
 /// Maximum snapshot rows, including visible rows and history.
 pub const SNAPSHOT_MAX_ROWS: usize = 400;
@@ -493,14 +494,21 @@ fn extract_snapshot(
     };
 
     let cols = usize::from(snapshot.cols().unwrap_or(0));
-    let cursor_vp = if live {
-        snapshot
-            .cursor()
-            .ok()
-            .filter(|c| c.visible)
-            .and_then(|c| c.viewport)
+    let (cursor_vp, cursor_style) = if live {
+        match snapshot.cursor().ok().filter(|c| c.visible) {
+            Some(cursor) => {
+                let style = match cursor.visual_style {
+                    CursorVisualStyle::Bar => Some(TerminalCursorStyle::Bar),
+                    CursorVisualStyle::Underline => Some(TerminalCursorStyle::Underline),
+                    CursorVisualStyle::BlockHollow => Some(TerminalCursorStyle::Hollow),
+                    _ => None,
+                };
+                (cursor.viewport, style)
+            }
+            None => (None, None),
+        }
     } else {
-        None
+        (None, None)
     };
 
     let mut rows: Vec<ScreenRow> = Vec::new();
@@ -622,6 +630,7 @@ fn extract_snapshot(
         rows,
         cursor_row,
         cursor_char,
+        cursor_style,
         application_cursor,
         bracketed_paste,
         // Filled by `SessionCtx::emit_screen` from the raw-byte meter; the
@@ -1454,5 +1463,21 @@ mod tests {
         let snap = replay.snapshot();
         assert!(snap.rows.iter().any(|r| r.text.contains("hello")));
         assert_eq!(snap.rows[0].fg, Some(0x00cc_6666));
+    }
+
+    #[test]
+    fn decscusr_sequences_report_non_block_cursor_style() {
+        let mut term = TerminalEmulator::new();
+        term.feed(b"\x1b[5 q$ ");
+        assert_eq!(term.snapshot().cursor_style, Some(TerminalCursorStyle::Bar));
+
+        term.feed(b"\x1b[3 q");
+        assert_eq!(
+            term.snapshot().cursor_style,
+            Some(TerminalCursorStyle::Underline)
+        );
+
+        term.feed(b"\x1b[0 q");
+        assert_eq!(term.snapshot().cursor_style, None);
     }
 }
