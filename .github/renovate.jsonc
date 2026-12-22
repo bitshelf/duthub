@@ -6,6 +6,11 @@
   "labels": ["dependencies"],
   "automerge": false,
   "rangeStrategy": "bump",
+  "minimumReleaseAge": "7 days",
+  "internalChecksFilter": "strict",
+  "vulnerabilityAlerts": {
+    "minimumReleaseAge": null
+  },
   "lockFileMaintenance": {
     "enabled": true
   },
@@ -15,6 +20,12 @@
       "matchManagers": ["cargo"],
       "matchUpdateTypes": ["minor", "patch"],
       "groupName": "cargo minor and patch"
+    },
+    {
+      "description": "Require a longer soak period for cargo major updates before opening a pull request.",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["major"],
+      "minimumReleaseAge": "14 days"
     }
   ]
 }
