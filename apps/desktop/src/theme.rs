@@ -134,20 +134,57 @@ pub fn rgba_hex(hex: u32) -> Rgba {
     rgba_alpha(hex, 1.0)
 }
 
-/// Parse a `#RGB` or `#RRGGBB` CSS hex color string into an opaque [`Rgba`].
+/// Parse a `#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA` CSS hex color string into [`Rgba`].
 #[must_use]
 pub fn parse_hex_color(raw: &str) -> Option<Rgba> {
     let hex = raw.trim().strip_prefix('#')?;
-    match hex.len() {
-        3 => {
-            let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
-            let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
-            let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
-            let rgb = (u32::from(r * 17) << 16) | (u32::from(g * 17) << 8) | u32::from(b * 17);
-            Some(rgba_hex(rgb))
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let (width, has_alpha) = match hex.len() {
+        3 => (1, false),
+        4 => (1, true),
+        6 => (2, false),
+        8 => (2, true),
+        _ => return None,
+    };
+    let channel = |idx: usize| -> Option<f32> {
+        let start = idx * width;
+        let val = u8::from_str_radix(&hex[start..start + width], 16).ok()?;
+        let expanded = if width == 1 { val * 0x11 } else { val };
+        Some(f32::from(expanded) / 255.0)
+    };
+    Some(Rgba {
+        r: channel(0)?,
+        g: channel(1)?,
+        b: channel(2)?,
+        a: if has_alpha { channel(3)? } else { 1.0 },
+    })
+}
+
+/// Format an [`Rgba`] color as `#RRGGBB` when opaque, or `#RRGGBBAA` when translucent.
+#[must_use]
+pub fn format_hex_rgba(color: Rgba) -> String {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "channel values are clamped to 0.0..=1.0 before scaling to 0..=255"
+    )]
+    let channel = |v: f32| {
+        if v.is_finite() {
+            (v.clamp(0.0, 1.0) * 255.0).round() as u8
+        } else {
+            0
         }
-        6 => u32::from_str_radix(hex, 16).ok().map(rgba_hex),
-        _ => None,
+    };
+    let r = channel(color.r);
+    let g = channel(color.g);
+    let b = channel(color.b);
+    let a = channel(color.a);
+    if a == u8::MAX {
+        format!("#{r:02X}{g:02X}{b:02X}")
+    } else {
+        format!("#{r:02X}{g:02X}{b:02X}{a:02X}")
     }
 }
 
@@ -643,5 +680,39 @@ mod search_tests {
         );
         assert_eq!(ThemeMode::default(), ThemeMode::CatppuccinMocha);
         assert!(ThemeMode::default().is_dark());
+    }
+
+    #[test]
+    fn hex_color_parsing_and_formatting_support_alpha() {
+        use super::{format_hex_rgba, parse_hex_color};
+
+        let opaque = parse_hex_color("#1a2b3c").expect("6-digit hex");
+        assert_eq!(format_hex_rgba(opaque), "#1A2B3C");
+        assert!((opaque.a - 1.0).abs() < f32::EPSILON);
+
+        let short = parse_hex_color("#0f8").expect("3-digit hex");
+        assert_eq!(format_hex_rgba(short), "#00FF88");
+
+        let short_alpha = parse_hex_color("#0f80").expect("4-digit hex");
+        assert_eq!(format_hex_rgba(short_alpha), "#00FF8800");
+
+        let with_alpha = parse_hex_color("#89B4FA5C").expect("8-digit hex");
+        assert_eq!(format_hex_rgba(with_alpha), "#89B4FA5C");
+        assert!((with_alpha.a - (f32::from(0x5c_u8) / 255.0)).abs() < 0.005);
+
+        assert!(parse_hex_color("#12345").is_none());
+        assert!(parse_hex_color("#+12345").is_none());
+        assert!(parse_hex_color("89B4FA").is_none());
+        assert!(parse_hex_color("#gggggg").is_none());
+
+        assert_eq!(
+            format_hex_rgba(gpui_kit::Rgba {
+                r: f32::NAN,
+                g: f32::INFINITY,
+                b: f32::NEG_INFINITY,
+                a: 1.0,
+            }),
+            "#000000"
+        );
     }
 }

@@ -1,22 +1,31 @@
 //! Serial port Settings page: prompt highlight rules CRUD + live preview,
-//! keyboard enter/backspace mappings, mouse actions, and terminal scrollback buffer.
+//! keyboard enter/backspace mappings, cursor appearance/effects, text selection
+//! behavior and colors, scrolling controls, and terminal scrollback buffer.
 
-use duthub_core::model::{PromptRule, SerialBackspace, SerialEnterEnding, default_highlight_rules};
+use duthub_core::model::{
+    CursorBlinkSpeed, CursorShader, MAX_CURSOR_BLINK_INTERVAL_MS, MAX_CURSOR_THICKNESS,
+    MAX_SCROLL_SPEED_MULTIPLIER, MIN_CURSOR_BLINK_INTERVAL_MS, MIN_CURSOR_THICKNESS,
+    MIN_SCROLL_SPEED_MULTIPLIER, PromptRule, SerialBackspace, SerialEnterEnding,
+    TerminalCursorStyle, default_highlight_rules,
+};
+use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState, ColorSelect};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AppContext, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
+    Rgba, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window, div, px,
 };
 
 use crate::components::{BtnVariant, btn, chip, field, icon_btn, subtle, toggle};
 use crate::highlight::{RowMatches, compile_prompt_rules, row_segments_with_selection};
 use crate::i18n::{self, Lang};
 use crate::inputs::In;
-use crate::theme::{MONO_FONT, Palette, parse_hex_color};
+use crate::terminal_view::{resolve_selection_colors, terminal_selection_bg};
+use crate::theme::{MONO_FONT, Palette, format_hex_rgba, parse_hex_color};
 use crate::workbench::Workbench;
 
-use super::{setting_row, settings_panel};
+use super::{BoundColorPicker, BoundSlider, setting_row, settings_panel};
 
 /// Render the Serial / Terminal Settings page.
 pub fn render_serial_settings(
@@ -58,7 +67,10 @@ pub fn render_serial_settings(
             .flex_col()
             .child(prompt_rules_panel(w, p, window, cx))
             .child(keyboard_panel(w, p, cx))
-            .child(terminal_mouse_panel(w, p, cx))
+            .child(cursor_panel(w, p, window, cx))
+            .child(selection_panel(w, p, cx))
+            .child(selection_colors_panel(w, p, window, cx))
+            .child(scrolling_panel(w, p, window, cx))
             .child(buffer_panel(w, p, window, cx)),
     )
 }
@@ -414,32 +426,483 @@ fn keyboard_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Workb
     settings_panel("keyboard", i18n::label("serialKeysTitle"), None, body, p)
 }
 
-fn terminal_mouse_panel(
+#[derive(Clone, Copy)]
+enum SelectionColorSlot {
+    Foreground,
+    Background,
+}
+
+#[derive(Clone, Copy)]
+enum SerialSliderSlot {
+    BlinkInterval,
+    CursorThickness,
+    ScrollSpeed,
+}
+
+#[derive(Clone, Copy)]
+struct SliderRange {
+    min: f32,
+    max: f32,
+    step: f32,
+}
+
+fn ensure_selection_color_picker(
+    w: &mut Workbench,
+    slot: SelectionColorSlot,
+    current_hex: &str,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> gpui_kit::Entity<ColorPickerState> {
+    let existing = match slot {
+        SelectionColorSlot::Foreground => &mut w.settings_ui.selection_fg_picker,
+        SelectionColorSlot::Background => &mut w.settings_ui.selection_bg_picker,
+    };
+    if let Some(bound) = existing.as_mut() {
+        if bound.synced_hex.as_deref() != Some(current_hex) {
+            if let Some(rgba) = parse_hex_color(current_hex) {
+                let hsla = Hsla::from(rgba);
+                bound
+                    .state
+                    .update(cx, |state, cx| state.set_value(hsla, window, cx));
+            }
+            bound.synced_hex = Some(current_hex.to_owned());
+        }
+        return bound.state.clone();
+    }
+    let initial = parse_hex_color(current_hex).map(Hsla::from);
+    let state = cx.new(|cx| {
+        let s = ColorPickerState::new(window, cx);
+        if let Some(color) = initial {
+            s.default_value(color)
+        } else {
+            s
+        }
+    });
+    let subscription = cx.subscribe(&state, move |this, _, event: &ColorPickerEvent, cx| {
+        let ColorPickerEvent::Change(maybe_color) = event;
+        let Some(hsla) = *maybe_color else {
+            return;
+        };
+        let hex = format_hex_rgba(Rgba::from(hsla));
+        let mut next = this.settings.clone();
+        match slot {
+            SelectionColorSlot::Foreground => {
+                if let Some(bound) = this.settings_ui.selection_fg_picker.as_mut() {
+                    bound.synced_hex = Some(hex.clone());
+                }
+                next.serial.selection_foreground = Some(hex);
+            }
+            SelectionColorSlot::Background => {
+                if let Some(bound) = this.settings_ui.selection_bg_picker.as_mut() {
+                    bound.synced_hex = Some(hex.clone());
+                }
+                next.serial.selection_background = Some(hex);
+            }
+        }
+        this.persist_settings(next);
+        cx.notify();
+    });
+    let bound = BoundColorPicker::new(state.clone(), Some(current_hex.to_owned()), subscription);
+    match slot {
+        SelectionColorSlot::Foreground => w.settings_ui.selection_fg_picker = Some(bound),
+        SelectionColorSlot::Background => w.settings_ui.selection_bg_picker = Some(bound),
+    }
+    state
+}
+
+fn ensure_serial_slider(
+    w: &mut Workbench,
+    slot: SerialSliderSlot,
+    range: SliderRange,
+    value: f32,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> gpui_kit::Entity<SliderState> {
+    let clamped = if value.is_finite() {
+        value.clamp(range.min, range.max)
+    } else {
+        range.min
+    };
+    let existing = match slot {
+        SerialSliderSlot::BlinkInterval => &mut w.settings_ui.cursor_blink_slider,
+        SerialSliderSlot::CursorThickness => &mut w.settings_ui.cursor_thickness_slider,
+        SerialSliderSlot::ScrollSpeed => &mut w.settings_ui.scroll_speed_slider,
+    };
+    if let Some(bound) = existing.as_mut() {
+        if (bound.synced_value - clamped).abs() > 0.0001 {
+            bound
+                .state
+                .update(cx, |state, cx| state.set_value(clamped, window, cx));
+            bound.synced_value = clamped;
+        }
+        return bound.state.clone();
+    }
+    let state = cx.new(|_| {
+        SliderState::new()
+            .min(range.min)
+            .max(range.max)
+            .step(range.step)
+            .default_value(clamped)
+    });
+    let subscription = cx.subscribe(&state, move |this, _, event: &SliderEvent, cx| {
+        let (raw_val, commit) = match event {
+            SliderEvent::Change(v) => (v.start(), false),
+            SliderEvent::Release(v) => (v.start(), true),
+        };
+        let slider_val = if raw_val.is_finite() {
+            raw_val.clamp(range.min, range.max)
+        } else {
+            range.min
+        };
+        let apply = |settings: &mut duthub_core::model::SerialSettings| match slot {
+            SerialSliderSlot::BlinkInterval => {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "clamped within MIN_CURSOR_BLINK_INTERVAL_MS..=MAX_CURSOR_BLINK_INTERVAL_MS"
+                )]
+                let ms = (slider_val.round() as u32)
+                    .clamp(MIN_CURSOR_BLINK_INTERVAL_MS, MAX_CURSOR_BLINK_INTERVAL_MS);
+                settings.cursor_blink_interval_ms = ms;
+                settings.cursor_blink_speed = CursorBlinkSpeed::Custom;
+                f32::from(u16::try_from(ms).unwrap_or(500))
+            }
+            SerialSliderSlot::CursorThickness => {
+                let v = (slider_val * 100.0).round() / 100.0;
+                let v = v.clamp(MIN_CURSOR_THICKNESS, MAX_CURSOR_THICKNESS);
+                settings.cursor_thickness = v;
+                v
+            }
+            SerialSliderSlot::ScrollSpeed => {
+                let v = (slider_val * 10.0).round() / 10.0;
+                let v = v.clamp(MIN_SCROLL_SPEED_MULTIPLIER, MAX_SCROLL_SPEED_MULTIPLIER);
+                settings.scroll_speed_multiplier = v;
+                v
+            }
+        };
+        if commit {
+            let mut next = this.settings.clone();
+            let normalized = apply(&mut next.serial);
+            match slot {
+                SerialSliderSlot::BlinkInterval => {
+                    if let Some(bound) = this.settings_ui.cursor_blink_slider.as_mut() {
+                        bound.synced_value = normalized;
+                    }
+                }
+                SerialSliderSlot::CursorThickness => {
+                    if let Some(bound) = this.settings_ui.cursor_thickness_slider.as_mut() {
+                        bound.synced_value = normalized;
+                    }
+                }
+                SerialSliderSlot::ScrollSpeed => {
+                    if let Some(bound) = this.settings_ui.scroll_speed_slider.as_mut() {
+                        bound.synced_value = normalized;
+                    }
+                }
+            }
+            this.persist_settings(next);
+        } else {
+            let normalized = apply(&mut this.settings.serial);
+            match slot {
+                SerialSliderSlot::BlinkInterval => {
+                    if let Some(bound) = this.settings_ui.cursor_blink_slider.as_mut() {
+                        bound.synced_value = normalized;
+                    }
+                }
+                SerialSliderSlot::CursorThickness => {
+                    if let Some(bound) = this.settings_ui.cursor_thickness_slider.as_mut() {
+                        bound.synced_value = normalized;
+                    }
+                }
+                SerialSliderSlot::ScrollSpeed => {
+                    if let Some(bound) = this.settings_ui.scroll_speed_slider.as_mut() {
+                        bound.synced_value = normalized;
+                    }
+                }
+            }
+        }
+        cx.notify();
+    });
+    let bound = BoundSlider::new(state.clone(), clamped, subscription);
+    match slot {
+        SerialSliderSlot::BlinkInterval => w.settings_ui.cursor_blink_slider = Some(bound),
+        SerialSliderSlot::CursorThickness => w.settings_ui.cursor_thickness_slider = Some(bound),
+        SerialSliderSlot::ScrollSpeed => w.settings_ui.scroll_speed_slider = Some(bound),
+    }
+    state
+}
+
+fn slider_row_control(
+    readout: String,
+    slider: &gpui_kit::Entity<SliderState>,
+    p: &'static Palette,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .child(
+            div()
+                .w(px(44.))
+                .text_right()
+                .font_family(MONO_FONT)
+                .text_size(px(12.))
+                .text_color(p.muted)
+                .child(SharedString::from(readout)),
+        )
+        .child(div().w(px(160.)).child(Slider::new(slider)))
+}
+
+fn cursor_panel(
     w: &mut Workbench,
     p: &'static Palette,
+    window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> Div {
-    let paste = usize::from(w.settings.serial.paste_on_right_click);
-    let choices = [i18n::label("terminalRightClickMenu"), i18n::label("paste")];
-    let right_click = w.settings_select_field(
-        "terminal-right-click",
-        choices[paste].to_owned(),
-        choices
+    let style_choices = [
+        i18n::label("cursorStyleBlock"),
+        i18n::label("cursorStyleUnderline"),
+        i18n::label("cursorStyleBar"),
+        i18n::label("cursorStyleHollow"),
+    ];
+    let style_idx = match w.settings.serial.cursor_style {
+        TerminalCursorStyle::Block => 0,
+        TerminalCursorStyle::Underline => 1,
+        TerminalCursorStyle::Bar => 2,
+        TerminalCursorStyle::Hollow => 3,
+    };
+    let style_select = w.settings_select_field(
+        "serial-cursor-style",
+        style_choices[style_idx].to_owned(),
+        style_choices
             .iter()
             .enumerate()
-            .map(|(i, name)| ((*name).to_owned(), i))
+            .map(|(i, s)| ((*s).to_owned(), i))
             .collect(),
-        Some(paste),
+        Some(style_idx),
         std::sync::Arc::new(|this, index, _, cx| {
             let mut next = this.settings.clone();
-            next.serial.paste_on_right_click = index == 1;
+            next.serial.cursor_style = match index {
+                1 => TerminalCursorStyle::Underline,
+                2 => TerminalCursorStyle::Bar,
+                3 => TerminalCursorStyle::Hollow,
+                _ => TerminalCursorStyle::Block,
+            };
             this.persist_settings(next);
             cx.notify();
         }),
         p,
         cx,
     );
-    let copy = toggle(
+
+    let force_style = toggle(
+        "serial-cursor-force-style",
+        w.settings.serial.cursor_force_style,
+        p,
+    )
+    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+        let mut next = this.settings.clone();
+        next.serial.cursor_force_style = *checked;
+        this.persist_settings(next);
+        cx.notify();
+    }));
+
+    let blink = toggle("serial-cursor-blink", w.settings.serial.cursor_blink, p).on_click(
+        cx.listener(|this, checked: &bool, _, cx| {
+            let mut next = this.settings.clone();
+            next.serial.cursor_blink = *checked;
+            this.persist_settings(next);
+            cx.notify();
+        }),
+    );
+
+    let speed_choices = [
+        i18n::label("cursorBlinkSystem"),
+        i18n::label("cursorBlinkSlow"),
+        i18n::label("cursorBlinkNormal"),
+        i18n::label("cursorBlinkFast"),
+        i18n::label("cursorBlinkCustom"),
+    ];
+    let speed_idx = match w.settings.serial.cursor_blink_speed {
+        CursorBlinkSpeed::System => 0,
+        CursorBlinkSpeed::Slow => 1,
+        CursorBlinkSpeed::Normal => 2,
+        CursorBlinkSpeed::Fast => 3,
+        CursorBlinkSpeed::Custom => 4,
+    };
+    let speed_select = w.settings_select_field(
+        "serial-cursor-blink-speed",
+        speed_choices[speed_idx].to_owned(),
+        speed_choices
+            .iter()
+            .enumerate()
+            .map(|(i, s)| ((*s).to_owned(), i))
+            .collect(),
+        Some(speed_idx),
+        std::sync::Arc::new(|this, index, _, cx| {
+            let mut next = this.settings.clone();
+            let speed = match index {
+                1 => CursorBlinkSpeed::Slow,
+                2 => CursorBlinkSpeed::Normal,
+                3 => CursorBlinkSpeed::Fast,
+                4 => CursorBlinkSpeed::Custom,
+                _ => CursorBlinkSpeed::System,
+            };
+            next.serial.cursor_blink_speed = speed;
+            if let Some(ms) = speed.preset_interval_ms() {
+                next.serial.cursor_blink_interval_ms = ms;
+            }
+            this.persist_settings(next);
+            cx.notify();
+        }),
+        p,
+        cx,
+    );
+
+    let interval_ms = w.settings.serial.effective_cursor_blink_interval_ms();
+    let interval_slider = ensure_serial_slider(
+        w,
+        SerialSliderSlot::BlinkInterval,
+        SliderRange {
+            min: f32::from(u16::try_from(MIN_CURSOR_BLINK_INTERVAL_MS).unwrap_or(100)),
+            max: f32::from(u16::try_from(MAX_CURSOR_BLINK_INTERVAL_MS).unwrap_or(2_000)),
+            step: 50.0,
+        },
+        f32::from(u16::try_from(interval_ms).unwrap_or(500)),
+        window,
+        cx,
+    );
+
+    let thickness = w.settings.serial.effective_cursor_thickness();
+    let thickness_slider = ensure_serial_slider(
+        w,
+        SerialSliderSlot::CursorThickness,
+        SliderRange {
+            min: MIN_CURSOR_THICKNESS,
+            max: MAX_CURSOR_THICKNESS,
+            step: 0.05,
+        },
+        thickness,
+        window,
+        cx,
+    );
+
+    let rounded = toggle(
+        "serial-cursor-rounded",
+        w.settings.serial.cursor_rounded_corners,
+        p,
+    )
+    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+        let mut next = this.settings.clone();
+        next.serial.cursor_rounded_corners = *checked;
+        this.persist_settings(next);
+        cx.notify();
+    }));
+
+    let shader_choices = [
+        i18n::label("cursorShaderOff"),
+        i18n::label("cursorShaderGlow"),
+        i18n::label("cursorShaderPulse"),
+        i18n::label("cursorShaderSmoothFade"),
+    ];
+    let shader_idx = match w.settings.serial.cursor_shader {
+        CursorShader::Off => 0,
+        CursorShader::Glow => 1,
+        CursorShader::Pulse => 2,
+        CursorShader::SmoothFade => 3,
+    };
+    let shader_select = w.settings_select_field(
+        "serial-cursor-shader",
+        shader_choices[shader_idx].to_owned(),
+        shader_choices
+            .iter()
+            .enumerate()
+            .map(|(i, s)| ((*s).to_owned(), i))
+            .collect(),
+        Some(shader_idx),
+        std::sync::Arc::new(|this, index, _, cx| {
+            let mut next = this.settings.clone();
+            next.serial.cursor_shader = match index {
+                1 => CursorShader::Glow,
+                2 => CursorShader::Pulse,
+                3 => CursorShader::SmoothFade,
+                _ => CursorShader::Off,
+            };
+            this.persist_settings(next);
+            cx.notify();
+        }),
+        p,
+        cx,
+    );
+
+    let hide_mouse = toggle(
+        "serial-hide-mouse-typing",
+        w.settings.serial.hide_mouse_while_typing,
+        p,
+    )
+    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+        let mut next = this.settings.clone();
+        next.serial.hide_mouse_while_typing = *checked;
+        this.persist_settings(next);
+        this.sync_cursor_hide_mode(cx);
+        cx.notify();
+    }));
+
+    let body = div()
+        .child(setting_row(
+            i18n::label("cursorStyle"),
+            "",
+            div().w(px(180.)).child(style_select),
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("cursorForceStyle"),
+            "",
+            force_style,
+            p,
+        ))
+        .child(setting_row(i18n::label("cursorBlink"), "", blink, p))
+        .child(setting_row(
+            i18n::label("cursorBlinkSpeed"),
+            "",
+            div().w(px(180.)).child(speed_select),
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("cursorBlinkInterval"),
+            "",
+            slider_row_control(interval_ms.to_string(), &interval_slider, p),
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("cursorThickness"),
+            "",
+            slider_row_control(format!("{thickness:.2}"), &thickness_slider, p),
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("cursorRoundedCorners"),
+            "",
+            rounded,
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("cursorShader"),
+            "",
+            div().w(px(180.)).child(shader_select),
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("hideMouseWhileTyping"),
+            "",
+            hide_mouse,
+            p,
+        ));
+    settings_panel("terminal", i18n::label("cursorTitle"), None, body, p)
+}
+
+fn selection_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Workbench>) -> Div {
+    let copy_on_select = toggle(
         "terminal-copy-on-select",
         w.settings.serial.copy_on_select,
         p,
@@ -450,21 +913,290 @@ fn terminal_mouse_panel(
         this.persist_settings(next);
         cx.notify();
     }));
+    let play_anim = toggle(
+        "terminal-copy-animation",
+        w.settings.serial.play_animation_on_copy,
+        p,
+    )
+    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+        let mut next = this.settings.clone();
+        next.serial.play_animation_on_copy = *checked;
+        this.persist_settings(next);
+        cx.notify();
+    }));
+    let paste_right = toggle(
+        "terminal-paste-right-click",
+        w.settings.serial.paste_on_right_click,
+        p,
+    )
+    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+        let mut next = this.settings.clone();
+        next.serial.paste_on_right_click = *checked;
+        this.persist_settings(next);
+        cx.notify();
+    }));
+    let paste_middle = toggle(
+        "terminal-paste-middle-click",
+        w.settings.serial.paste_on_middle_click,
+        p,
+    )
+    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+        let mut next = this.settings.clone();
+        next.serial.paste_on_middle_click = *checked;
+        this.persist_settings(next);
+        cx.notify();
+    }));
+    let trim_paste = toggle(
+        "terminal-paste-trim-whitespace",
+        w.settings.serial.trim_trailing_whitespace_on_paste,
+        p,
+    )
+    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+        let mut next = this.settings.clone();
+        next.serial.trim_trailing_whitespace_on_paste = *checked;
+        this.persist_settings(next);
+        cx.notify();
+    }));
 
     let body = div()
         .child(setting_row(
-            i18n::label("terminalRightClick"),
+            i18n::label("terminalCopyOnSelect"),
             "",
-            div().w(px(180.)).child(right_click),
+            copy_on_select,
             p,
         ))
         .child(setting_row(
-            i18n::label("terminalCopyOnSelect"),
+            i18n::label("terminalPlayAnimationOnCopy"),
             "",
-            copy,
+            play_anim,
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("terminalPasteOnRightClick"),
+            i18n::label("terminalPasteOnRightClickHint"),
+            paste_right,
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("terminalPasteOnMiddleClick"),
+            "",
+            paste_middle,
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("terminalTrimTrailingWhitespaceOnPaste"),
+            "",
+            trim_paste,
             p,
         ));
-    settings_panel("mouse", i18n::label("terminalMouseTitle"), None, body, p)
+    settings_panel("mouse", i18n::label("selectionTitle"), None, body, p)
+}
+
+fn selection_colors_panel(
+    w: &mut Workbench,
+    p: &'static Palette,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let colors = resolve_selection_colors(&w.settings.serial, p, w.theme_mode);
+    let preview = div()
+        .id("selection-colors-preview")
+        .test_support()
+        .w_full()
+        .px(px(14.))
+        .py(px(12.))
+        .mb(px(6.))
+        .rounded(px(8.))
+        .bg(p.term)
+        .border_1()
+        .border_color(p.border)
+        .font_family(MONO_FONT)
+        .text_size(px(13.))
+        .flex()
+        .items_center()
+        .child(div().text_color(p.term_fg).child("On branch "))
+        .child(
+            div()
+                .bg(colors.bg)
+                .text_color(colors.fg.unwrap_or(p.term_fg))
+                .child("feature/tabs"),
+        );
+
+    let mode_choices = [
+        i18n::label("selectionColorTheme"),
+        i18n::label("selectionColorCustom"),
+    ];
+    let fg_custom = w.settings.serial.selection_foreground.clone();
+    let fg_mode_idx = usize::from(fg_custom.is_some());
+    let fg_mode_select = w.settings_select_field(
+        "terminal-selection-fg-mode",
+        mode_choices[fg_mode_idx].to_owned(),
+        mode_choices
+            .iter()
+            .enumerate()
+            .map(|(i, name)| ((*name).to_owned(), i))
+            .collect(),
+        Some(fg_mode_idx),
+        std::sync::Arc::new(move |this, index, _, cx| {
+            let mut next = this.settings.clone();
+            next.serial.selection_foreground = if index == 1 {
+                Some(
+                    next.serial
+                        .selection_foreground
+                        .unwrap_or_else(|| format_hex_rgba(this.palette().term_fg)),
+                )
+            } else {
+                None
+            };
+            this.persist_settings(next);
+            cx.notify();
+        }),
+        p,
+        cx,
+    );
+
+    let mut fg_controls = div().flex().items_center().gap(px(8.));
+    if let Some(hex) = fg_custom.as_deref() {
+        let picker =
+            ensure_selection_color_picker(w, SelectionColorSlot::Foreground, hex, window, cx);
+        fg_controls = fg_controls.child(
+            div()
+                .w(px(132.))
+                .child(ColorSelect::new(&picker).accessibility_id("terminal-selection-fg-color")),
+        );
+    }
+    fg_controls = fg_controls.child(div().w(px(160.)).child(fg_mode_select));
+
+    let bg_custom = w.settings.serial.selection_background.clone();
+    let bg_mode_idx = usize::from(bg_custom.is_some());
+    let bg_mode_select = w.settings_select_field(
+        "terminal-selection-bg-mode",
+        mode_choices[bg_mode_idx].to_owned(),
+        mode_choices
+            .iter()
+            .enumerate()
+            .map(|(i, name)| ((*name).to_owned(), i))
+            .collect(),
+        Some(bg_mode_idx),
+        std::sync::Arc::new(move |this, index, _, cx| {
+            let mut next = this.settings.clone();
+            next.serial.selection_background = if index == 1 {
+                Some(next.serial.selection_background.unwrap_or_else(|| {
+                    format_hex_rgba(terminal_selection_bg(this.palette(), this.theme_mode))
+                }))
+            } else {
+                None
+            };
+            this.persist_settings(next);
+            cx.notify();
+        }),
+        p,
+        cx,
+    );
+
+    let mut bg_controls = div().flex().items_center().gap(px(8.));
+    if let Some(hex) = bg_custom.as_deref() {
+        let picker =
+            ensure_selection_color_picker(w, SelectionColorSlot::Background, hex, window, cx);
+        bg_controls = bg_controls.child(
+            div()
+                .w(px(132.))
+                .child(ColorSelect::new(&picker).accessibility_id("terminal-selection-bg-color")),
+        );
+    }
+    bg_controls = bg_controls.child(div().w(px(160.)).child(bg_mode_select));
+
+    let body = div()
+        .child(preview)
+        .child(setting_row(
+            i18n::label("selectionForeground"),
+            "",
+            fg_controls,
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("selectionBackground"),
+            "",
+            bg_controls,
+            p,
+        ));
+    settings_panel("spark", i18n::label("selectionColorsTitle"), None, body, p)
+}
+
+fn scrolling_panel(
+    w: &mut Workbench,
+    p: &'static Palette,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let smooth = toggle(
+        "serial-smooth-scrolling",
+        w.settings.serial.smooth_scrolling,
+        p,
+    )
+    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+        let mut next = this.settings.clone();
+        next.serial.smooth_scrolling = *checked;
+        this.persist_settings(next);
+        cx.notify();
+    }));
+    let mult = w.settings.serial.effective_scroll_speed_multiplier();
+    let speed_slider = ensure_serial_slider(
+        w,
+        SerialSliderSlot::ScrollSpeed,
+        SliderRange {
+            min: MIN_SCROLL_SPEED_MULTIPLIER,
+            max: MAX_SCROLL_SPEED_MULTIPLIER,
+            step: 0.1,
+        },
+        mult,
+        window,
+        cx,
+    );
+    let wheel_click = toggle(
+        "serial-scroll-wheel-click",
+        w.settings.serial.scroll_with_wheel_click,
+        p,
+    )
+    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+        let mut next = this.settings.clone();
+        next.serial.scroll_with_wheel_click = *checked;
+        this.persist_settings(next);
+        cx.notify();
+    }));
+    let ctrl_scroll = toggle(
+        "serial-ctrl-scroll-font-size",
+        w.settings.serial.ctrl_scroll_changes_font_size,
+        p,
+    )
+    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+        let mut next = this.settings.clone();
+        next.serial.ctrl_scroll_changes_font_size = *checked;
+        this.persist_settings(next);
+        cx.notify();
+    }));
+
+    let body = div()
+        .child(setting_row(i18n::label("smoothScrolling"), "", smooth, p))
+        .child(setting_row(
+            i18n::label("scrollSpeedMultiplier"),
+            "",
+            slider_row_control(format!("{mult:.1}"), &speed_slider, p),
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("scrollWithWheelClick"),
+            "",
+            wheel_click,
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("ctrlScrollChangesFontSize"),
+            "",
+            ctrl_scroll,
+            p,
+        ));
+    settings_panel("list", i18n::label("scrollingTitle"), None, body, p)
 }
 
 fn buffer_panel(
