@@ -11,6 +11,12 @@
 # v0 symbol mangling keeps closure frames readable in backtraces.
 rustflags = ["-C", "symbol-mangling-version=v0"]
 
+[env]
+# Project-local Zig bootstrapped by `cargo xtask setup-zig` (or `cargo xtask setup`).
+# Omit `.exe` so the relative path works on Windows, Linux, and macOS; an explicit
+# caller ZIG environment variable takes precedence (`force` is false by default).
+ZIG = { value = ".tools/zig/current/zig", relative = true }
+
 [alias]
 # Project-local tool runner for the pinned binaries in [workspace.metadata.bin].
 bin = ["run", "--package", "duthub-devtools", "--"]

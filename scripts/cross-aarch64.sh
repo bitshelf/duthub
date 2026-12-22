@@ -21,6 +21,17 @@ if ! command -v "${CC_aarch64_unknown_linux_musl}" >/dev/null 2>&1; then
     exit 1
 fi
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+if [[ -z "${ZIG:-}" ]]; then
+    LOCAL_ZIG="${REPO_ROOT}/.tools/zig/current/zig"
+    if [[ -x "${LOCAL_ZIG}" ]]; then
+        export ZIG="${LOCAL_ZIG}"
+    elif ! command -v zig >/dev/null 2>&1; then
+        echo "[cross-aarch64] hint: Zig not found; run 'cargo xtask setup-zig' if ghostty-vt-sys fails to locate Zig" >&2
+    fi
+fi
+
 echo "[cross-aarch64] building static duthubd for ${TARGET} (CARGO_TARGET_DIR=${CARGO_TARGET_DIR})..."
 cargo --config .cargo/bundle-config.toml build --release --target "${TARGET}" -p duthubd
 

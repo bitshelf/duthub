@@ -5,6 +5,10 @@ target/
 # Project-local development tools installed by cargo-run-bin
 /.bin/
 
+# Project-local build toolchains (for example, Zig 0.17.0), kept outside target/
+# so `cargo clean` preserves them.
+/.tools/
+
 # Node (历史遗留防御)
 node_modules/
 

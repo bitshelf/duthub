@@ -77,6 +77,23 @@ at runtime.
 The complete notice is embedded in `duthub.exe` and is viewable in the desktop
 app under Settings > About > Third-party licenses.
 
+Third-party component: libghostty-vt (statically linked)
+---------------------------------------------------------
+
+duthub links the `libghostty-vt` terminal emulation library statically into
+`duthub.exe` and `duthubd` through the `ghostty-vt` and `ghostty-vt-sys` crates.
+The static library embeds permissive upstream components (`simdutf`, `Highway`,
+`Wuffs`, `uucode`).
+
+  Files:     assets/licenses/libghostty-vt.txt (complete notice)
+  Source:    https://github.com/ghostty-org/ghostty
+  Release:   vt-1.0.1
+  License:   MIT License (Rust wrapper crates: Apache License, Version 2.0)
+  Copyright: Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors
+
+The complete notice is embedded in `duthub.exe` and is viewable in the desktop
+app under Settings > About > Third-party licenses.
+
 Third-party Rust crates inside duthub itself are covered by the CycloneDX SBOM
 and cargo-audit report shipped under `sbom/`. Third-party crates inside goose
 are the upstream release's responsibility; duthub does not audit them at release

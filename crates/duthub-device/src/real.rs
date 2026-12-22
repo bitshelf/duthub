@@ -16,7 +16,6 @@
 
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tracing::Instrument as _;
@@ -67,11 +66,10 @@ pub async fn run_real_session(
     scrollback_rows: usize,
     snapshot_max_rows: usize,
 ) {
-    // Keep the terminal grid and its parser across reconnects.
+    // Keep the terminal emulator across reconnects.
     // A new session reads the configured history and snapshot limits. History covers at least the snapshot.
     let snapshot_max_rows = snapshot_max_rows.max(100);
-    let mut term = term::create_term_with_scrollback(scrollback_rows.max(snapshot_max_rows));
-    let mut parser = Processor::<StdSyncHandler>::new();
+    let vt = term::VtActor::spawn(scrollback_rows.max(snapshot_max_rows));
     let mut screen_dirty = false;
 
     let mut current_baud = baud;
@@ -127,22 +125,29 @@ pub async fn run_real_session(
                                 break 'event;
                             }
                             Ok(n) => {
-                                let _span =
-                                    tracing::info_span!("serial.receive", bytes = n).entered();
+                                let span = tracing::info_span!("serial.receive", bytes = n);
                                 // Pass RX bytes to the session log and serial event bus.
-                                ctx.emit_raw(&buf[..n]);
+                                span.in_scope(|| ctx.emit_raw(&buf[..n]));
                                 // Feed the bytes into the emulator for echo, cursor updates, and ANSI behavior.
-                                parser.advance(&mut term, &buf[..n]);
-                                screen_dirty = true;
                                 let now = Instant::now();
                                 if last_snapshot
                                     .is_none_or(|last| now.duration_since(last) >= SNAPSHOT_TICK)
-                                    && parser.sync_timeout().sync_timeout().is_none()
                                 {
-                                    ctx.emit_screen(term::snapshot_screen_scrollback(&term, snapshot_max_rows));
-                                    screen_dirty = false;
-                                    last_snapshot = Some(now);
-                                    snapshot_tick.reset();
+                                    if let Some(snap) = vt
+                                        .feed_and_snapshot(buf[..n].to_vec(), snapshot_max_rows)
+                                        .instrument(span)
+                                        .await
+                                    {
+                                        ctx.emit_screen(snap);
+                                        screen_dirty = false;
+                                        last_snapshot = Some(now);
+                                        snapshot_tick.reset();
+                                    } else {
+                                        screen_dirty = true;
+                                    }
+                                } else {
+                                    vt.feed(buf[..n].to_vec()).instrument(span).await;
+                                    screen_dirty = true;
                                 }
                                 continue 'event;
                             }
@@ -159,11 +164,12 @@ pub async fn run_real_session(
                             Some(c) => c,
                         },
                         _ = snapshot_tick.tick() => {
-                            screen_dirty |=
-                                term::flush_expired_sync(&mut term, &mut parser, Instant::now());
-                            if screen_dirty && parser.sync_timeout().sync_timeout().is_none() {
+                            if let Some(snap) = vt
+                                .tick_snapshot(Instant::now(), screen_dirty, snapshot_max_rows)
+                                .await
+                            {
                                 screen_dirty = false;
-                                ctx.emit_screen(term::snapshot_screen_scrollback(&term, snapshot_max_rows));
+                                ctx.emit_screen(snap);
                                 last_snapshot = Some(Instant::now());
                                 snapshot_tick.reset();
                             }
@@ -259,23 +265,23 @@ pub async fn run_real_session(
                 }
                 SessionCommand::Resize { cols, rows } => {
                     if cols > 0 && rows > 0 {
-                        term.resize(TermGrid::new(cols, rows));
+                        vt.resize(TermGrid::new(cols, rows)).await;
                         screen_dirty = true;
                     }
                 }
                 SessionCommand::ResetTerminal => {
-                    term::reset_terminal(&mut term, &mut parser);
+                    let snap = vt.reset_and_snapshot(snapshot_max_rows).await;
                     // The detection window describes the byte stream, not the
                     // screen; a manual reset starts a fresh judgement too.
                     ctx.reset_garble();
                     screen_dirty = false;
-                    ctx.emit_screen(term::snapshot_screen_scrollback(&term, snapshot_max_rows));
+                    ctx.emit_screen(snap);
                     last_snapshot = Some(Instant::now());
                     snapshot_tick.reset();
                 }
                 SessionCommand::ReadTerminalHistory { skip, reply } => {
                     if !reply.is_closed() {
-                        let _ = reply.send(term::snapshot_terminal_history(&term, skip));
+                        vt.read_history(skip, reply).await;
                     }
                 }
                 SessionCommand::Mark(label) => {

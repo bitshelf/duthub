@@ -1,22 +1,19 @@
-# Duthub Documentation
+# 文档导航
 
-Duthub specifications and engineering rules are managed under **GitHub Spec Kit** (`.specify/`) as the single source of truth, paired with **RustBot** skills and **BotGate** (`bot-gate.toml`).
+这里存放 `duthub` 的环境指南与配置示例。项目的设计规范统一维护在 [`.specify/specs/`](../.specify/specs/README.md)，避免多处重复导致过期。
 
-## Entry Points
+## 快速入口
 
-- **Engineering Constitution**: [`.specify/memory/constitution.md`](../.specify/memory/constitution.md) — Workspace invariants, error/lint/safety rules, anti-bloat discipline, and dual-tool SDD governance.
-- **Specification Index**: [`.specify/specs/README.md`](../.specify/specs/README.md) — Baseline specifications migrated from legacy `docs/`:
-  - [`001-daemon-architecture`](../.specify/specs/001-daemon-architecture/spec.md) — Headless daemon (`duthubd`), thin GPUI/TUI clients, enforced crate invariants, and SSH remote topology.
-  - [`002-data-model-persistence`](../.specify/specs/002-data-model-persistence/spec.md) — `.duthub/` layout, config ownership, `tools.capture`, `DutNode`, and v1 JSON schema.
-  - [`003-ipc-mcp-contract`](../.specify/specs/003-ipc-mcp-contract/spec.md) — `IPC_PROTO_VERSION = 1` NDJSON protocol (`8 MiB` max frame), MCP Streamable HTTP tools, and transfer/workspace routes.
-  - [`004-security-sandbox`](../.specify/specs/004-security-sandbox/spec.md) — Zero-TCP daemon IPC, named pipe/UDS auth, SSH TOFU & `zeroize`, MCP Bearer/leases/manual takeover, and `mxc-sdk` sandboxing.
-- **Configuration Test Fixtures**: [`examples/settings.json`](examples/settings.json), [`examples/duts.json`](examples/duts.json) — Retained here as roundtrip test fixtures for `duthub-core`.
-- **Quality Gate & Agent Rules**: [`bot-gate.toml`](../bot-gate.toml), [`AGENTS.md`](../AGENTS.md).
+| 文档 | 说明 |
+| --- | --- |
+| [Windows 源码编译与开发工具](windows-build.md) | 系统版本检查、MSVC/SDK、Zig 自举、`.bin/` 工具与 Git 钩子 |
+| [设计规范索引](../.specify/specs/README.md) | 架构、数据模型、IPC/MCP 协议、安全边界与功能规范 |
+| [工程宪章](../.specify/memory/constitution.md) | 代码风格、错误处理、安全约束与工作流约定 |
+| [协作规则](../AGENTS.md) | 构建、测试与界面相关的开发约束 |
+| [质量门禁](../bot-gate.toml) | `bot-gate` 检查项与策略 |
+| [`settings.json`](examples/settings.json)、[`duts.json`](examples/duts.json) | 配置文件示例，同时用作 `duthub-core` 往返序列化测试样例 |
 
-## Local SDD Tooling Setup (Automatic Per Workspace)
+## 维护约定
 
-Spec Kit skills under `.agents/skills/speckit-*/` are tracked in Git. `rust-bot` and `bot-gate` are pinned in `[workspace.metadata.bin]` (installed into `.bin/` via `cargo-run-bin`). Upstream RustBot packs under `.agents/` and local `specify-cli` under `.tools/specify/` are gitignored and automatically bootstrapped via `xtask` (no `.codex/` or `openspec/`):
-
-```powershell
-cargo xtask setup-sdd
-```
+- 改动对外接口、协议、持久化结构或安全边界时，请同步更新 [`.specify/specs/`](../.specify/specs/README.md) 中对应的规范。
+- 新工作区可通过 `cargo xtask setup-sdd` 补齐规范工具（完整环境自举用 `cargo xtask setup`），详见 [Windows 源码编译与开发工具](windows-build.md)。
