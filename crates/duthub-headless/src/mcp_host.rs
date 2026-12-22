@@ -779,6 +779,13 @@ impl McpState for RuntimeMcpState {
         self.discover_adb_devices().unwrap_or_default()
     }
 
+    fn discover_com_ports(
+        &self,
+        probe_status: bool,
+    ) -> Result<Vec<duthub_core::SerialPortInfo>, String> {
+        Ok(self.device.list_ports_with_status(probe_status))
+    }
+
     fn discover_adb_devices(&self) -> Result<Vec<AdbDeviceDto>, String> {
         let devices = duthub_adb::list_local_server_devices().or_else(|_| {
             let spec = self.resolve_adb_executable();

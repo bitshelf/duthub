@@ -16,14 +16,26 @@
 
 Response additions in wait/screen modes: `mode`, `matched`, `matchedBy` (`"waitFor" | "waitRegex" | "timeout"`), `elapsedMs`, and `screen` (always in `"screen"` mode or on wait timeout).
 
+### `list_com_ports` (Read-Only, Plan-Allowed)
+| Field | Type | Notes |
+|---|---|---|
+| `probeStatus` | `boolean` | Run a non-destructive open test on ports not locked by `duthub` (default `true`). Active `duthub` session ports are reported `in_use` without reopening. |
+
+Returns `{ count, ports: [{ portName, kind, status, description?, manufacturer?, product?, serialNumber?, vidPid?, boundDutId?, boundDutName?, sessionOpen? }] }` (plus `boundPorts`, `hostHasUnboundPorts`, and `hint` for DUT-scoped principals when a bound port is absent).
+
 ### `serial_exec` (`serialWrite`, plus `reset` / `power` / `relay` for the matching `reboot` trigger)
 | Field | Type | Notes |
 |---|---|---|
 | `dutId` | `string` (required) | Target DUT ID. |
 | `text` | `string` | Text/command to send immediately (≤4096 bytes). For `reboot: "soft"` it is the reboot command itself. |
+| `commands` | `string[]` | Sequential commands (1..=32) executed in prompt-aware mode under one lease. Stops early on timeout, non-pager `subPrompt`, or truncation. |
+| `raw` | `boolean` | Send `text` (or `commands`) verbatim without appending a line ending (for control chars or sub-prompt replies). |
+| `wake` | `boolean` | Send a bare CR (`\r`) before waiting to elicit a prompt/banner on an idle serial console. |
+| `waitForPrompt` | `boolean` | Match the tail line against `promptRegex` or the default CLI/U-Boot/switch prompt regex, exiting early on interactive sub-prompts (`Password:`, `Username:`, `login:`, `[confirm]`, `[yes/no]`, `(yes/no)`). |
+| `promptRegex` | `string` | Custom bounded regex overriding the default tail-line prompt regex (implies `waitForPrompt: true`). |
+| `autoPage` | `boolean` | Auto-advance `--More--` pagers with a space in prompt-aware mode (default `true`, capped at 64 pages). |
 | `keys` | `string[]` | Logical keys sent as raw bytes (≤64 keys). Allowed: `enter`/`return`/`cr`, `tab`, `space`, `esc`/`escape`, `backspace`/`bs`, `up`, `down`, `left`, `right`, `home`, `end`, `ctrl+a`..`ctrl+z`, or any single printable ASCII character (`s`, `2`, case-sensitive). Different SoCs enter flashing mode on different keys. |
 | `reboot` | `string` | How to restart before `keys` are repeated: `soft` (send `rebootCommand` on the console), `reset` (relay reset), `powerCycle` (power relay for `offMs`), `download` (hold the download boot-strap relay channel through a reset). |
-| `triggerReset` | `boolean` | Shorthand for `reboot: "reset"`. Bookmarks the serial cursor before the reset so fast boot banners are never lost. |
 | `rebootCommand` | `string` | Command for `reboot: "soft"` (default `"reboot\r"`). |
 | `offMs` / `holdMs` | `number` | Power-off time for `powerCycle` / boot-strap hold time for `download` (`200..=10000`, default `1500`). |
 | `keysRepeatMs` | `number` | With `reboot` and `keys`: send the key as soon as the trigger returns and again every 100 ms until `waitFor` matches or this budget is spent (`500..=10000`, default `3000`). |
@@ -85,7 +97,7 @@ Response: `segmentCount`, `totalRawBytes`, `exportBytes`, `sha256`, `snapshotAtU
 | `DUT_BUSY` (`holder` = Agent) | Another Agent holds lease (`sessionName`, `occupiedSecs`, `queueLen` returned in error `data`) | Increase `waitMs` (up to `60000`, or `120000` for `acquire_lease`) to queue in FIFO order; if `occupiedSecs` looks stuck, call `notify_user`. |
 | `SESSION_NAME_REQUIRED` | `acquire_lease` called without valid `sessionName` | Retry with a concise descriptive `sessionName` (e.g. `"ci-flash-rk3576"`). |
 | `INVALID_KEY` | Unknown logical key in `serial_exec.keys` (zero bytes sent) | Fix the key name to the allowed list (`ctrl+c`, `esc`, `enter`, `up`, etc.) or a single printable ASCII character, and retry. |
-| `INVALID_REBOOT` | `triggerReset: true` combined with a `reboot` other than `reset` | Pass either `triggerReset: true` or `reboot` (`"reset"`, `"powerCycle"`, …), not a different trigger together with `triggerReset`. |
+| `INVALID_REBOOT` | Conflicting `reboot: "soft"` arguments (both `rebootCommand` and `text` supplied) | Supply either `rebootCommand` or `text`, not both. |
 | `INVALID_REGEX` | Malformed or oversized regex in `waitRegex` / `expectRegex` | Simplify pattern (≤256 chars) and retry. |
 | `DUT_PROTECTED` | Active protected operation (e.g. `flash_update`) | Wait and poll `dut_status` until `dutState == "ready"`. Note: uploading a **different** image filename is allowed concurrently while flashing. |
 | `FILE_IN_USE` (`409`) | Attempted to upload/overwrite the exact image file currently being flashed (`activeFlashFile`) | Upload under a different filename to run concurrently, or wait until `flash_update` completes. |

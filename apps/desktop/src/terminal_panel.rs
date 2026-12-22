@@ -631,7 +631,11 @@ impl Workbench {
                 .compact()
                 .label(i18n::label("reconnect"))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let _ = this.core.session_reconnect(&reconnect_dut);
+                    if !this.is_dut_open(&reconnect_dut)
+                        || this.core.session_reconnect(&reconnect_dut).is_err()
+                    {
+                        this.open_session_for(&reconnect_dut);
+                    }
                     cx.notify();
                 })),
         )
@@ -947,7 +951,11 @@ impl Workbench {
                     cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
                         cx.stop_propagation();
                         this.terminal_ctx = None;
-                        let _ = this.core.session_reconnect(&dut_reconnect);
+                        if !this.is_dut_open(&dut_reconnect)
+                            || this.core.session_reconnect(&dut_reconnect).is_err()
+                        {
+                            this.open_session_for(&dut_reconnect);
+                        }
                         cx.notify();
                     }),
                 ),

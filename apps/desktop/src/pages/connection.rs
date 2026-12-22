@@ -31,8 +31,7 @@ use crate::workbench::Workbench;
 
 use super::{
     BAUD_OPTIONS, ConnectionPanel, NewDutDraft, alerts_panel, config_block, connection_agent_panel,
-    connection_lease_action, detected_lan_ip, endpoint_copy_row, mcp_endpoint_display, relay_panel,
-    setting_row,
+    connection_lease_action, detected_lan_ip, endpoint_copy_row, relay_panel, setting_row,
 };
 
 fn conn_form_binding(scope: Option<String>) -> FormBinding<'static, Workbench> {
@@ -480,6 +479,7 @@ impl Workbench {
                 port: default_port,
                 baud: 115_200,
                 format: "8N1".into(),
+                disable_log_persistence: false,
                 split_logs: false,
                 reference_log: None,
                 reference_similarity: None,
@@ -588,6 +588,7 @@ impl Workbench {
                             && !this.form.boot_reference_edits.contains(&dut_id)
                         {
                             editing.serial.reference_log = Some(path.clone());
+                            editing.serial.split_logs = true;
                         }
                         let score_text = format_boot_similarity_percent(score);
                         this.status_toast = Some(i18n::message(
@@ -613,6 +614,12 @@ impl Workbench {
         let Some(mut dut) = self.selected_dut_view().cloned() else {
             return;
         };
+        dut.serial.port = dut.serial.port.trim().to_owned();
+        let previous_serial = self
+            .duts
+            .iter()
+            .find(|d| d.id == dut.id)
+            .map(|d| (d.serial.port.trim().to_owned(), d.serial.baud));
         if dut.name.trim().is_empty() {
             self.status_toast = Some("DUT name cannot be empty".to_owned());
             return;
@@ -697,11 +704,21 @@ impl Workbench {
             }
         }
 
+        let was_open_before_save = self.is_dut_open(&dut.id);
         if let Err(err) = self.core.config_upsert_dut(&dut, Some(self.duts_revision)) {
             self.status_toast = Some(format!("{} {err}", i18n::label("saveFailed")));
             return;
         }
-        if self.conn.mcp_switch_draft.take().is_some() {
+        let save_duts_flags = self.conn.mcp_switch_draft.take().is_some()
+            | self.conn.mcp_loopback_draft.take().is_some();
+        if save_duts_flags {
+            // Sync the newly saved DUT into `self.duts_file` before writing MCP switches so
+            // stale local port/baud fields never overwrite what `config_upsert_dut` just saved.
+            if let Some(existing) = self.duts_file.duts.iter_mut().find(|d| d.id == dut.id) {
+                existing.clone_from(&dut);
+            } else {
+                self.duts_file.duts.push(dut.clone());
+            }
             let _ = self
                 .core
                 .config_save_duts(&self.duts_file, Some(self.duts_revision.saturating_add(1)));
@@ -719,7 +736,29 @@ impl Workbench {
         self.form.boot_similarity_drafts.remove(&dut.id);
         self.selected_dut_id = Some(dut.id.clone());
         self.refresh_config();
+        self.refresh_sessions_and_ports();
         self.refresh_mcp();
+        let serial_changed = !was_new
+            && previous_serial
+                .as_ref()
+                .is_none_or(|(prev_port, prev_baud)| {
+                    let port_changed = if cfg!(windows) {
+                        !prev_port.eq_ignore_ascii_case(&dut.serial.port)
+                    } else {
+                        prev_port != &dut.serial.port
+                    };
+                    port_changed || *prev_baud != dut.serial.baud
+                });
+        if serial_changed && self.open_tabs.contains(&dut.id) {
+            if !was_open_before_save && !self.is_dut_open(&dut.id) && !dut.serial.port.is_empty() {
+                self.open_session_for(&dut.id);
+            } else if self.is_dut_open(&dut.id) {
+                if let Some(buf) = self.terminals.get_mut(&dut.id) {
+                    buf.disconnected_reason = None;
+                }
+                self.refresh_screen_for(&dut.id);
+            }
+        }
         self.refresh_connection_runtime_info(&dut.id, cx);
         self.status_toast = Some(format!("Saved DUT {}", dut.name));
         if was_new && connect_after {
@@ -942,7 +981,7 @@ pub fn render_connection(
             .gap(px(16.))
             .pt(px(16.))
             .child(serial_panel(w, p, window, cx))
-            .child(mcp_panel(w, p, window, cx))
+            .child(mcp_panel(w, p, cx))
             .child(adb_panel(w, p, window, cx))
             .child(relay_panel(w, p, window, cx))
             .child(flash_panel(w, p, cx))
@@ -950,7 +989,6 @@ pub fn render_connection(
                 form.child(connection_agent_panel(w, p, cx))
             })
             .child(heartbeat_panel(w, p, window, cx))
-            .child(serial_logs_panel(w, p, window, cx))
             .child(alerts_panel(w, p, cx))
             .child(render_capture_bindings(w, p, window, cx))
             .child(a2a_dut_panel(w, p, window, cx)),
@@ -995,7 +1033,6 @@ fn serial_panel(
     let Some(dut) = w.selected_dut_view().cloned() else {
         return div();
     };
-    let name = w.conn_text_field(In::DutName, &dut.name, "", false, p, window, cx);
     let port_options: Vec<(String, String)> = w
         .ports
         .iter()
@@ -1049,26 +1086,23 @@ fn serial_panel(
         .iter()
         .position(|f| *f == dut.serial.format)
         .unwrap_or(0);
+    let baud_row = w.conn_combobox(
+        In::Baud,
+        Dd::Baud,
+        &dut.serial.baud.to_string(),
+        "115200",
+        true,
+        &baud_options,
+        p,
+        window,
+        cx,
+    );
+
     let two = div()
         .grid()
         .grid_cols(2)
         .gap(px(11.))
-        .child(field(
-            i18n::label("baud"),
-            w.conn_combobox(
-                In::Baud,
-                Dd::Baud,
-                &dut.serial.baud.to_string(),
-                "115200",
-                true,
-                &baud_options,
-                p,
-                window,
-                cx,
-            ),
-            None,
-            p,
-        ))
+        .child(field(i18n::label("baud"), baud_row, None, p))
         .child(field(
             i18n::label("serialFormat"),
             w.conn_select_field(
@@ -1095,10 +1129,159 @@ fn serial_panel(
             p,
         ));
 
+    let disable_disk = dut.serial.disable_log_persistence;
+    let split_enabled = !disable_disk && dut.serial.split_logs;
+    let mut log_section = div()
+        .mt(px(10.))
+        .pt(px(10.))
+        .border_t_1()
+        .border_color(p.line)
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(setting_row(
+            i18n::label("disableSerialLogDisk"),
+            i18n::label("disableSerialLogDiskHint"),
+            toggle("opt-disable-serial-log-disk", disable_disk, p).on_click(cx.listener(
+                |this, checked: &bool, _, cx| {
+                    if let Some(d) = this.selected_dut_mut() {
+                        d.serial.disable_log_persistence = *checked;
+                        if *checked {
+                            d.serial.split_logs = false;
+                        }
+                        this.conn.dirty = true;
+                    }
+                    cx.notify();
+                },
+            )),
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("splitSerialLogs"),
+            if disable_disk {
+                i18n::label("bootLearningDisabledByNoDisk")
+            } else {
+                ""
+            },
+            toggle("opt-split-serial-logs", split_enabled, p)
+                .disabled(disable_disk)
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    if let Some(d) = this.selected_dut_mut()
+                        && !d.serial.disable_log_persistence
+                    {
+                        d.serial.split_logs = *checked;
+                        this.conn.dirty = true;
+                    }
+                    cx.notify();
+                })),
+            p,
+        ));
+
+    if split_enabled {
+        let ref_val = w.conn_input_value(In::BootReference);
+        let sim_val = w.conn_input_value(In::BootSimilarity);
+        let default_sim = duthub_core::model::DEFAULT_BOOT_SIMILARITY.to_string();
+        let ref_input = w.conn_text_field(In::BootReference, &ref_val, "", true, p, window, cx);
+        let sim_input = w.conn_text_field(
+            In::BootSimilarity,
+            &sim_val,
+            &default_sim,
+            true,
+            p,
+            window,
+            cx,
+        );
+        let learn_dut = dut.id.clone();
+        let recorded_sim = dut.serial.reference_similarity;
+        let is_learning_this = w.form.pending_boot_learn.as_deref() == Some(dut.id.as_str());
+        let is_learning_any = w.form.pending_boot_learn.is_some();
+        let button_label = if is_learning_this {
+            i18n::label("bootLearningRunning")
+        } else {
+            i18n::label("bootLearningStart")
+        };
+        let has_reboot_relay = match &dut.relay {
+            RelayConfig::Disabled => false,
+            RelayConfig::UsbSerial { channels, .. } | RelayConfig::UsbBoard { channels, .. } => {
+                channels.power.is_some() || channels.reset.is_some()
+            }
+            RelayConfig::SnmpPdu { .. } => true,
+        };
+        let serial_open = w.has_open_session(&dut.id);
+
+        log_section = log_section
+            .child(field(i18n::label("bootReferencePath"), ref_input, None, p))
+            .child(setting_row(
+                i18n::label("bootMinimumSimilarity"),
+                "",
+                div().w(px(82.)).child(sim_input),
+                p,
+            ))
+            .when(!w.conn.editing_new_connection, |el| {
+                el.child(
+                    div()
+                        .pt(px(4.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            btn("boot-learning-start", button_label, BtnVariant::Normal, p)
+                                .disabled(
+                                    is_learning_any
+                                        || !w.is_live()
+                                        || !has_reboot_relay
+                                        || !serial_open,
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if !this.is_live()
+                                        || this.form.pending_boot_learn.is_some()
+                                        || !has_reboot_relay
+                                        || !serial_open
+                                    {
+                                        return;
+                                    }
+                                    if this.relay_binding_unsaved(&learn_dut) {
+                                        this.status_toast =
+                                            Some(i18n::label("relaySaveBeforeTest").to_owned());
+                                        cx.notify();
+                                        return;
+                                    }
+                                    let learn_sim = match parse_boot_similarity_draft(
+                                        this.form
+                                            .boot_similarity_drafts
+                                            .get(&learn_dut)
+                                            .map(String::as_str),
+                                        recorded_sim,
+                                    ) {
+                                        Ok(sim) => sim,
+                                        Err(key) => {
+                                            this.status_toast = Some(i18n::label(key).to_owned());
+                                            cx.notify();
+                                            return;
+                                        }
+                                    };
+                                    open_boot_learning_confirm_dialog(
+                                        learn_dut.clone(),
+                                        learn_sim,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .when(!has_reboot_relay, |col| {
+                            col.child(subtle(i18n::label("bootLearningRequiresRelay"), p))
+                        })
+                        .when(has_reboot_relay && !serial_open, |col| {
+                            col.child(subtle(i18n::label("bootLearningRequiresSerial"), p))
+                        }),
+                )
+            });
+    }
+
     let body = div()
-        .child(field(i18n::label("dutName"), name, None, p))
         .child(field(i18n::label("portManual"), port_row, None, p))
-        .child(two);
+        .child(two)
+        .child(log_section);
     ConnectionPanel::new("serialBinding", "terminal", i18n::label("serialBinding")).render(
         w,
         Some(body),
@@ -1108,15 +1291,10 @@ fn serial_panel(
 }
 
 // ---------------------------------------------------------------------------
-// 2. MCP Service panel (local + real server LAN IP URLs + .mcp.json + port)
+// 2. MCP Service panel (loopback toggle + regenerate port/token + .mcp.json)
 // ---------------------------------------------------------------------------
 
-fn mcp_panel(
-    w: &mut Workbench,
-    p: &'static Palette,
-    window: &mut Window,
-    cx: &mut Context<Workbench>,
-) -> Div {
+fn mcp_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Workbench>) -> Div {
     let Some(dut) = w.selected_dut_view().cloned() else {
         return div();
     };
@@ -1165,54 +1343,6 @@ fn mcp_panel(
             .map(|l| l.port)
             .filter(|port| *port > 0)
             .or_else(|| listener.as_ref().map(|l| l.port).filter(|port| *port > 0));
-        let port_val = w.conn_input_value(In::DutMcpPort);
-        let placeholder_port = dedicated_port.map_or_else(String::new, |port| port.to_string());
-        let port_field = w.conn_text_field(
-            In::DutMcpPort,
-            &port_val,
-            &placeholder_port,
-            true,
-            p,
-            window,
-            cx,
-        );
-        let rand_dut_id = dut.id.clone();
-        let save_dut_id = dut.id.clone();
-        body = body.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(subtle(i18n::label("mcpPort"), p))
-                .child(div().w(px(78.)).child(port_field))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .ml_auto()
-                        .child(
-                            icon_btn("dut-mcp-random-port", "refresh", p)
-                                .w(px(28.))
-                                .h(px(28.))
-                                .tooltip(i18n::label("mcpRegeneratePort"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.randomize_dut_mcp_port(&rand_dut_id);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            icon_btn("dut-mcp-save-port", "check", p)
-                                .w(px(28.))
-                                .h(px(28.))
-                                .tooltip(i18n::label("mcpDutPortHint"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.save_dut_mcp_port(&save_dut_id);
-                                    cx.notify();
-                                })),
-                        ),
-                ),
-        );
 
         if let Some(l) = &listener
             && let Some(err) = &l.error
@@ -1260,20 +1390,7 @@ fn mcp_panel(
         } else {
             None
         };
-        let (endpoint_label, endpoint_url) = mcp_endpoint_display(
-            effective_port,
-            lan_ip.as_deref(),
-            loopback_only,
-            lan_enabled,
-        );
-        body = body.child(endpoint_copy_row(
-            i18n::label(endpoint_label),
-            &endpoint_url,
-            "dut-mcp-copy-endpoint",
-            p,
-            cx,
-        ));
-        if !loopback_only && lan_ip.is_none() {
+        if lan_enabled && !loopback_only && lan_ip.is_none() {
             body = body.child(subtle(i18n::label("mcpLanNoIp"), p));
         }
 
@@ -1281,54 +1398,43 @@ fn mcp_panel(
             .as_ref()
             .map(|e| e.token.clone())
             .filter(|tok| !tok.trim().is_empty());
+        let regen_port_dut_id = dut.id.clone();
         let regen_dut_id = dut.id.clone();
         let expanded = w.conn.expanded_mcp_config.as_deref() == Some(dut.id.as_str());
         let toggle_dut = dut.id.clone();
         let mut token_area = div().flex().flex_col().gap(px(4.)).py(px(2.));
-        let mut token_value_row = div().flex().items_center().gap(px(8.));
-        token_value_row = token_value_row.child(subtle("Token", p));
-        if let Some(tok) = token.as_ref() {
-            token_value_row = token_value_row.child(
+        if token.is_none() {
+            token_area = token_area.child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(11.))
-                    .font_family(MONO_FONT)
-                    .text_color(p.text)
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .child(SharedString::from(tok.clone())),
-            );
-        } else {
-            token_value_row = token_value_row.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
                     .text_size(px(11.))
                     .text_color(p.warn)
                     .child(SharedString::from(i18n::label("mcpCredentialMissing"))),
             );
         }
-        token_area = token_area.child(token_value_row);
 
-        let mut token_actions = div().flex().items_center().gap(px(8.)).justify_end();
-        if let Some(tok) = token.as_ref() {
-            let tok_for_copy = tok.clone();
-            token_actions = token_actions.child(
+        let token_actions = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .justify_end()
+            .child(
                 btn(
-                    "dut-mcp-copy-token",
-                    i18n::label("mcpCopyToken"),
+                    "dut-mcp-regen-port",
+                    i18n::label("mcpPort"),
                     BtnVariant::Tiny,
                     p,
                 )
+                .tooltip(i18n::label("mcpRegeneratePort"))
+                .child(
+                    crate::icons::kit_icon("refresh")
+                        .size(px(13.))
+                        .text_color(p.muted),
+                )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    copy_text(cx, &tok_for_copy);
-                    this.status_toast = Some(i18n::label("tokenCopied").to_owned());
+                    this.regenerate_dut_mcp_port(&regen_port_dut_id);
                     cx.notify();
                 })),
-            );
-        }
-        token_actions = token_actions
+            )
             .child(
                 btn(
                     "dut-mcp-regen-token",
@@ -1358,10 +1464,6 @@ fn mcp_panel(
                     })),
             );
         token_area = token_area.child(token_actions);
-        // Say plainly what the switch hands out: the token is not a read-only
-        // viewer, and the loopback switch is the only thing that narrows its
-        // reach over the network.
-        token_area = token_area.child(subtle(i18n::label("mcpDutTokenScope"), p));
         body = body.child(token_area);
 
         if expanded {
@@ -1832,108 +1934,6 @@ fn heartbeat_panel(
                     })),
                 ),
         );
-
-    header.render(w, Some(body), p, cx)
-}
-
-// ---------------------------------------------------------------------------
-// 8. Split Serial Logs & Boot Learning panel
-// ---------------------------------------------------------------------------
-
-fn serial_logs_panel(
-    w: &mut Workbench,
-    p: &'static Palette,
-    window: &mut Window,
-    cx: &mut Context<Workbench>,
-) -> Div {
-    let Some(dut) = w.selected_dut_view().cloned() else {
-        return div();
-    };
-    let enabled = dut.serial.split_logs;
-    let header = ConnectionPanel::new(
-        "splitSerialLogs",
-        "file-text",
-        i18n::label("splitSerialLogs"),
-    )
-    .control(
-        toggle("opt-split-serial-logs", enabled, p).on_click(cx.listener(
-            |this, checked: &bool, _, cx| {
-                if let Some(d) = this.selected_dut_mut() {
-                    d.serial.split_logs = *checked;
-                    this.conn.dirty = true;
-                }
-                cx.notify();
-            },
-        )),
-    );
-    if !enabled {
-        return header.render(w, None, p, cx);
-    }
-
-    let ref_val = w.conn_input_value(In::BootReference);
-    let sim_val = w.conn_input_value(In::BootSimilarity);
-    let default_sim = duthub_core::model::DEFAULT_BOOT_SIMILARITY.to_string();
-    let ref_input = w.conn_text_field(In::BootReference, &ref_val, "", true, p, window, cx);
-    let sim_input = w.conn_text_field(
-        In::BootSimilarity,
-        &sim_val,
-        &default_sim,
-        true,
-        p,
-        window,
-        cx,
-    );
-    let learn_dut = dut.id.clone();
-    let recorded_sim = dut.serial.reference_similarity;
-    let is_learning_this = w.form.pending_boot_learn.as_deref() == Some(dut.id.as_str());
-    let is_learning_any = w.form.pending_boot_learn.is_some();
-    let button_label = if is_learning_this {
-        i18n::label("bootLearningRunning")
-    } else {
-        i18n::label("bootLearningStart")
-    };
-
-    let body = div()
-        .child(field(i18n::label("bootReferencePath"), ref_input, None, p))
-        .child(setting_row(
-            i18n::label("bootMinimumSimilarity"),
-            "",
-            div().w(px(82.)).child(sim_input),
-            p,
-        ))
-        .when(!w.conn.editing_new_connection, |el| {
-            el.child(
-                div().pt(px(8.)).child(
-                    btn("boot-learning-start", button_label, BtnVariant::Normal, p)
-                        .disabled(is_learning_any || !w.is_live())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if !this.is_live() || this.form.pending_boot_learn.is_some() {
-                                return;
-                            }
-                            let learn_sim = match parse_boot_similarity_draft(
-                                this.form
-                                    .boot_similarity_drafts
-                                    .get(&learn_dut)
-                                    .map(String::as_str),
-                                recorded_sim,
-                            ) {
-                                Ok(sim) => sim,
-                                Err(key) => {
-                                    this.status_toast = Some(i18n::label(key).to_owned());
-                                    cx.notify();
-                                    return;
-                                }
-                            };
-                            open_boot_learning_confirm_dialog(
-                                learn_dut.clone(),
-                                learn_sim,
-                                window,
-                                cx,
-                            );
-                        })),
-                ),
-            )
-        });
 
     header.render(w, Some(body), p, cx)
 }

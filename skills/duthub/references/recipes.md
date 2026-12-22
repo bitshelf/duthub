@@ -121,7 +121,7 @@ every 100 ms until `waitFor` matches or `keysRepeatMs` runs out:
 // Tool: serial_exec
 {
   "dutId": "<id>",
-  "triggerReset": true,
+  "reboot": "reset",
   "keys": ["ctrl+c"],
   "waitFor": "=>",
   "thenSend": "rockusb 0 mmc 0\r",

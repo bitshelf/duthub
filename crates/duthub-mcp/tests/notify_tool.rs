@@ -221,7 +221,7 @@ async fn unauthenticated_requests_are_rejected_with_401() {
     task.abort();
 }
 
-/// Without a notifier the endpoint keeps the 13-tool read-only surface and the
+/// Without a notifier the endpoint keeps the 14-tool read-only surface and the
 /// tool is not callable at all (Plan-mode rejection, not a disabled outcome).
 #[tokio::test]
 async fn endpoint_without_a_notifier_hides_and_rejects_notify_user() {
@@ -242,8 +242,12 @@ async fn endpoint_without_a_notifier_hides_and_rejects_notify_user() {
     let names = tool_names(&tools);
     assert_eq!(
         names.len(),
-        13,
-        "no notifier keeps the 13-tool read-only surface: {names:?}"
+        14,
+        "no notifier keeps the 14-tool read-only surface: {names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name == "list_com_ports"),
+        "{names:?}"
     );
     assert!(!names.iter().any(|name| name == NOTIFY), "{names:?}");
     assert!(!names.iter().any(|name| name == "dut_control"), "{names:?}");
@@ -261,10 +265,10 @@ async fn endpoint_without_a_notifier_hides_and_rejects_notify_user() {
     task.abort();
 }
 
-/// With a notifier the endpoint exposes 14 tools and a notice without a DUT
+/// With a notifier the endpoint exposes 22 tools and a notice without a DUT
 /// binds to the listener's DUT.
 #[tokio::test]
-async fn dut_bound_endpoint_lists_fourteen_tools_and_queues_a_notice() {
+async fn dut_bound_endpoint_lists_all_tools_and_queues_a_notice() {
     let token = duthub_core::agent_access::generate_token();
     let access = access_context(
         vec![credential(
@@ -285,7 +289,11 @@ async fn dut_bound_endpoint_lists_fourteen_tools_and_queues_a_notice() {
 
     let tools = client.list_all_tools().await.expect("tools/list");
     let names = tool_names(&tools);
-    assert_eq!(names.len(), 21, "{names:?}");
+    assert_eq!(names.len(), 22, "{names:?}");
+    assert!(
+        names.iter().any(|name| name == "list_com_ports"),
+        "{names:?}"
+    );
     assert!(names.iter().any(|name| name == NOTIFY), "{names:?}");
     assert!(names.iter().any(|name| name == "dut_control"), "{names:?}");
     assert!(names.iter().any(|name| name == "serial_exec"), "{names:?}");

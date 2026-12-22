@@ -1174,6 +1174,9 @@ pub struct SerialConfig {
     pub baud: u32,
     #[serde(default = "default_format")]
     pub format: String,
+    /// Skip persisting serial logs to disk for this DUT (default `false`: logs persist to disk).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disable_log_persistence: bool,
     /// Optional reference capture used to locate the beginning of the next boot cycle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_log: Option<String>,

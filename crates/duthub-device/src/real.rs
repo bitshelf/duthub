@@ -314,31 +314,119 @@ pub async fn run_real_session(
     }
 }
 
-/// Enumerate local serial ports and report a short error on failure.
+/// Enumerate local serial ports with USB metadata and report a short error on failure.
 pub fn available_ports() -> duthub_core::DeviceResult<Vec<duthub_core::SerialPortInfo>> {
+    use duthub_core::{SerialPortKind, SerialPortStatus};
+
     let ports = tokio_serial::available_ports()
         .map_err(|e| duthub_core::DeviceError::Invalid(e.to_string()))?;
-    Ok(ports
+    let mut out: Vec<_> = ports
         .into_iter()
-        .map(|p| duthub_core::SerialPortInfo {
-            port: p.port_name,
-            description: match p.port_type {
-                tokio_serial::SerialPortType::UsbPort(usb) => Some(
+        .map(|p| match p.port_type {
+            tokio_serial::SerialPortType::UsbPort(usb) => {
+                let description = Some(
                     format!(
                         "USB {:04x}:{:04x} {}",
                         usb.vid,
                         usb.pid,
-                        usb.product.clone().unwrap_or_default()
+                        usb.product
+                            .as_deref()
+                            .or(usb.manufacturer.as_deref())
+                            .unwrap_or_default()
                     )
                     .trim_end()
                     .to_string(),
-                ),
-                tokio_serial::SerialPortType::BluetoothPort => Some("Bluetooth".into()),
-                tokio_serial::SerialPortType::PciPort => Some("PCI".into()),
-                tokio_serial::SerialPortType::Unknown => None,
+                );
+                duthub_core::SerialPortInfo {
+                    port: p.port_name,
+                    kind: SerialPortKind::Usb,
+                    description,
+                    manufacturer: usb.manufacturer,
+                    product: usb.product,
+                    serial_number: usb.serial_number,
+                    usb_vid: Some(usb.vid),
+                    usb_pid: Some(usb.pid),
+                    status: SerialPortStatus::Unknown,
+                }
+            }
+            tokio_serial::SerialPortType::BluetoothPort => duthub_core::SerialPortInfo {
+                port: p.port_name,
+                kind: SerialPortKind::Bluetooth,
+                description: Some("Bluetooth".into()),
+                manufacturer: None,
+                product: None,
+                serial_number: None,
+                usb_vid: None,
+                usb_pid: None,
+                status: SerialPortStatus::Unknown,
+            },
+            tokio_serial::SerialPortType::PciPort => duthub_core::SerialPortInfo {
+                port: p.port_name,
+                kind: SerialPortKind::Pci,
+                description: Some("PCI".into()),
+                manufacturer: None,
+                product: None,
+                serial_number: None,
+                usb_vid: None,
+                usb_pid: None,
+                status: SerialPortStatus::Unknown,
+            },
+            tokio_serial::SerialPortType::Unknown => duthub_core::SerialPortInfo {
+                port: p.port_name,
+                kind: SerialPortKind::Unknown,
+                description: None,
+                manufacturer: None,
+                product: None,
+                serial_number: None,
+                usb_vid: None,
+                usb_pid: None,
+                status: SerialPortStatus::Unknown,
             },
         })
-        .collect())
+        .collect();
+    out.sort_by(|a, b| a.port.cmp(&b.port));
+    Ok(out)
+}
+
+/// Non-destructively test whether a serial port can be opened (no bytes written).
+#[must_use]
+pub fn probe_port_status(port_name: &str) -> duthub_core::SerialPortStatus {
+    use duthub_core::SerialPortStatus;
+
+    match tokio_serial::new(port_name, 9_600)
+        .timeout(Duration::from_millis(50))
+        .open()
+    {
+        Ok(port) => {
+            drop(port);
+            SerialPortStatus::Free
+        }
+        Err(err) => {
+            let msg = err.to_string().to_ascii_lowercase();
+            if msg.contains("denied")
+                || msg.contains("in use")
+                || msg.contains("busy")
+                || msg.contains("access")
+            {
+                SerialPortStatus::InUse
+            } else {
+                SerialPortStatus::Unknown
+            }
+        }
+    }
+}
+
+/// Short human-readable hint listing OS-visible serial ports for error messages.
+#[must_use]
+pub fn ports_hint() -> String {
+    match available_ports() {
+        Ok(ports) if !ports.is_empty() => {
+            let names: Vec<&str> = ports.iter().map(|p| p.port.as_str()).collect();
+            format!("available ports: {}", names.join(", "))
+        }
+        Ok(_) => "no serial ports detected".into(),
+        Err(_) => "could not enumerate serial ports".into(),
+    }
 }
 
 #[cfg(test)]

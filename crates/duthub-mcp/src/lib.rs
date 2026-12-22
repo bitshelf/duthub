@@ -20,6 +20,7 @@ pub mod i18n;
 pub mod keys;
 pub mod notify;
 pub mod probe;
+pub mod prompt;
 pub mod server;
 pub mod skill;
 pub mod snapshot;
