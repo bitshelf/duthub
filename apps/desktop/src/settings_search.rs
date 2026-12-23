@@ -397,6 +397,20 @@ pub const SEARCH_INDEX: &[SearchEntry] = &[
     ),
     SearchEntry::new(
         SettingsPage::Serial,
+        "agentCommandMarker",
+        Some("agentCommandMarkerHint"),
+        &[
+            "agent",
+            "mcp",
+            "marker",
+            "标记",
+            "注释",
+            "高亮",
+            "highlight",
+        ],
+    ),
+    SearchEntry::new(
+        SettingsPage::Serial,
         "regexPattern",
         None,
         &["regex", "正则", "pattern", "表达式"],

@@ -380,6 +380,24 @@ impl ConfigStore {
         Ok(guard.revisions)
     }
 
+    /// Return the configured shell-comment marker when MCP command tagging is enabled for `dut_id`.
+    #[must_use]
+    pub fn agent_command_marker_for_dut(&self, dut_id: &str) -> Option<String> {
+        let guard = read_unpoisoned(&self.inner);
+        guard
+            .duts
+            .duts
+            .iter()
+            .find(|dut| dut.id == dut_id && dut.serial.highlight_agent_commands)
+            .map(|_| {
+                guard
+                    .settings
+                    .serial
+                    .effective_agent_command_marker()
+                    .to_owned()
+            })
+    }
+
     /// Internal mutation hook for daemon subsystems (e.g., Heartbeat config save).
     pub fn update_duts_internal<F>(&self, mutate: F) -> Result<ConfigRevisions, ConfigError>
     where
@@ -560,5 +578,57 @@ mod tests {
             reloaded.duts[0].relay,
             duthub_core::model::RelayConfig::UsbBoard { .. }
         ));
+    }
+
+    /// UT for `ConfigStore::agent_command_marker_for_dut` defaults, custom markers, and toggle persistence.
+    /// # Brief
+    /// 1. Load a legacy DUT without `highlightAgentCommands` and expect `Some("# [agent]")`.
+    /// 2. Customize `settings.serial.agent_command_marker` to `# [bot]` and verify the lookup follows it.
+    /// 3. Set `dut.serial.highlight_agent_commands = false` via `update_duts_internal` and expect `None`.
+    #[test]
+    fn ut_agent_command_marker_follows_settings_and_per_dut_toggle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let work = dir.path().join("data");
+        std::fs::create_dir_all(&work).expect("mkdir");
+        std::fs::write(
+            dir.path().join("duts.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "version": 1,
+                "duts": [{
+                    "id": "dut-tag",
+                    "name": "Tag DUT",
+                    "serial": {"host": "local", "port": "COM8"}
+                }]
+            }))
+            .expect("serialize"),
+        )
+        .expect("write duts");
+
+        let secrets = Arc::new(MemorySecretStore::default());
+        let store = ConfigStore::load(dir.path().to_path_buf(), work, secrets).expect("load");
+        assert_eq!(
+            store.agent_command_marker_for_dut("dut-tag").as_deref(),
+            Some("# [agent]")
+        );
+        assert_eq!(store.agent_command_marker_for_dut("missing"), None);
+
+        store
+            .update_settings_internal(|settings| {
+                settings.serial.agent_command_marker = Some("# [bot]".into());
+                true
+            })
+            .expect("update marker");
+        assert_eq!(
+            store.agent_command_marker_for_dut("dut-tag").as_deref(),
+            Some("# [bot]")
+        );
+
+        store
+            .update_duts_internal(|file| {
+                file.duts[0].serial.highlight_agent_commands = false;
+                true
+            })
+            .expect("disable dut tag");
+        assert_eq!(store.agent_command_marker_for_dut("dut-tag"), None);
     }
 }

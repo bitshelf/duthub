@@ -70,6 +70,26 @@ pub fn tail_line(cleaned: &str) -> &str {
     cleaned.rsplit('\n').next().unwrap_or("")
 }
 
+fn bytes_eq_ignoring_ascii_ws(a: &str, b: &str) -> bool {
+    let mut ai = a.bytes().filter(|byte| !byte.is_ascii_whitespace());
+    let mut bi = b.bytes().filter(|byte| !byte.is_ascii_whitespace());
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(x), Some(y)) if x == y => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// Return `true` when the raw first line contains an interior bare `\r` before
+/// its trailing line ending (typical of 80-col serial `readline` wrap redraws).
+fn raw_first_line_has_bare_cr(raw: &str) -> bool {
+    let no_ansi = crate::keys::strip_ansi_codes(raw);
+    let first_line = no_ansi.split('\n').next().unwrap_or("");
+    first_line.trim_end_matches('\r').contains('\r')
+}
+
 /// Clean a completed command's output: normalize ANSI/CR/BS, remove pager markers,
 /// strip the leading echoed command line, and (when `strip_prompt` is true) drop
 /// the trailing CLI prompt line.
@@ -84,7 +104,8 @@ pub fn clean_command_output(raw: &str, command: &str, strip_prompt: bool) -> Str
     let cmd_trimmed = command.trim();
     if !cmd_trimmed.is_empty()
         && let Some(first) = lines.first()
-        && first.trim() == cmd_trimmed
+        && (first.trim() == cmd_trimmed
+            || (raw_first_line_has_bare_cr(raw) && bytes_eq_ignoring_ascii_ws(first, cmd_trimmed)))
     {
         lines.remove(0);
     }
@@ -150,5 +171,17 @@ mod tests {
     fn clean_command_output_preserves_subprompt_when_strip_prompt_false() {
         let raw = "su -\r\nPassword: ";
         assert_eq!(clean_command_output(raw, "su -", false), "Password:");
+    }
+
+    #[test]
+    fn ut_clean_command_output_strips_cr_wrapped_tagged_echo() {
+        let raw = "cat /proc/cmd\r line # [agent]\r\nconsole=ttyFIQ0\r\nroot@rk3588:~# ";
+        let cleaned = clean_command_output(raw, "cat /proc/cmdline # [agent]", true);
+        assert_eq!(cleaned, "console=ttyFIQ0");
+
+        // Without an interior bare `\r`, non-identical first output lines are preserved.
+        let no_cr = "cat /proc/cmd line # [agent]\r\nconsole=ttyFIQ0\r\nroot@rk3588:~# ";
+        let kept = clean_command_output(no_cr, "cat /proc/cmdline # [agent]", true);
+        assert_eq!(kept, "cat /proc/cmd line # [agent]\nconsole=ttyFIQ0");
     }
 }

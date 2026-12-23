@@ -32,6 +32,14 @@ pub const SERIAL_CONNECT_FAILED_PREFIX: &str = "Could not connect to ";
 /// Serial disconnect reason prefix used when the port cannot be opened.
 pub const SERIAL_OPEN_FAILED_REASON_PREFIX: &str = "open failed: ";
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T"
+)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Terminal grid row snapshot: text plus optional RGB foreground/background colors.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +47,9 @@ pub struct ScreenRow {
     pub text: String,
     pub fg: Option<u32>,
     pub bg: Option<u32>,
+    /// Whether this physical row soft-wraps into the following row.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wrapped: bool,
 }
 
 /// Garbled-byte detection level (baud-rate mismatch heuristic over the raw
@@ -173,6 +184,7 @@ mod tests {
                 text: "abc".into(),
                 fg: None,
                 bg: Some(0x00_ff_00),
+                wrapped: false,
             }],
             cursor_row: Some(0),
             cursor_char: Some(3),
@@ -186,12 +198,27 @@ mod tests {
             },
         };
         let json = serde_json::to_string(&screen).unwrap();
+        let value = serde_json::to_value(&screen).unwrap();
+        assert!(value["rows"][0].get("wrapped").is_none());
         let back: ScreenSnapshot = serde_json::from_str(&json).unwrap();
         assert_eq!(screen, back);
-        assert_eq!(
-            serde_json::to_value(&screen).unwrap()["garbled"]["controlPermille"],
-            serde_json::json!(42)
-        );
+        assert_eq!(value["garbled"]["controlPermille"], serde_json::json!(42));
+
+        let wrapped_row = ScreenRow {
+            text: "part1 ".into(),
+            fg: None,
+            bg: None,
+            wrapped: true,
+        };
+        let wrapped_json = serde_json::to_value(&wrapped_row).unwrap();
+        assert_eq!(wrapped_json["wrapped"], serde_json::json!(true));
+        let wrapped_back: ScreenRow = serde_json::from_value(wrapped_json).unwrap();
+        assert_eq!(wrapped_back, wrapped_row);
+
+        let legacy_row: ScreenRow =
+            serde_json::from_value(serde_json::json!({"text": "old", "fg": null, "bg": null}))
+                .unwrap();
+        assert!(!legacy_row.wrapped);
 
         let legacy = serde_json::json!({
             "rows": [],

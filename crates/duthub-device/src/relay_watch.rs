@@ -693,6 +693,7 @@ mod tests {
                 reference_log: None,
                 reference_similarity: None,
                 split_logs: false,
+                highlight_agent_commands: true,
             },
             adb: duthub_core::model::AdbConfig::default(),
             relay: binding,

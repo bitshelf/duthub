@@ -146,6 +146,7 @@ pub enum In {
     McpEnv,
     SerialRuleRegex,
     SerialRuleDescription,
+    SerialAgentMarker,
     SerialScrollback,
     CaptureIdle,
     AdbExe,
@@ -226,6 +227,7 @@ impl In {
             Self::McpEnv => "mcp-env",
             Self::SerialRuleRegex => "serial-rule-regex",
             Self::SerialRuleDescription => "serial-rule-description",
+            Self::SerialAgentMarker => "serial-agent-marker",
             Self::SerialScrollback => "serial-scrollback",
             Self::CaptureIdle => "capture-idle",
             Self::AdbExe => "adb-exe",
@@ -281,6 +283,7 @@ impl In {
                 | Self::ProxyUrl
                 | Self::ToolDownloadUrl(_)
                 | Self::CaptureIdle
+                | Self::SerialAgentMarker
                 | Self::SerialScrollback
                 | Self::WorkDir
                 | Self::DutStorageGib

@@ -775,6 +775,44 @@ impl McpState for RuntimeMcpState {
             .map_err(|e| e.to_string())
     }
 
+    fn agent_command_marker(&self, dut_id: &str) -> Option<String> {
+        self.config.agent_command_marker_for_dut(dut_id)
+    }
+
+    fn set_highlight_agent_commands(&self, dut_id: &str, enabled: bool) -> Result<bool, String> {
+        let lease = self.device.lease_manager();
+        let _agent_action = Self::begin_agent_action(lease.as_ref())?;
+        let mut found = false;
+        let mut changed = false;
+        let revisions = self
+            .config
+            .update_duts_internal(|file| {
+                if let Some(dut) = file.duts.iter_mut().find(|d| d.id == dut_id) {
+                    found = true;
+                    if dut.serial.highlight_agent_commands != enabled {
+                        dut.serial.highlight_agent_commands = enabled;
+                        changed = true;
+                        return true;
+                    }
+                }
+                false
+            })
+            .map_err(|err| err.to_string())?;
+        if !found {
+            return Err(format!("DUT not found: {dut_id}"));
+        }
+        if changed {
+            // No connected UI subscribers is non-fatal for config persistence.
+            let _sent = self
+                .events_tx
+                .send(crate::core::DaemonEvent::ConfigChanged {
+                    config_kind: crate::config::ConfigKind::Duts,
+                    revisions,
+                });
+        }
+        Ok(enabled)
+    }
+
     fn adb_list(&self) -> Vec<AdbDeviceDto> {
         self.discover_adb_devices().unwrap_or_default()
     }

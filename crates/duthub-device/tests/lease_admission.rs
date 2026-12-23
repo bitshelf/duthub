@@ -210,6 +210,7 @@ fn control_entry_lease_admission_gates_agent_actions() {
             reference_log: None,
             reference_similarity: None,
             split_logs: false,
+            highlight_agent_commands: true,
         },
         adb: duthub_core::model::AdbConfig::default(),
         relay: RelayConfig::UsbSerial {
