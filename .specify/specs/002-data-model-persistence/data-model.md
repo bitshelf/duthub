@@ -20,7 +20,7 @@ Defined at `crates/duthub-core/src/model.rs:12-58`:
 | `dutStorageGib` | `Option<u32>` | Omitted when `None` |
 | `alerts` | `GlobalAlertSettings` | Omitted when default |
 | `agentAccess` | `AgentAccessSettings` | Omitted when default (`enabled = true`, `lanAccess = true`, `httpPort = 8797`, `leaseTtlSecs = 120`, `experimentalFileUploads = true`) `[crates/duthub-core/src/agent_access.rs:79-115,160-174]` |
-| `serial` | `SerialSettings` | Omitted when default |
+| `serial` | `SerialSettings` | Omitted when default (includes optional `agentCommandMarker`, `agentRuleDismissed`) |
 
 ### `serial` (`SerialSettings`)
 
@@ -28,7 +28,7 @@ Defined at `crates/duthub-core/src/model.rs` (all default values omitted on seri
 
 | JSON Key | Rust Type | Default / Rule |
 | --- | --- | --- |
-| `highlightRules` | `Vec<PromptRule>` | `[]` (seeded with built-in prompt rules on load) |
+| `highlightRules` | `Vec<PromptRule>` | `[]` (seeded with built-in prompt rules on load; legacy unanchored `user@host` / Android / `path` rules and superseded v1 Agent rules migrate in-place while preserving `color`, `enabled`, and `description`) |
 | `backspace` | `Option<SerialBackspace>` | `None` (`0x7f` DEL; `ctrlH` = `0x08`) |
 | `enterEnding` | `Option<SerialEnterEnding>` | `None` (CR; `lf` / `crlf` optional) |
 | `pasteOnRightClick` | `bool` | `false` (off shows terminal context menu) |
@@ -81,7 +81,7 @@ Defined at `crates/duthub-core/src/model.rs:926-953`:
 | --- | --- | --- |
 | `id` | `String` | Stable DUT identifier (never regenerated on rename) |
 | `name` | `String` | Display name |
-| `serial` | `SerialConfig` | `host`, `port`, `baud` (default `115200`), `format` (`8N1`), `disableLogPersistence` (default `false`, omitted when `false`), optional `referenceLog`, `splitLogs`, `referenceSimilarity` |
+| `serial` | `SerialConfig` | `host`, `port`, `baud` (default `115200`), `format` (`8N1`), `disableLogPersistence` (default `false`, omitted when `false`), `highlightAgentCommands` (default `true`, omitted when `true`), optional `referenceLog`, `splitLogs`, `referenceSimilarity` |
 | `adb` | `AdbConfig` | `mode`, `host`, `serial`, `tool` (`adb`/`hdc`) |
 | `relay` | `RelayConfig` | Tagged by `mode`: `disabled` \| `usb_serial` \| `usb_board` \| `snmp_pdu` `[crates/duthub-core/src/model.rs:1111-1135]` |
 | `mcp` | `McpConfig` | Tagged by `transport`: `streamable_http` \| `stdio` |

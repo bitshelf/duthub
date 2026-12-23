@@ -919,4 +919,134 @@ mod tests {
             ]
         );
     }
+
+    /// UT for built-in Agent command highlighting across Linux, Android, U-Boot, and custom markers.
+    /// # Brief
+    /// 1. Verify default rules preserve green/blue prompt segments and highlight Agent commands amber.
+    /// 2. Verify U-Boot, internal `#`, and custom markers ending in `#` highlight in amber while
+    ///    human commands stay uncolored.
+    /// 3. Verify a 20,000-character non-matching line completes within linear-time budget.
+    #[test]
+    fn ut_agent_command_highlight_preserves_prompts_and_ignores_human_lines() {
+        let compiled: Vec<CompiledRule> = duthub_core::model::default_highlight_rules()
+            .into_iter()
+            .map(|rule| CompiledRule {
+                regex: fancy_regex::Regex::new(&rule.regex).expect("valid default rule"),
+                color: rule.color,
+            })
+            .collect();
+
+        let linux = row_segments("root@rk3576:/data# dmesg | tail # [agent]", &compiled, None);
+        assert_eq!(
+            cells(&linux),
+            vec![
+                ("root@rk3576", Some("#7ec699"), false),
+                (":/data", Some("#56a8f5"), false),
+                ("# ", None, false),
+                ("dmesg | tail # [agent]", Some("#edbe7a"), false),
+            ]
+        );
+
+        let android = row_segments("130|console:/ $ logcat -d # [agent]", &compiled, None);
+        assert_eq!(
+            cells(&android),
+            vec![
+                ("130|console", Some("#7ec699"), false),
+                (":/", Some("#56a8f5"), false),
+                (" $ ", None, false),
+                ("logcat -d # [agent]", Some("#edbe7a"), false),
+            ]
+        );
+
+        let uboot = row_segments("=> printenv # [agent]", &compiled, None);
+        assert_eq!(
+            cells(&uboot),
+            vec![
+                ("=> ", None, false),
+                ("printenv # [agent]", Some("#edbe7a"), false),
+            ]
+        );
+
+        let busybox = row_segments("/ # ls -la # [agent]", &compiled, None);
+        assert_eq!(
+            cells(&busybox),
+            vec![
+                ("/ # ", None, false),
+                ("ls -la # [agent]", Some("#edbe7a"), false),
+            ]
+        );
+
+        let overwritten = row_segments(
+            "root@rk3576:/data# cat /proc/cmdline # [agent]old_tail",
+            &compiled,
+            None,
+        );
+        assert_eq!(
+            cells(&overwritten),
+            vec![
+                ("root@rk3576", Some("#7ec699"), false),
+                (":/data", Some("#56a8f5"), false),
+                ("# ", None, false),
+                (
+                    "cat /proc/cmdline # [agent]old_tail",
+                    Some("#edbe7a"),
+                    false
+                ),
+            ]
+        );
+
+        let standalone = row_segments("ls # foo # [agent]", &compiled, None);
+        assert_eq!(
+            cells(&standalone),
+            vec![("ls # foo # [agent]", Some("#edbe7a"), false)]
+        );
+
+        for human in [
+            "root@rk3576:/data# dmesg | tail",
+            "root@rk3576:/data# ls # human note",
+            "=> printenv bootargs",
+            r##"{"marker": "# [agent]"}"##,
+            r"root@rk3576:/data# echo '# [agent]'",
+        ] {
+            let segs = row_segments(human, &compiled, None);
+            assert!(
+                segs.iter().all(|s| s.color.as_deref() != Some("#edbe7a")),
+                "human command must not be highlighted as agent: {human:?} -> {:?}",
+                cells(&segs)
+            );
+        }
+
+        let custom: Vec<CompiledRule> =
+            duthub_core::model::default_highlight_rules_for_marker("# [bot]#")
+                .into_iter()
+                .map(|rule| CompiledRule {
+                    regex: fancy_regex::Regex::new(&rule.regex).expect("valid custom rule"),
+                    color: rule.color,
+                })
+                .collect();
+        let custom_segs = row_segments("root@rk3576:/data# id # [bot]#", &custom, None);
+        assert_eq!(
+            cells(&custom_segs),
+            vec![
+                ("root@rk3576", Some("#7ec699"), false),
+                (":/data", Some("#56a8f5"), false),
+                ("# ", None, false),
+                ("id # [bot]#", Some("#edbe7a"), false),
+            ]
+        );
+
+        let long_line = format!("root@rk3576:/data# {}", "a ".repeat(10_000));
+        let start = std::time::Instant::now();
+        let long_segs = row_segments(&long_line, &compiled, None);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "20k spaced non-matching line took {:?}",
+            start.elapsed()
+        );
+        assert!(
+            long_segs
+                .iter()
+                .all(|s| s.color.as_deref() != Some("#edbe7a"))
+        );
+    }
 }

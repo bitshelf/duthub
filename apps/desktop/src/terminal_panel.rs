@@ -1378,9 +1378,13 @@ impl Workbench {
                     };
                     match buf.list_item(idx) {
                         Some(TerminalListItem::SnapshotRow { row, cursor_char }) => {
+                            let logical = buf.snapshot_logical_line_for_item(idx);
                             items.push(render_snapshot_row_item(
                                 idx,
                                 row,
+                                logical
+                                    .as_ref()
+                                    .map(|(text, range)| (text.as_str(), range.clone())),
                                 cursor_char,
                                 &this.compiled_highlight_rules,
                                 effective_range,

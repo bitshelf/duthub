@@ -45,6 +45,7 @@ fn sample_dut(id: &str, name: &str) -> DutConfig {
             reference_log: None,
             reference_similarity: None,
             split_logs: false,
+            highlight_agent_commands: true,
         },
         adb: AdbConfig::default(),
         relay: RelayConfig::Disabled,
@@ -168,6 +169,7 @@ fn closing_and_reopening_dut_tab_resets_terminal_buffer_and_scroll(cx: &mut Test
                         text: format!("old-line-{i}"),
                         fg: None,
                         bg: None,
+                        wrapped: false,
                     })
                     .collect(),
                 cursor_row: Some(39),
@@ -218,6 +220,7 @@ fn closing_and_reopening_dut_tab_resets_terminal_buffer_and_scroll(cx: &mut Test
                     text: "stale-old-row".to_owned(),
                     fg: None,
                     bg: None,
+                    wrapped: false,
                 }],
                 ..ScreenSnapshot::default()
             },
@@ -245,6 +248,7 @@ fn closing_and_reopening_dut_tab_resets_terminal_buffer_and_scroll(cx: &mut Test
                     text: "fresh-prompt# ".to_owned(),
                     fg: None,
                     bg: None,
+                    wrapped: false,
                 }],
                 ..ScreenSnapshot::default()
             },
@@ -274,11 +278,13 @@ fn terminal_find_bar_searches_snapshot_and_restores_focus(cx: &mut TestAppContex
                     text: "boot: starting kernel".to_owned(),
                     fg: None,
                     bg: None,
+                    wrapped: false,
                 },
                 ScreenRow {
                     text: "ready: login prompt".to_owned(),
                     fg: None,
                     bg: None,
+                    wrapped: false,
                 },
             ],
             cursor_row: Some(1),
@@ -980,6 +986,7 @@ fn serial_settings_panels_render_and_wire_cursor_hide_and_copy_flash(cx: &mut Te
                     text: "hello world".to_owned(),
                     fg: None,
                     bg: None,
+                    wrapped: false,
                 }],
                 ..ScreenSnapshot::default()
             },

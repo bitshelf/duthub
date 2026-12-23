@@ -1149,6 +1149,11 @@ impl Workbench {
                 .settings
                 .dut_storage_gib
                 .map_or_else(String::new, |v| v.to_string()),
+            In::SerialAgentMarker => self
+                .settings
+                .serial
+                .effective_agent_command_marker()
+                .to_owned(),
             In::SerialScrollback => self
                 .settings
                 .serial
@@ -1158,7 +1163,7 @@ impl Workbench {
             In::SerialRuleRegex | In::SerialRuleDescription => {
                 let mut rules = self.settings.serial.highlight_rules.clone();
                 if rules.is_empty() {
-                    rules = duthub_core::model::default_highlight_rules();
+                    rules = self.settings.serial.default_highlight_rules();
                 }
                 rules
                     .get(self.settings_ui.serial_rule_selected)

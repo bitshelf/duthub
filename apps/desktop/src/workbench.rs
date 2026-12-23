@@ -2002,7 +2002,8 @@ impl Workbench {
 
     pub(crate) fn reset_highlight_rules(&mut self) {
         let mut next = self.settings.clone();
-        next.serial.highlight_rules = duthub_core::model::default_highlight_rules();
+        next.serial.agent_rule_dismissed = false;
+        next.serial.highlight_rules = next.serial.default_highlight_rules();
         self.compiled_highlight_rules = compile_prompt_rules(&next.serial.highlight_rules);
         self.persist_settings(next);
     }
@@ -4454,6 +4455,7 @@ mod tests {
                 reference_log: None,
                 reference_similarity: None,
                 split_logs: false,
+                highlight_agent_commands: true,
             },
             adb: AdbConfig::default(),
             relay: RelayConfig::Disabled,

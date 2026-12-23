@@ -2669,6 +2669,7 @@ mod tests {
                 reference_log: None,
                 reference_similarity: None,
                 split_logs: false,
+                highlight_agent_commands: true,
             },
             adb: AdbConfig::default(),
             relay: RelayConfig::UsbSerial {
@@ -2739,6 +2740,7 @@ mod tests {
                 reference_log: None,
                 reference_similarity: None,
                 split_logs: false,
+                highlight_agent_commands: true,
             },
             adb: AdbConfig::default(),
             relay: RelayConfig::Disabled,
@@ -3375,6 +3377,162 @@ mod tests {
 
         core.shutdown();
     }
+
+    /// UT for `RuntimeMcpState` Agent command marker lookup and `commandTag` self-toggle.
+    /// # Brief
+    /// 1. A DUT without `highlightAgentCommands` resolves the default `# [agent]` marker.
+    /// 2. A custom settings marker is picked up live.
+    /// 3. Disabling tagging persists `highlightAgentCommands: false`, broadcasts
+    ///    `ConfigChanged(Duts)` with an incremented `duts` revision, and clears the marker.
+    /// 4. Repeating disable is an idempotent no-op without a duplicate `ConfigChanged(Duts)`.
+    /// 5. Re-enabling restores the marker, bumps `revisions.duts`, and omits the default
+    ///    `highlightAgentCommands` key from `duts.json`.
+    /// 6. Manual takeover rejects toggles, and unknown DUTs are rejected.
+    #[test]
+    fn ut_runtime_mcp_state_agent_command_marker_toggle_and_event() {
+        use duthub_mcp::state::McpState as _;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_dir = tmp.path().join(".duthub");
+        std::fs::create_dir_all(&cfg_dir).expect("create config dir");
+        std::fs::write(
+            cfg_dir.join("duts.json"),
+            serde_json::to_string(&serde_json::json!({
+                "version": 1,
+                "duts": [{
+                    "id": "board-tag",
+                    "name": "Board Tag",
+                    "serial": { "host": "local", "port": "DEMO" }
+                }]
+            }))
+            .expect("duts json"),
+        )
+        .expect("write duts");
+
+        let core = DaemonCore::start(test_options(tmp.path())).expect("start core");
+        let state = core.mcp_state().clone();
+        assert_eq!(
+            state.agent_command_marker("board-tag").as_deref(),
+            Some("# [agent]")
+        );
+
+        core.config()
+            .update_settings_internal(|settings| {
+                settings.serial.agent_command_marker = Some("# [ci]".into());
+                true
+            })
+            .expect("update marker");
+        assert_eq!(
+            state.agent_command_marker("board-tag").as_deref(),
+            Some("# [ci]")
+        );
+
+        let initial_duts_rev = core.config().revisions().duts;
+        let mut rx = core.subscribe();
+        assert_eq!(
+            state.set_highlight_agent_commands("board-tag", false),
+            Ok(false)
+        );
+        assert_eq!(state.agent_command_marker("board-tag"), None);
+        let persisted: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(cfg_dir.join("duts.json")).expect("read duts"),
+        )
+        .expect("parse duts");
+        assert_eq!(
+            persisted["duts"][0]["serial"]["highlightAgentCommands"],
+            serde_json::json!(false)
+        );
+        let mut rev_after_disable = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let DaemonEvent::ConfigChanged {
+                config_kind: crate::config::ConfigKind::Duts,
+                revisions,
+            } = ev
+            {
+                rev_after_disable = Some(revisions.duts);
+            }
+        }
+        let rev_after_disable = rev_after_disable.expect("expected ConfigChanged(Duts)");
+        assert!(
+            rev_after_disable > initial_duts_rev,
+            "expected duts revision to increment ({rev_after_disable} > {initial_duts_rev})"
+        );
+
+        // Idempotent no-op must not emit a duplicate ConfigChanged(Duts).
+        assert_eq!(
+            state.set_highlight_agent_commands("board-tag", false),
+            Ok(false)
+        );
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(
+                    ev,
+                    DaemonEvent::ConfigChanged {
+                        config_kind: crate::config::ConfigKind::Duts,
+                        ..
+                    }
+                ),
+                "unexpected duplicate ConfigChanged(Duts)"
+            );
+        }
+
+        // Re-enabling restores the marker, bumps revisions, and omits default true in JSON.
+        assert_eq!(
+            state.set_highlight_agent_commands("board-tag", true),
+            Ok(true)
+        );
+        assert_eq!(
+            state.agent_command_marker("board-tag").as_deref(),
+            Some("# [ci]")
+        );
+        let mut rev_after_enable = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let DaemonEvent::ConfigChanged {
+                config_kind: crate::config::ConfigKind::Duts,
+                revisions,
+            } = ev
+            {
+                rev_after_enable = Some(revisions.duts);
+            }
+        }
+        let rev_after_enable = rev_after_enable.expect("expected ConfigChanged(Duts) on re-enable");
+        assert!(
+            rev_after_enable > rev_after_disable,
+            "expected duts revision to increment on re-enable ({rev_after_enable} > {rev_after_disable})"
+        );
+        let persisted_enabled: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(cfg_dir.join("duts.json")).expect("read duts"),
+        )
+        .expect("parse duts");
+        assert!(
+            persisted_enabled["duts"][0]["serial"]
+                .get("highlightAgentCommands")
+                .is_none(),
+            "highlightAgentCommands must be omitted when true: {persisted_enabled}"
+        );
+
+        // Manual takeover must block Agent toggles via begin_agent_action.
+        core.leases()
+            .set_manual_control(true)
+            .expect("enable manual control");
+        assert!(
+            state
+                .set_highlight_agent_commands("board-tag", false)
+                .is_err(),
+            "manual takeover must reject commandTag changes"
+        );
+        core.leases()
+            .set_manual_control(false)
+            .expect("disable manual control");
+
+        assert!(
+            state
+                .set_highlight_agent_commands("missing-dut", false)
+                .is_err()
+        );
+
+        core.shutdown();
+    }
+
     #[test]
     fn upsert_dut_reconciles_serial_port_change_immediately() {
         let tmp = tempfile::tempdir().unwrap();

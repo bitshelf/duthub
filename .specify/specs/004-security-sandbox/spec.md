@@ -43,7 +43,7 @@
 - **Single-use approvals** `[crates/duthub-core/src/approval.rs:1-25]`: `APPROVAL_TTL_SECS = 300`, CSPRNG `apr-` tokens bound to `(dut_id, action, args_json)` SHA-256 hash; audit stores fingerprints only.
 - **Manual takeover**: revokes agent leases and blocks every write path (relay, power, reset, serial input, ADB, flash, upload) while keeping read/capture active.
 - **Audit trail** `[crates/duthub-core/src/audit.rs:1-30]`: in-memory ring (`RING_CAP = 1000`) plus daily rotated JSONL (`MAX_AUDIT_FILE_BYTES = 8 MiB`) at `.duthub/logs/audit/agent-access-YYYYMMDD.jsonl`; raw tokens and `Authorization` headers are scrubbed before writing.
-- **`[TX]` visibility**: agent serial writes appear as `[TX]` lines in the terminal, stream, and `.log` audit trail, never matching `waitFor` / `expect` patterns.
+- **`[TX]` visibility**: agent serial writes are recorded as `[TX]` lines in the event stream and `.log` audit trail (never matching `waitFor` / `expect` patterns). The visible VT terminal screen renders the device echo directly without injecting a duplicate `[TX]` row.
 
 ### 4. Process Execution & Path Confinement
 

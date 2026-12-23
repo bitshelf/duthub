@@ -27,6 +27,7 @@ fn sample_dut(id: &str, port: &str) -> DutConfig {
             reference_log: None,
             split_logs: false,
             reference_similarity: None,
+            highlight_agent_commands: true,
         },
         adb: AdbConfig::default(),
         relay: RelayConfig::Disabled,

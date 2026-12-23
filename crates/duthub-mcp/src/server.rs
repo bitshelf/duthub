@@ -377,6 +377,9 @@ pub struct SerialExecArgs {
     /// Whether to automatically notify the desktop user for human intervention when blocked (default true).
     #[serde(default)]
     pub notify_on_blocked: Option<bool>,
+    /// Enable or disable automatic shell-comment tagging (default `# [agent]`) on this DUT.
+    #[serde(default)]
+    pub command_tag: Option<bool>,
 }
 
 fn default_limit() -> usize {
@@ -3646,6 +3649,16 @@ impl McpServerCore {
         })))
     }
 
+    fn format_agent_command<'a>(&self, dut_id: &str, text: &'a str) -> std::borrow::Cow<'a, str> {
+        match self.state.agent_command_marker(dut_id) {
+            Some(marker) => match duthub_core::model::append_agent_command_marker(text, &marker) {
+                std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(text),
+                std::borrow::Cow::Owned(owned) => std::borrow::Cow::Owned(owned),
+            },
+            None => std::borrow::Cow::Borrowed(text),
+        }
+    }
+
     // Retain the typed direct entry point for local integrations.
     #[expect(
         clippy::needless_pass_by_value,
@@ -3672,8 +3685,9 @@ impl McpServerCore {
                 Some(serde_json::json!({ "kind": "approval", "code": "MISSING" })),
             ));
         }
+        let wire_text = self.format_agent_command(&args.dut_id, &args.text);
         self.state
-            .serial_write(&args.dut_id, &args.text, identity)
+            .serial_write(&args.dut_id, &wire_text, identity)
             .map_err(|e| state_err(&e))?;
         Ok(Json(serde_json::json!({ "ok": true, "status": "queued" })))
     }
@@ -5325,7 +5339,7 @@ impl McpServerCore {
 
     #[tool(
         name = "serial_exec",
-        description = "Send commands or validated logical keys to a DUT serial console, add `[mark]` log boundaries, run prompt-aware interactions (`waitForPrompt`, `promptRegex`, `autoPage`, `raw`, `wake`, sequential `commands` batching under one lease) with early interactive `subPrompt` return and `--More--` auto-pagination, or run reboot+repeat-keys boot interception (`reboot`: soft|reset|powerCycle|download). Matches device output only (`[TX] ` echoes are ignored). Returns `matchedBy`, `matchedPrompt`, `subPrompt`, `bytesObserved`, `stalled`, `durationMs`, and `screenTail` on timeout/stall."
+        description = "Send commands or validated logical keys to a DUT serial console, add `[mark]` log boundaries, run prompt-aware interactions (`waitForPrompt`, `promptRegex`, `autoPage`, `raw`, `wake`, `commandTag`, sequential `commands` batching under one lease) with early interactive `subPrompt` return and `--More--` auto-pagination, or run reboot+repeat-keys boot interception (`reboot`: soft|reset|powerCycle|download). Matches device output only (`[TX] ` echoes are ignored). Returns `matchedBy`, `matchedPrompt`, `subPrompt`, `bytesObserved`, `stalled`, `durationMs`, and `screenTail` on timeout/stall."
     )]
     async fn serial_exec(
         &self,
@@ -5415,7 +5429,10 @@ impl McpServerCore {
             || args.send.is_some()
             || args.then_send.is_some()
             || args.wait_for.is_some();
-        let needs_mark_only = args.mark_label.is_some() && !needs_write && reboot.is_none();
+        let needs_mark_only = args.mark_label.is_some()
+            && !needs_write
+            && reboot.is_none()
+            && args.command_tag.is_none();
 
         if needs_mark_only {
             self.authorize_read(&principal.0, &args.dut_id)?;
@@ -5436,11 +5453,10 @@ impl McpServerCore {
             })));
         }
 
-        // A reboot on its own is a complete call: it restarts the board and
-        // returns what the console showed afterwards.
-        if !needs_write && reboot.is_none() {
+        // A reboot or commandTag toggle on its own is a complete call.
+        if !needs_write && reboot.is_none() && args.command_tag.is_none() {
             return Err(rmcp::ErrorData::invalid_params(
-                "provide at least one of text, commands, wake, keys, waitFor, send, reboot, or markLabel",
+                "provide at least one of text, commands, wake, keys, waitFor, send, reboot, markLabel, or commandTag",
                 None,
             ));
         }
@@ -5521,7 +5537,7 @@ impl McpServerCore {
             };
             let key = (credential, args.dut_id.clone(), req_id.to_owned());
             let fingerprint_src = format!(
-                "{:?}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+                "{:?}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
                 reboot,
                 args.off_ms,
                 args.hold_ms,
@@ -5531,7 +5547,8 @@ impl McpServerCore {
                 args.keys_repeat_ms,
                 args.wait_for,
                 args.send,
-                args.then_send
+                args.then_send,
+                args.command_tag
             );
             let digest: [u8; 32] = Sha256::digest(fingerprint_src.as_bytes()).into();
             let mut receipts = duthub_core::util::lock_unpoisoned(&self.write_receipts);
@@ -5589,6 +5606,19 @@ impl McpServerCore {
                 args.notify_on_blocked,
             )
             .await?;
+        if let Some(enabled) = args.command_tag {
+            self.state
+                .set_highlight_agent_commands(&args.dut_id, enabled)
+                .map_err(|e| state_err(&e))?;
+            if !needs_write && reboot.is_none() {
+                return Ok(Json(serde_json::json!({
+                    "ok": true,
+                    "dutId": args.dut_id,
+                    "commandTag": enabled,
+                    "waitedMs": waited_ms,
+                })));
+            }
+        }
         let timeout_ms = args.timeout_ms.unwrap_or(5_000).clamp(200, 30_000);
         let settle_window = args
             .settle_ms
@@ -5609,21 +5639,24 @@ impl McpServerCore {
             for cmd in cmds {
                 let cmd_started = Instant::now();
                 let cmd_deadline = Instant::now() + Duration::from_millis(timeout_ms);
-                if args.raw {
+                let echoed_cmd = if args.raw {
                     self.state
                         .serial_write_raw(&args.dut_id, cmd.as_bytes(), identity.clone())
                         .map_err(|e| state_err(&e))?;
+                    std::borrow::Cow::Borrowed(cmd.as_str())
                 } else {
+                    let wire_cmd = self.format_agent_command(&args.dut_id, cmd);
                     self.state
-                        .serial_write(&args.dut_id, cmd, identity.clone())
+                        .serial_write(&args.dut_id, &wire_cmd, identity.clone())
                         .map_err(|e| state_err(&e))?;
-                }
+                    wire_cmd
+                };
                 let outcome = self
                     .poll_until_prompt(
                         &args.dut_id,
                         &identity,
                         &mut cursor,
-                        cmd,
+                        &echoed_cmd,
                         compiled_prompt,
                         auto_page,
                         cmd_deadline,
@@ -5651,7 +5684,7 @@ impl McpServerCore {
             }
             let total_duration_ms =
                 u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            return Ok(Json(serde_json::json!({
+            let mut batch_resp = serde_json::json!({
                 "ok": true,
                 "dutId": args.dut_id,
                 "waitedMs": waited_ms,
@@ -5660,7 +5693,11 @@ impl McpServerCore {
                 "totalCount": cmds.len(),
                 "results": results,
                 "lastSeq": cursor,
-            })));
+            });
+            if let Some(enabled) = args.command_tag {
+                batch_resp["commandTag"] = serde_json::json!(enabled);
+            }
+            return Ok(Json(batch_resp));
         }
 
         // Bookmark the current sequence BEFORE waking, resetting, or writing so
@@ -5728,6 +5765,7 @@ impl McpServerCore {
         let mut reset_triggered = false;
         let mut reboot_triggered: Option<&'static str> = None;
         let mut soft_reboot_sent = false;
+        let mut dispatched_cmd: Option<String> = None;
         match reboot {
             Some(RebootTrigger::Reset) => {
                 let state = self.state.clone();
@@ -5784,9 +5822,11 @@ impl McpServerCore {
                     .clone()
                     .or_else(|| args.text.clone())
                     .unwrap_or_else(|| "reboot\r".to_owned());
+                let wire_cmd = self.format_agent_command(&args.dut_id, &command);
                 self.state
-                    .serial_write(&args.dut_id, &command, identity.clone())
+                    .serial_write(&args.dut_id, &wire_cmd, identity.clone())
                     .map_err(|e| state_err(&e))?;
+                dispatched_cmd = Some(wire_cmd.into_owned());
                 soft_reboot_sent = true;
                 reboot_triggered = Some("soft");
                 // The command already went out, so a board that stays silent
@@ -5859,9 +5899,20 @@ impl McpServerCore {
                 }
                 if args.send.is_some() || encoded_keys.is_none() {
                     let payload = args.send.as_deref().unwrap_or("\r");
+                    let interactive_wait = crate::prompt::subprompt_re()
+                        .is_match(wait_for)
+                        .unwrap_or(false);
+                    let wire_payload = if interactive_wait {
+                        std::borrow::Cow::Borrowed(payload)
+                    } else {
+                        self.format_agent_command(&args.dut_id, payload)
+                    };
                     self.state
-                        .serial_write(&args.dut_id, payload, identity.clone())
+                        .serial_write(&args.dut_id, &wire_payload, identity.clone())
                         .map_err(|e| state_err(&e))?;
+                    if args.send.is_some() {
+                        dispatched_cmd = Some(wire_payload.into_owned());
+                    }
                     payload_dispatched = true;
                 }
             }
@@ -5904,10 +5955,13 @@ impl McpServerCore {
                     self.state
                         .serial_write_raw(&args.dut_id, payload.as_bytes(), identity.clone())
                         .map_err(|e| state_err(&e))?;
+                    dispatched_cmd = Some(payload.to_owned());
                 } else {
+                    let wire_payload = self.format_agent_command(&args.dut_id, payload);
                     self.state
-                        .serial_write(&args.dut_id, payload, identity.clone())
+                        .serial_write(&args.dut_id, &wire_payload, identity.clone())
                         .map_err(|e| state_err(&e))?;
+                    dispatched_cmd = Some(wire_payload.into_owned());
                 }
                 payload_dispatched = true;
             }
@@ -5927,8 +5981,9 @@ impl McpServerCore {
             if !settle.is_zero() {
                 tokio::time::sleep(settle).await;
             }
+            let wire_then = self.format_agent_command(&args.dut_id, then_cmd);
             self.state
-                .serial_write(&args.dut_id, then_cmd, identity.clone())
+                .serial_write(&args.dut_id, &wire_then, identity.clone())
                 .map_err(|e| state_err(&e))?;
             payload_dispatched = true;
         }
@@ -5951,9 +6006,9 @@ impl McpServerCore {
         if let Some(compiled_prompt) = prompt_re.as_ref()
             && !has_wait_condition
         {
-            let echoed_cmd = args
-                .text
+            let echoed_cmd = dispatched_cmd
                 .as_deref()
+                .or(args.text.as_deref())
                 .or(args.send.as_deref())
                 .unwrap_or_default();
             let outcome = self
@@ -6078,6 +6133,9 @@ impl McpServerCore {
         }
         if keys_repeated > 0 {
             response["keysRepeated"] = serde_json::json!(keys_repeated);
+        }
+        if let Some(enabled) = args.command_tag {
+            response["commandTag"] = serde_json::json!(enabled);
         }
         if matched_by == "timeout" || stalled {
             response["screenTail"] = serde_json::json!(

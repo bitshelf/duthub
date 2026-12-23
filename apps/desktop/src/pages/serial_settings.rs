@@ -3,10 +3,10 @@
 //! behavior and colors, scrolling controls, and terminal scrollback buffer.
 
 use duthub_core::model::{
-    CursorBlinkSpeed, CursorShader, MAX_CURSOR_BLINK_INTERVAL_MS, MAX_CURSOR_THICKNESS,
-    MAX_SCROLL_SPEED_MULTIPLIER, MIN_CURSOR_BLINK_INTERVAL_MS, MIN_CURSOR_THICKNESS,
-    MIN_SCROLL_SPEED_MULTIPLIER, PromptRule, SerialBackspace, SerialEnterEnding,
-    TerminalCursorStyle, default_highlight_rules,
+    AGENT_COMMAND_MARKER, CursorBlinkSpeed, CursorShader, MAX_CURSOR_BLINK_INTERVAL_MS,
+    MAX_CURSOR_THICKNESS, MAX_SCROLL_SPEED_MULTIPLIER, MIN_CURSOR_BLINK_INTERVAL_MS,
+    MIN_CURSOR_THICKNESS, MIN_SCROLL_SPEED_MULTIPLIER, PromptRule, SerialBackspace,
+    SerialEnterEnding, TerminalCursorStyle, is_valid_agent_command_marker,
 };
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState, ColorSelect};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -82,6 +82,7 @@ pub fn default_prompt_rule_description(lang: Lang, regex: &str) -> &'static str 
         PromptRule::ANDROID_HOST_PATTERN => "promptRuleAndroidHost",
         PromptRule::PATH_PATTERN => "promptRulePath",
         PromptRule::SUFFIX_PATTERN => "promptRuleSuffix",
+        _ if PromptRule::is_builtin_agent_command_pattern(regex) => "promptRuleAgentCommand",
         _ => "promptRuleCustom",
     };
     i18n::t(lang, key)
@@ -112,14 +113,50 @@ fn prompt_rules_panel(
 ) -> Div {
     let mut rules = w.settings.serial.highlight_rules.clone();
     if rules.is_empty() {
-        rules = default_highlight_rules();
+        rules = w.settings.serial.default_highlight_rules();
     }
+    let marker_val = w.settings_input_value(In::SerialAgentMarker);
+    let marker_input = w.settings_text_field(
+        In::SerialAgentMarker,
+        &marker_val,
+        AGENT_COMMAND_MARKER,
+        true,
+        p,
+        window,
+        cx,
+    );
+    let active_marker = w
+        .settings
+        .serial
+        .effective_agent_command_marker()
+        .to_owned();
     let selected = w
         .settings_ui
         .serial_rule_selected
         .min(rules.len().saturating_sub(1));
 
-    let mut body = div().flex().flex_col();
+    let mut body = div().flex().flex_col().child(setting_row(
+        i18n::label("agentCommandMarker"),
+        i18n::label("agentCommandMarkerHint"),
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(div().w(px(160.)).child(marker_input))
+            .child(
+                btn(
+                    "save-serial-agent-marker",
+                    i18n::label("save"),
+                    BtnVariant::Primary,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.save_serial_agent_marker();
+                    cx.notify();
+                })),
+            ),
+        p,
+    ));
     if rules.is_empty() {
         body = body.child(
             div()
@@ -277,7 +314,7 @@ fn prompt_rules_panel(
                 None,
                 p,
             ))
-            .child(regex_preview_block(&regex, &color, p))
+            .child(regex_preview_block(&regex, &color, &active_marker, p))
             .child(
                 div().flex().gap(px(8.)).mt(px(12.)).child(
                     btn(
@@ -297,7 +334,7 @@ fn prompt_rules_panel(
     settings_panel("spark", i18n::label("regexTitle"), None, body, p)
 }
 
-fn regex_preview_block(regex: &str, color: &str, p: &'static Palette) -> Div {
+fn regex_preview_block(regex: &str, color: &str, agent_marker: &str, p: &'static Palette) -> Div {
     let preview_rule = PromptRule {
         regex: regex.to_owned(),
         description: None,
@@ -305,8 +342,12 @@ fn regex_preview_block(regex: &str, color: &str, p: &'static Palette) -> Div {
         enabled: true,
     };
     let compiled = compile_prompt_rules(std::slice::from_ref(&preview_rule));
+    let agent_linux_sample = format!("root@rk3576-evb:/data/local/tmp# uname -a {agent_marker}");
+    let agent_uboot_sample = format!("=> printenv {agent_marker}");
     let samples = [
         "root@rk3576-evb:/data/local/tmp# dmesg | tail -n 5",
+        agent_linux_sample.as_str(),
+        agent_uboot_sample.as_str(),
         "[  12.345] ERROR: failed to probe sensor (ret=-5)",
         "console:/ # logcat -d | panic",
     ];
@@ -1268,7 +1309,7 @@ fn buffer_panel(
 impl Workbench {
     fn editable_highlight_rules(&mut self) -> Vec<PromptRule> {
         if self.settings.serial.highlight_rules.is_empty() {
-            default_highlight_rules()
+            self.settings.serial.default_highlight_rules()
         } else {
             self.settings.serial.highlight_rules.clone()
         }
@@ -1283,7 +1324,7 @@ impl Workbench {
     pub(crate) fn add_serial_rule(&mut self) {
         let mut next = self.settings.clone();
         if next.serial.highlight_rules.is_empty() {
-            next.serial.highlight_rules = default_highlight_rules();
+            next.serial.highlight_rules = next.serial.default_highlight_rules();
         }
         next.serial.highlight_rules.push(PromptRule {
             regex: String::new(),
@@ -1302,13 +1343,16 @@ impl Workbench {
         if index >= rules.len() {
             return;
         }
-        rules.remove(index);
+        let removed = rules.remove(index);
         let next_idx = self
             .settings_ui
             .serial_rule_selected
             .saturating_sub(usize::from(index < self.settings_ui.serial_rule_selected))
             .min(rules.len().saturating_sub(1));
         let mut next = self.settings.clone();
+        if PromptRule::is_builtin_agent_command_pattern(&removed.regex) {
+            next.serial.agent_rule_dismissed = true;
+        }
         next.serial.highlight_rules = rules;
         self.compiled_highlight_rules = compile_prompt_rules(&next.serial.highlight_rules);
         self.persist_settings(next);
@@ -1365,6 +1409,42 @@ impl Workbench {
         self.form.drafts.remove(&In::SerialRuleDescription);
         self.form.drafts.remove(&In::SerialRuleRegex);
         self.status_toast = Some(i18n::label("regexSaved").to_owned());
+    }
+
+    pub(crate) fn save_serial_agent_marker(&mut self) {
+        let raw = self.settings_input_value(In::SerialAgentMarker);
+        let trimmed = raw.trim();
+        let next_marker = if trimmed.is_empty() {
+            None
+        } else if !is_valid_agent_command_marker(trimmed) {
+            self.status_toast = Some(i18n::label("agentCommandMarkerInvalid").to_owned());
+            return;
+        } else if trimmed == AGENT_COMMAND_MARKER {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        };
+
+        let mut next = self.settings.clone();
+        next.serial.agent_command_marker = next_marker;
+        let effective = next.serial.effective_agent_command_marker().to_owned();
+        if next.serial.highlight_rules.is_empty() {
+            next.serial.highlight_rules = next.serial.default_highlight_rules();
+        } else {
+            let synced_pattern = PromptRule::agent_command_pattern_for(&effective);
+            for rule in &mut next.serial.highlight_rules {
+                if PromptRule::is_builtin_agent_command_pattern(&rule.regex) {
+                    rule.regex.clone_from(&synced_pattern);
+                }
+            }
+        }
+        self.compiled_highlight_rules = compile_prompt_rules(&next.serial.highlight_rules);
+        self.persist_settings(next);
+        self.form.drafts.remove(&In::SerialAgentMarker);
+        self.form.drafts.remove(&In::SerialRuleRegex);
+        self.form.reset_field(In::SerialAgentMarker);
+        self.form.reset_field(In::SerialRuleRegex);
+        self.status_toast = Some(i18n::label("agentCommandMarkerSaved").to_owned());
     }
 
     pub(crate) fn save_serial_scrollback(&mut self) {

@@ -527,6 +527,10 @@ fn extract_snapshot(
             }
 
             let row_idx = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+            let wrapped = row
+                .raw_row()
+                .and_then(ghostty_vt::screen::Row::is_wrapped)
+                .unwrap_or(false);
             let mut cursor_here = cursor_vp.is_some_and(|cv| i32::from(cv.y) == vy);
             let cursor_col = cursor_vp.map_or(0, |cv| usize::from(cv.x));
 
@@ -594,7 +598,7 @@ fn extract_snapshot(
                 }
             }
 
-            if trimmed_bytes < text.len() {
+            if !wrapped && trimmed_bytes < text.len() {
                 let tail_cursor = if cursor_row == Some(row_idx) {
                     cursor_char
                 } else {
@@ -616,7 +620,12 @@ fn extract_snapshot(
             if live && rows.is_empty() && text.is_empty() {
                 continue;
             }
-            rows.push(ScreenRow { text, fg, bg });
+            rows.push(ScreenRow {
+                text,
+                fg,
+                bg,
+                wrapped,
+            });
         }
     }
 
@@ -1479,5 +1488,34 @@ mod tests {
 
         term.feed(b"\x1b[0 q");
         assert_eq!(term.snapshot().cursor_style, None);
+    }
+
+    #[test]
+    fn ut_snapshot_preserves_wrapped_flag_and_boundary_spaces() {
+        let mut term = TerminalEmulator::with_grid(TermGrid::new(12, 6), 100);
+        term.feed(b"12345678901 # [agent]");
+        let snap = term.snapshot();
+        assert!(
+            snap.rows.len() >= 2,
+            "expected soft-wrapped rows: {:?}",
+            snap.rows
+        );
+        assert!(
+            snap.rows[0].wrapped,
+            "first physical row should be marked wrapped: {:?}",
+            snap.rows
+        );
+        assert!(
+            snap.rows[0].text.ends_with(' '),
+            "boundary space before wrap must be preserved: {:?}",
+            snap.rows[0]
+        );
+        assert!(
+            !snap.rows[1].wrapped,
+            "final physical row must not be marked wrapped: {:?}",
+            snap.rows
+        );
+        let joined = format!("{}{}", snap.rows[0].text, snap.rows[1].text);
+        assert_eq!(joined, "12345678901 # [agent]");
     }
 }

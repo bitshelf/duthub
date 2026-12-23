@@ -483,6 +483,7 @@ impl Workbench {
                 split_logs: false,
                 reference_log: None,
                 reference_similarity: None,
+                highlight_agent_commands: true,
             },
             adb: duthub_core::model::AdbConfig::default(),
             relay: RelayConfig::Disabled,
@@ -664,6 +665,13 @@ impl Workbench {
             }
         }
         let was_new = self.conn.editing_new_connection;
+        let newly_enabled_agent_tag = dut.serial.highlight_agent_commands
+            && !was_new
+            && self
+                .duts
+                .iter()
+                .find(|prev| prev.id == dut.id)
+                .is_some_and(|prev| !prev.serial.highlight_agent_commands);
         let connect_after = self
             .conn
             .new_connection
@@ -722,6 +730,43 @@ impl Workbench {
             let _ = self
                 .core
                 .config_save_duts(&self.duts_file, Some(self.duts_revision.saturating_add(1)));
+        }
+        if dut.serial.highlight_agent_commands {
+            let marker = self
+                .settings
+                .serial
+                .effective_agent_command_marker()
+                .to_owned();
+            let has_agent_rule = self.settings.serial.highlight_rules.iter().any(|rule| {
+                duthub_core::model::PromptRule::is_builtin_agent_command_pattern(&rule.regex)
+                    || rule.regex.contains(&marker)
+            });
+            if !has_agent_rule
+                && (newly_enabled_agent_tag || !self.settings.serial.agent_rule_dismissed)
+            {
+                let mut next_settings = self.settings.clone();
+                if next_settings.serial.highlight_rules.is_empty() {
+                    next_settings.serial.highlight_rules =
+                        next_settings.serial.default_highlight_rules();
+                } else {
+                    let rule =
+                        duthub_core::model::PromptRule::default_agent_command_rule_for(&marker);
+                    if let Some(pos) = next_settings
+                        .serial
+                        .highlight_rules
+                        .iter()
+                        .position(|r| r.regex == duthub_core::model::PromptRule::SUFFIX_PATTERN)
+                    {
+                        next_settings.serial.highlight_rules.insert(pos, rule);
+                    } else {
+                        next_settings.serial.highlight_rules.push(rule);
+                    }
+                }
+                next_settings.serial.agent_rule_dismissed = false;
+                self.compiled_highlight_rules =
+                    crate::highlight::compile_prompt_rules(&next_settings.serial.highlight_rules);
+                self.persist_settings(next_settings);
+            }
         }
 
         if was_new {
@@ -1174,6 +1219,23 @@ fn serial_panel(
                     }
                     cx.notify();
                 })),
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("highlightAgentCommands"),
+            i18n::label("highlightAgentCommandsHint"),
+            toggle(
+                "opt-highlight-agent-commands",
+                dut.serial.highlight_agent_commands,
+                p,
+            )
+            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                if let Some(d) = this.selected_dut_mut() {
+                    d.serial.highlight_agent_commands = *checked;
+                    this.conn.dirty = true;
+                }
+                cx.notify();
+            })),
             p,
         ));
 

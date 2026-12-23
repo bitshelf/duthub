@@ -350,6 +350,14 @@ pub struct SerialSettings {
     /// Terminal scrollback buffer size in rows (`None` = [`DEFAULT_SCROLLBACK_ROWS`], allocated lazily on demand).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scrollback_rows: Option<u32>,
+    /// Optional custom shell-comment marker appended to single-line MCP Agent commands
+    /// (`None` uses [`AGENT_COMMAND_MARKER`], `# [agent]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_command_marker: Option<String>,
+    /// Whether the operator explicitly deleted the built-in Agent command highlight rule
+    /// so automatic seeding/upgrade does not re-add it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub agent_rule_dismissed: bool,
 }
 
 impl Default for SerialSettings {
@@ -379,6 +387,8 @@ impl Default for SerialSettings {
             scroll_with_wheel_click: true,
             ctrl_scroll_changes_font_size: true,
             scrollback_rows: None,
+            agent_command_marker: None,
+            agent_rule_dismissed: false,
         }
     }
 }
@@ -412,6 +422,147 @@ impl SerialSettings {
             DEFAULT_SCROLL_SPEED_MULTIPLIER
         }
     }
+
+    /// Return the validated shell-comment marker used for MCP Agent command tagging.
+    #[must_use]
+    pub fn effective_agent_command_marker(&self) -> &str {
+        self.agent_command_marker
+            .as_deref()
+            .map(str::trim)
+            .filter(|marker| is_valid_agent_command_marker(marker))
+            .unwrap_or(AGENT_COMMAND_MARKER)
+    }
+
+    /// Build the default prompt highlight rule set using the active Agent command marker.
+    #[must_use]
+    pub fn default_highlight_rules(&self) -> Vec<PromptRule> {
+        default_highlight_rules_for_marker(self.effective_agent_command_marker())
+    }
+}
+
+/// Default shell-comment marker appended to single-line MCP Agent commands.
+pub const AGENT_COMMAND_MARKER: &str = "# [agent]";
+/// Default highlight foreground color for MCP Agent commands (warm amber).
+pub const AGENT_COMMAND_COLOR: &str = "#edbe7a";
+/// Maximum allowed character length for a customized Agent command marker.
+pub const MAX_AGENT_COMMAND_MARKER_CHARS: usize = 64;
+
+/// Validate a customizable shell-comment marker for MCP Agent command tagging.
+///
+/// The trimmed marker must be non-empty, at most [`MAX_AGENT_COMMAND_MARKER_CHARS`]
+/// characters long, and free of ASCII control characters (including CR, LF, tab, ESC, and DEL).
+#[must_use]
+pub fn is_valid_agent_command_marker(marker: &str) -> bool {
+    let trimmed = marker.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().count() <= MAX_AGENT_COMMAND_MARKER_CHARS
+        && !trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// Escape regex metacharacters so a literal marker embeds safely in a `PromptRule` pattern.
+fn escape_regex_literal(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Append a shell-comment marker to safe single-line Agent serial commands.
+///
+/// Leaves empty/whitespace inputs, multi-line scripts or heredocs, inputs containing control
+/// characters, line continuations (odd trailing backslashes), unclosed POSIX quotes, invalid
+/// markers, and already-tagged commands untouched. The marker is inserted before a single
+/// trailing line ending (`\r\n`, `\r`, or `\n`).
+#[must_use]
+pub fn append_agent_command_marker<'a>(text: &'a str, marker: &str) -> std::borrow::Cow<'a, str> {
+    let marker = marker.trim();
+    if !is_valid_agent_command_marker(marker) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let (body, ending) = if let Some(stripped) = text.strip_suffix("\r\n") {
+        (stripped, "\r\n")
+    } else if let Some(stripped) = text.strip_suffix('\r') {
+        (stripped, "\r")
+    } else if let Some(stripped) = text.strip_suffix('\n') {
+        (stripped, "\n")
+    } else {
+        (text, "")
+    };
+    if body.trim().is_empty() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    if body
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let trimmed_end = body.trim_end();
+    if trimmed_end.ends_with(marker) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let trailing_backslashes = trimmed_end
+        .bytes()
+        .rev()
+        .take_while(|&b| b == b'\\')
+        .count();
+    if trailing_backslashes % 2 == 1 {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    // Scan POSIX quote state; stop at an unquoted word-start `#` comment so apostrophes inside
+    // an existing shell comment do not falsely block tagging.
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut prev: Option<char> = None;
+    for ch in body.chars() {
+        if escaped {
+            escaped = false;
+            prev = Some(ch);
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            prev = Some(ch);
+            continue;
+        }
+        if in_double {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_double = false,
+                _ => {}
+            }
+            prev = Some(ch);
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '#' if prev.is_none_or(|p| {
+                p.is_ascii_whitespace() || matches!(p, ';' | '&' | '|' | '(' | ')')
+            }) =>
+            {
+                break;
+            }
+            _ => {}
+        }
+        prev = Some(ch);
+    }
+    if in_single || in_double || escaped {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let clean_body = body.trim_end_matches([' ', '\t']);
+    std::borrow::Cow::Owned(format!("{clean_body} {marker}{ending}"))
 }
 
 /// Default cursor blink half-period in milliseconds.
@@ -515,11 +666,118 @@ pub struct PromptRule {
 }
 
 impl PromptRule {
+    pub(crate) const OLD_USER_HOST_PATTERN: &str = r"[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+";
     pub const USER_HOST_PATTERN: &str = r"^(?:\([^)\s]+\)[ \t]+)?\[?(?P<highlight>[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+)(?::[~/][^\s\]$#]*\]?[ \t]*|:[^\s\]$#]+\]?|[ \t]+[^\s\]$#]+\][ \t]*|\]?)[$#](?:\s|$)";
     pub(crate) const OLD_ANDROID_HOST_PATTERN: &str = r"^[0-9]+\|[A-Za-z0-9_.-]+";
+    pub(crate) const OLD_ANDROID_HOST_PATTERN_V2: &str =
+        r"^(?P<highlight>(?:[0-9]+\|)?[A-Za-z0-9_.-]+):[~/][^\s$#]*[ \t]*[$#](?:\s|$)";
     pub const ANDROID_HOST_PATTERN: &str = r"^(?P<highlight>(?:[0-9]+\|)?[A-Za-z0-9_.-]+):(?:~[^\s$#]*|/(?:[^/\s$#][^\s$#]*)?)[ \t]*[$#](?:\s|$)";
+    pub(crate) const OLD_PATH_PATTERN: &str = r":[~/][^\s$#]*";
     pub const PATH_PATTERN: &str = r"^(?:\([^)\s]+\)[ \t]+)?\[?(?:[A-Za-z0-9_.-]+@|[0-9]+\|)?[A-Za-z0-9_.-]+(?P<highlight>:(?:~[^\s\]$#]*|/(?:[^/\s\]$#][^\s\]$#]*)?))\]?[ \t]*[$#](?:\s|$)";
     pub const SUFFIX_PATTERN: &str = r"[$#]\s*$";
+    const V1_AGENT_COMMAND_PROMPT_PREFIX: &str = concat!(
+        r"^(?:",
+        r"(?:\([^)\s]+\)[ \t]+)?\[?[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+(?::[~/][^\s\]$#]*\]?[ \t]*|:[^\s\]$#]+\]?|[ \t]+[^\s\]$#]+\][ \t]*|\]?)[$#][ \t]+",
+        r"|(?:[0-9]+\|)?[A-Za-z0-9_.-]+:(?:~[^\s$#]*|/(?:[^/\s$#][^\s$#]*)?)[ \t]*[$#][ \t]+",
+        r"|[A-Za-z0-9_.-]+[$#][ \t]+",
+        r"|[$#][ \t]+",
+        r"|=>[ \t]+",
+        r")?"
+    );
+    const V1_AGENT_COMMAND_HIGHLIGHT_OPEN: &str = r"(?P<highlight>[^\r\n]*?[ \t]";
+    const V1_AGENT_COMMAND_HIGHLIGHT_CLOSE: &str = r"(?:\\[rn])*[ \t]*)$";
+    const AGENT_COMMAND_PROMPT_PREFIX: &str = concat!(
+        r"^(?:",
+        r"(?:\([^)\s]+\)[ \t]+)?\[?[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+(?::[~/][^\s\]$#]*\]?[ \t]*|:[^\s\]$#]+\]?|[ \t]+[^\s\]$#]+\][ \t]*|\]?)[$#][ \t]+",
+        r"|(?:[0-9]+\|)?[A-Za-z0-9_.-]+:(?:~[^\s$#]*|/(?:[^/\s$#][^\s$#]*)?)[ \t]*[$#][ \t]+",
+        r"|(?:~[^\s$#]*|/(?:[^\s$#]*)?)[ \t]*[$#][ \t]+",
+        r"|[A-Za-z0-9_.-]+[$#][ \t]+",
+        r"|[$#][ \t]+",
+        r"|=>[ \t]+",
+        r")?"
+    );
+    const AGENT_COMMAND_HIGHLIGHT_OPEN: &str = r"(?P<highlight>(?:[^\r\n]*?[ \t])?";
+    const AGENT_COMMAND_HIGHLIGHT_CLOSE: &str = r"[^\r\n]*)$";
+    /// Default regex pattern highlighting commands tagged with [`AGENT_COMMAND_MARKER`].
+    pub const AGENT_COMMAND_PATTERN: &str = concat!(
+        r"^(?:",
+        r"(?:\([^)\s]+\)[ \t]+)?\[?[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+(?::[~/][^\s\]$#]*\]?[ \t]*|:[^\s\]$#]+\]?|[ \t]+[^\s\]$#]+\][ \t]*|\]?)[$#][ \t]+",
+        r"|(?:[0-9]+\|)?[A-Za-z0-9_.-]+:(?:~[^\s$#]*|/(?:[^/\s$#][^\s$#]*)?)[ \t]*[$#][ \t]+",
+        r"|(?:~[^\s$#]*|/(?:[^\s$#]*)?)[ \t]*[$#][ \t]+",
+        r"|[A-Za-z0-9_.-]+[$#][ \t]+",
+        r"|[$#][ \t]+",
+        r"|=>[ \t]+",
+        r")?(?P<highlight>(?:[^\r\n]*?[ \t])?# \[agent\][^\r\n]*)$"
+    );
+
+    /// Build the non-overlapping highlight pattern for a shell-comment marker.
+    ///
+    /// Falls back to [`AGENT_COMMAND_MARKER`] when `marker` fails validation.
+    #[must_use]
+    pub fn agent_command_pattern_for(marker: &str) -> String {
+        let trimmed = marker.trim();
+        let effective = if is_valid_agent_command_marker(trimmed) {
+            trimmed
+        } else {
+            AGENT_COMMAND_MARKER
+        };
+        format!(
+            "{}{}{}{}",
+            Self::AGENT_COMMAND_PROMPT_PREFIX,
+            Self::AGENT_COMMAND_HIGHLIGHT_OPEN,
+            escape_regex_literal(effective),
+            Self::AGENT_COMMAND_HIGHLIGHT_CLOSE
+        )
+    }
+
+    /// Return `true` when `regex` matches the built-in Agent command highlight template
+    /// (current v2 or superseded v1).
+    #[must_use]
+    pub fn is_builtin_agent_command_pattern(regex: &str) -> bool {
+        regex == Self::AGENT_COMMAND_PATTERN
+            || (regex.starts_with(Self::AGENT_COMMAND_PROMPT_PREFIX)
+                && regex.contains(Self::AGENT_COMMAND_HIGHLIGHT_OPEN)
+                && regex.ends_with(Self::AGENT_COMMAND_HIGHLIGHT_CLOSE))
+            || Self::is_legacy_builtin_agent_command_pattern(regex)
+    }
+
+    /// Return `true` when `regex` matches the superseded v1 built-in Agent command template.
+    #[must_use]
+    pub(crate) fn is_legacy_builtin_agent_command_pattern(regex: &str) -> bool {
+        Self::extract_v1_agent_escaped_marker(regex).is_some()
+    }
+
+    fn extract_v1_agent_escaped_marker(regex: &str) -> Option<&str> {
+        let rest = regex
+            .strip_prefix(Self::V1_AGENT_COMMAND_PROMPT_PREFIX)?
+            .strip_prefix(Self::V1_AGENT_COMMAND_HIGHLIGHT_OPEN)?
+            .strip_suffix(Self::V1_AGENT_COMMAND_HIGHLIGHT_CLOSE)?;
+        (!rest.is_empty()).then_some(rest)
+    }
+
+    /// Upgrade a superseded v1 built-in Agent command pattern to v2 while preserving its marker.
+    #[must_use]
+    pub(crate) fn upgrade_legacy_agent_command_pattern(regex: &str) -> Option<String> {
+        let escaped_marker = Self::extract_v1_agent_escaped_marker(regex)?;
+        Some(format!(
+            "{}{}{}{}",
+            Self::AGENT_COMMAND_PROMPT_PREFIX,
+            Self::AGENT_COMMAND_HIGHLIGHT_OPEN,
+            escaped_marker,
+            Self::AGENT_COMMAND_HIGHLIGHT_CLOSE
+        ))
+    }
+
+    /// Construct the default built-in highlight rule for the supplied Agent marker.
+    #[must_use]
+    pub fn default_agent_command_rule_for(marker: &str) -> Self {
+        Self {
+            regex: Self::agent_command_pattern_for(marker),
+            description: None,
+            color: AGENT_COMMAND_COLOR.into(),
+            enabled: true,
+        }
+    }
 }
 
 impl Default for PromptRule {
@@ -534,15 +792,18 @@ impl Default for PromptRule {
 }
 
 /// Built-in prompt highlight rules, modelled on sermcp's semantic overlay:
-/// `user@host` green, Android `status|host` green, the prompt path blue and the
-/// trailing `$`/`#` sigil near-white. Host and path rules anchor at row start
-/// (`^`) and highlight only the `(?P<highlight>...)` capture group while staying
-/// within the linear-time non-backtracking regex subset so ordinary output
-/// containing `@`, `:/`, or URLs is not miscolored; the suffix rule anchors at
-/// row end. Callers seed these only when the user has no rules configured; every
-/// entry stays editable, disableable and deletable like a hand-written one.
+/// `user@host` green, Android `status|host` green, the prompt path blue,
+/// MCP-tagged Agent commands amber, and the trailing `$`/`#` sigil near-white.
+/// The Agent command rule is ordered before [`PromptRule::SUFFIX_PATTERN`] so
+/// custom markers ending in `#` or `$` keep their amber highlight.
 #[must_use]
 pub fn default_highlight_rules() -> Vec<PromptRule> {
+    default_highlight_rules_for_marker(AGENT_COMMAND_MARKER)
+}
+
+/// Build the built-in prompt highlight rules parameterized by a custom Agent marker.
+#[must_use]
+pub fn default_highlight_rules_for_marker(marker: &str) -> Vec<PromptRule> {
     vec![
         PromptRule {
             regex: PromptRule::USER_HOST_PATTERN.into(),
@@ -562,6 +823,7 @@ pub fn default_highlight_rules() -> Vec<PromptRule> {
             color: "#56a8f5".into(),
             enabled: true,
         },
+        PromptRule::default_agent_command_rule_for(marker),
         PromptRule {
             regex: PromptRule::SUFFIX_PATTERN.into(),
             description: None,
@@ -1412,6 +1674,11 @@ pub struct SerialConfig {
     /// Minimum pairwise similarity required when learning a boot reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_similarity: Option<u8>,
+    /// Append the configured shell-comment marker (default `# [agent]`) to MCP Agent
+    /// serial commands so terminal regex highlight rules distinguish Agent input from
+    /// human typing. Defaults to `true` (omitted on serialize when `true`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub highlight_agent_commands: bool,
 }
 
 pub const DEFAULT_BOOT_SIMILARITY: u8 =
@@ -1813,8 +2080,8 @@ mod tests {
     fn default_highlight_rules_cover_prompt_parts() {
         let rules = default_highlight_rules();
         assert!(
-            rules.len() >= 3,
-            "default rules must cover user@host, path, and prompt suffix"
+            rules.len() >= 5,
+            "default rules must cover user@host, android host, path, agent command, and prompt suffix"
         );
         for rule in &rules {
             assert!(
@@ -1828,19 +2095,211 @@ mod tests {
                 rule.color
             );
         }
-        // Distinct colors per semantic group: user@host green, path blue, suffix light gray.
+        // Distinct colors per semantic group: user@host green, path blue, agent command amber, suffix light gray.
         let colors: std::collections::HashSet<&str> =
             rules.iter().map(|rule| rule.color.as_str()).collect();
         assert_eq!(
             colors.len(),
-            3,
+            4,
             "each semantic group should have its own color"
         );
+        // Agent rule must precede the suffix rule so markers ending in `#` or `$` stay amber.
+        let agent_idx = rules
+            .iter()
+            .position(|rule| rule.regex == PromptRule::AGENT_COMMAND_PATTERN)
+            .expect("agent command rule present");
+        let suffix_idx = rules
+            .iter()
+            .position(|rule| rule.regex == PromptRule::SUFFIX_PATTERN)
+            .expect("suffix rule present");
+        assert!(agent_idx < suffix_idx);
         // Empty/default contract stays unchanged (seeding happens only on load, not roundtrip).
         assert_eq!(
             SerialSettings::default().highlight_rules,
             Vec::<PromptRule>::new()
         );
+    }
+
+    /// UT for `PromptRule::AGENT_COMMAND_PATTERN` and `agent_command_pattern_for`.
+    /// # Brief
+    /// 1. Verify the static default constant matches the generated pattern for `# [agent]`.
+    /// 2. Verify custom markers escape regex metacharacters and are recognized as built-in.
+    /// 3. Verify legacy v1 templates are recognized and upgraded while preserving custom markers.
+    /// 4. Verify invalid markers fall back to the default pattern.
+    #[test]
+    fn ut_agent_command_pattern_constant_matches_builder() {
+        assert_eq!(
+            PromptRule::AGENT_COMMAND_PATTERN,
+            PromptRule::agent_command_pattern_for(AGENT_COMMAND_MARKER)
+        );
+        let custom = PromptRule::agent_command_pattern_for("# (bot)+$");
+        assert!(custom.contains(r"# \(bot\)\+\$"));
+        assert!(PromptRule::is_builtin_agent_command_pattern(&custom));
+        assert!(PromptRule::is_builtin_agent_command_pattern(
+            PromptRule::AGENT_COMMAND_PATTERN
+        ));
+        assert!(!PromptRule::is_builtin_agent_command_pattern("panic"));
+        assert!(!PromptRule::is_legacy_builtin_agent_command_pattern(
+            PromptRule::AGENT_COMMAND_PATTERN
+        ));
+        assert_eq!(
+            PromptRule::agent_command_pattern_for("bad\nmarker"),
+            PromptRule::AGENT_COMMAND_PATTERN
+        );
+
+        let v1_default = format!(
+            "{}{}{}{}",
+            PromptRule::V1_AGENT_COMMAND_PROMPT_PREFIX,
+            PromptRule::V1_AGENT_COMMAND_HIGHLIGHT_OPEN,
+            escape_regex_literal(AGENT_COMMAND_MARKER),
+            PromptRule::V1_AGENT_COMMAND_HIGHLIGHT_CLOSE
+        );
+        assert!(PromptRule::is_legacy_builtin_agent_command_pattern(
+            &v1_default
+        ));
+        assert!(PromptRule::is_builtin_agent_command_pattern(&v1_default));
+        assert_eq!(
+            PromptRule::upgrade_legacy_agent_command_pattern(&v1_default).as_deref(),
+            Some(PromptRule::AGENT_COMMAND_PATTERN)
+        );
+
+        let v1_custom = format!(
+            "{}{}{}{}",
+            PromptRule::V1_AGENT_COMMAND_PROMPT_PREFIX,
+            PromptRule::V1_AGENT_COMMAND_HIGHLIGHT_OPEN,
+            escape_regex_literal("# [bot]"),
+            PromptRule::V1_AGENT_COMMAND_HIGHLIGHT_CLOSE
+        );
+        assert!(PromptRule::is_legacy_builtin_agent_command_pattern(
+            &v1_custom
+        ));
+        assert_eq!(
+            PromptRule::upgrade_legacy_agent_command_pattern(&v1_custom),
+            Some(PromptRule::agent_command_pattern_for("# [bot]"))
+        );
+    }
+
+    /// UT for `SerialConfig::highlight_agent_commands` serde defaults and omission.
+    /// # Brief
+    /// 1. Deserialize legacy JSON lacking `highlightAgentCommands` and expect `true`.
+    /// 2. Re-serialize and confirm `highlightAgentCommands` is omitted when `true`.
+    /// 3. Set to `false` and confirm `highlightAgentCommands: false` roundtrips.
+    #[test]
+    fn ut_serial_config_highlight_agent_commands_defaults_true_and_roundtrips() {
+        let mut cfg: SerialConfig = serde_json::from_value(serde_json::json!({
+            "host": "local",
+            "port": "COM8",
+            "baud": 115_200,
+            "format": "8N1"
+        }))
+        .unwrap();
+        assert!(cfg.highlight_agent_commands);
+        let encoded_default = serde_json::to_value(&cfg).unwrap();
+        assert!(encoded_default.get("highlightAgentCommands").is_none());
+
+        cfg.highlight_agent_commands = false;
+        let encoded_off = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(
+            encoded_off["highlightAgentCommands"],
+            serde_json::json!(false)
+        );
+        let decoded_off: SerialConfig = serde_json::from_value(encoded_off).unwrap();
+        assert!(!decoded_off.highlight_agent_commands);
+    }
+
+    /// UT for `SerialSettings::agent_command_marker` validation, omission, and roundtrip.
+    /// # Brief
+    /// 1. Confirm default settings omit `agentCommandMarker` and `agentRuleDismissed`.
+    /// 2. Confirm custom markers roundtrip in camelCase.
+    /// 3. Confirm blank, control-char, and oversized markers fail validation and fall back.
+    #[test]
+    fn ut_serial_settings_agent_marker_validation_and_roundtrip() {
+        let defaults = SerialSettings::default();
+        assert_eq!(defaults.effective_agent_command_marker(), "# [agent]");
+        assert!(!defaults.agent_rule_dismissed);
+        let raw_default = serde_json::to_value(&defaults).unwrap();
+        assert!(raw_default.get("agentCommandMarker").is_none());
+        assert!(raw_default.get("agentRuleDismissed").is_none());
+
+        let custom = SerialSettings {
+            agent_command_marker: Some("# [bot]".into()),
+            agent_rule_dismissed: true,
+            ..SerialSettings::default()
+        };
+        let encoded = serde_json::to_value(&custom).unwrap();
+        assert_eq!(encoded["agentCommandMarker"], serde_json::json!("# [bot]"));
+        assert_eq!(encoded["agentRuleDismissed"], serde_json::json!(true));
+        let decoded: SerialSettings = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.effective_agent_command_marker(), "# [bot]");
+        assert!(decoded.agent_rule_dismissed);
+
+        let oversized = "x".repeat(MAX_AGENT_COMMAND_MARKER_CHARS + 1);
+        for bad in [
+            "", "   ", "a\nb", "a\rb", "a\tb", "a\x1bb", "a\x7fb", &oversized,
+        ] {
+            assert!(
+                !is_valid_agent_command_marker(bad),
+                "expected invalid: {bad:?}"
+            );
+            let fallback = SerialSettings {
+                agent_command_marker: Some(bad.to_owned()),
+                ..SerialSettings::default()
+            };
+            assert_eq!(fallback.effective_agent_command_marker(), "# [agent]");
+        }
+    }
+
+    /// UT for `append_agent_command_marker`.
+    /// # Brief
+    /// 1. Check safe single-line POSIX and U-Boot commands with and without line endings.
+    /// 2. Check quoted hashes, existing comments with apostrophes, and even trailing backslashes.
+    /// 3. Check idempotency and all skipped unsafe inputs (empty, control chars, heredoc,
+    ///    odd trailing backslash, unclosed quotes, invalid marker).
+    #[test]
+    fn ut_append_agent_command_marker_matrix() {
+        let cases = [
+            ("uname -a", "# [agent]", "uname -a # [agent]"),
+            ("uname -a\r", "# [agent]", "uname -a # [agent]\r"),
+            ("uname -a\n", "# [agent]", "uname -a # [agent]\n"),
+            ("uname -a\r\n", "# [agent]", "uname -a # [agent]\r\n"),
+            ("uname -a   \r", "# [agent]", "uname -a # [agent]\r"),
+            (
+                "printenv bootargs\r",
+                "# [agent]",
+                "printenv bootargs # [agent]\r",
+            ),
+            (
+                "echo \"a # b\"\r",
+                "# [agent]",
+                "echo \"a # b\" # [agent]\r",
+            ),
+            (
+                "ls # don't fail\n",
+                "# [agent]",
+                "ls # don't fail # [agent]\n",
+            ),
+            ("echo ok\\\\\n", "# [agent]", "echo ok\\\\ # [agent]\n"),
+            ("ls # [agent]\r", "# [agent]", "ls # [agent]\r"),
+            ("ls", "# [bot]", "ls # [bot]"),
+            ("", "# [agent]", ""),
+            ("   \r", "# [agent]", "   \r"),
+            ("\r\n", "# [agent]", "\r\n"),
+            ("\x03", "# [agent]", "\x03"),
+            (
+                "cat <<'EOF'\nhi\nEOF\n",
+                "# [agent]",
+                "cat <<'EOF'\nhi\nEOF\n",
+            ),
+            ("echo hi \\\n", "# [agent]", "echo hi \\\n"),
+            ("echo 'unclosed", "# [agent]", "echo 'unclosed"),
+            ("echo \"unclosed", "# [agent]", "echo \"unclosed"),
+            ("echo trail\\", "# [agent]", "echo trail\\"),
+            ("uname -a", "bad\nmarker", "uname -a"),
+        ];
+        for (input, marker, want) in cases {
+            let got = append_agent_command_marker(input, marker);
+            assert_eq!(got.as_ref(), want, "input={input:?}, marker={marker:?}");
+        }
     }
 
     #[test]

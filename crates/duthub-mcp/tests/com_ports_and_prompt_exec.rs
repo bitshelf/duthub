@@ -47,6 +47,12 @@ struct MockComAndConsoleState {
     pager_follow_up: Mutex<Option<String>>,
     /// If true, `wake` (`b"\r"`) triggers a shell prompt reply.
     reply_prompt_on_cr: Mutex<bool>,
+    /// Optional shell-comment marker returned by `agent_command_marker`.
+    command_marker: Mutex<Option<String>>,
+    /// Per-DUT command tagging enablement controlled by `commandTag`.
+    command_tag_enabled: Mutex<bool>,
+    /// Optional RX payload injected on the first `serial_read` poll with `since_seq > 0`.
+    on_poll_rx: Mutex<Option<String>>,
 }
 
 impl MockComAndConsoleState {
@@ -98,6 +104,9 @@ impl MockComAndConsoleState {
             scripted: Mutex::new(VecDeque::new()),
             pager_follow_up: Mutex::new(None),
             reply_prompt_on_cr: Mutex::new(false),
+            command_marker: Mutex::new(None),
+            command_tag_enabled: Mutex::new(true),
+            on_poll_rx: Mutex::new(None),
         }
     }
 
@@ -220,6 +229,11 @@ impl McpState for MockComAndConsoleState {
         if dut_id != "dut-a" {
             return None;
         }
+        if since_seq > 0
+            && let Some(injected) = self.on_poll_rx.lock().expect("on_poll_rx lock").take()
+        {
+            self.push_rx(&injected);
+        }
         let guard = self.lines.lock().unwrap();
         let lines: Vec<_> = guard
             .iter()
@@ -264,6 +278,21 @@ impl McpState for MockComAndConsoleState {
             self.push_rx("\r\nroot@rk3588:~# ");
         }
         Ok(())
+    }
+
+    fn agent_command_marker(&self, dut_id: &str) -> Option<String> {
+        if dut_id != "dut-a" || !*self.command_tag_enabled.lock().unwrap() {
+            return None;
+        }
+        self.command_marker.lock().unwrap().clone()
+    }
+
+    fn set_highlight_agent_commands(&self, dut_id: &str, enabled: bool) -> Result<bool, String> {
+        if dut_id != "dut-a" {
+            return Err(format!("DUT not found: {dut_id}"));
+        }
+        *self.command_tag_enabled.lock().unwrap() = enabled;
+        Ok(enabled)
     }
 
     fn adb_list(&self) -> Vec<AdbDeviceDto> {
@@ -530,19 +559,20 @@ async fn list_com_ports_admin_and_dut_scoped_isolation() {
     scoped_task.abort();
 }
 
-#[tokio::test]
-async fn serial_exec_prompt_aware_subprompt_pager_batch_raw_and_wake() {
-    let leases = Arc::new(ControlLeaseManager::new(None));
-    let state = Arc::new(MockComAndConsoleState::new(leases.clone()));
-    let token = duthub_core::agent_access::generate_token();
-    let access = Arc::new(AccessContext::new(
+fn build_rw_access(
+    leases: Arc<ControlLeaseManager>,
+    cred_id: &str,
+    agent_name: &str,
+    token: &str,
+) -> Arc<AccessContext> {
+    Arc::new(AccessContext::new(
         AgentAccessRuntime::from_settings(AgentAccessSettings {
             enabled: true,
             agents: vec![AgentCredential {
-                id: "cred-rw".into(),
+                id: cred_id.into(),
                 listener_id: None,
-                agent_name: "console-agent".into(),
-                token: token.clone(),
+                agent_name: agent_name.into(),
+                token: token.into(),
                 enabled: true,
                 grants: vec![DutGrant {
                     dut_id: "dut-a".into(),
@@ -553,15 +583,35 @@ async fn serial_exec_prompt_aware_subprompt_pager_batch_raw_and_wake() {
         }),
         leases,
         AuditSink::memory(),
-    ));
+    ))
+}
+
+async fn connect_rw_agent(
+    state: Arc<MockComAndConsoleState>,
+    leases: Arc<ControlLeaseManager>,
+    cred_id: &str,
+    agent_name: &str,
+) -> (
+    RunningService<rmcp::RoleClient, ClientConfig>,
+    tokio::task::JoinHandle<()>,
+) {
+    let token = duthub_core::agent_access::generate_token();
+    let access = build_rw_access(leases, cred_id, agent_name, &token);
     let router = http_router_on_dut_with_notifier(
-        state.clone(),
+        state,
         Some(access),
         None,
         None,
         Some(Arc::new(NoopNotifier)),
     );
-    let (client, task) = connect_router(router, &token).await;
+    connect_router(router, &token).await
+}
+
+#[tokio::test]
+async fn serial_exec_prompt_aware_subprompt_pager_batch_raw_and_wake() {
+    let leases = Arc::new(ControlLeaseManager::new(None));
+    let state = Arc::new(MockComAndConsoleState::new(leases.clone()));
+    let (client, task) = connect_rw_agent(state.clone(), leases, "cred-rw", "console-agent").await;
 
     // 1. Default prompt regex + output cleanup (strips ANSI, echo, trailing prompt).
     state
@@ -709,4 +759,331 @@ async fn serial_exec_prompt_aware_subprompt_pager_batch_raw_and_wake() {
 
     client.cancel().await.ok();
     task.abort();
+}
+
+/// SDV for MCP command tagging, echo stripping, bypass rules, and `commandTag` self-toggle.
+/// # Brief
+/// 1. Enable default `# [agent]` marker and verify `serial_exec` (text, single prompt-aware,
+///    batch, soft reboot, and `thenSend`) appends the marker while keeping `output` and
+///    `results[].command` free of marker leakage.
+/// 2. Verify custom marker `# [bot]` applies dynamically and bypasses apply to `raw`, `keys`,
+///    `wake`, bare `\r`, heredocs, and interactive `Password:` replies.
+/// 3. Verify `serial_exec(commandTag=false/true)` toggles tagging standalone and combined with
+///    commands, and `requestId` replay/conflict checks operate on the original request fields.
+#[tokio::test]
+async fn sdv_mcp_agent_command_tagging_echo_cleanup_and_toggle() {
+    let leases = Arc::new(ControlLeaseManager::new(None));
+    let state = Arc::new(MockComAndConsoleState::new(leases.clone()));
+    *state.command_marker.lock().expect("command_marker lock") = Some("# [agent]".into());
+    let (client, task) = connect_rw_agent(state.clone(), leases, "cred-tag", "tag-agent").await;
+    let lease = call_json(
+        &client,
+        "dut_control",
+        json!({ "dutId": "dut-a", "action": "acquire_lease", "sessionName": "tag-test" }),
+    )
+    .await
+    .expect("acquire lease");
+    let lease_id = lease["leaseId"]
+        .as_str()
+        .expect("leaseId string")
+        .to_owned();
+
+    // 1. serial_exec text appends marker before CR, while requestId replay/conflict checks original fields.
+    let w1 = call_json(
+        &client,
+        "serial_exec",
+        json!({
+            "dutId": "dut-a",
+            "text": "uname -a\r",
+            "timeoutMs": 200,
+            "leaseId": lease_id,
+            "requestId": "req-tag-1"
+        }),
+    )
+    .await
+    .expect("serial_exec tagged");
+    assert_eq!(w1["ok"], true, "{w1}");
+    assert!(w1.get("replayed").is_none(), "{w1}");
+    let w2 = call_json(
+        &client,
+        "serial_exec",
+        json!({
+            "dutId": "dut-a",
+            "text": "uname -a\r",
+            "timeoutMs": 200,
+            "leaseId": lease_id,
+            "requestId": "req-tag-1"
+        }),
+    )
+    .await
+    .expect("serial_exec replay");
+    assert_eq!(w2["replayed"], true, "{w2}");
+    let conflict = call_json(
+        &client,
+        "serial_exec",
+        json!({
+            "dutId": "dut-a",
+            "text": "uname -a\r",
+            "commandTag": false,
+            "timeoutMs": 200,
+            "leaseId": lease_id,
+            "requestId": "req-tag-1"
+        }),
+    )
+    .await
+    .expect_err("changing commandTag with same requestId must conflict");
+    assert!(
+        conflict.contains("REQUEST_ID_CONFLICT"),
+        "unexpected conflict error: {conflict}"
+    );
+    assert_eq!(
+        *state.tx_log.lock().expect("tx_log lock"),
+        vec!["uname -a # [agent]\r".to_owned()]
+    );
+
+    // 2. Prompt-aware single and batch serial_exec strip echoed tagged command cleanly.
+    state.tx_log.lock().expect("tx_log lock").clear();
+    state
+        .scripted
+        .lock()
+        .expect("scripted lock")
+        .push_back("id # [agent]\r\nuid=0(root)\r\nroot@rk3588:~# ".into());
+    let single = call_json(
+        &client,
+        "serial_exec",
+        json!({ "dutId": "dut-a", "text": "id", "waitForPrompt": true, "leaseId": lease_id }),
+    )
+    .await
+    .expect("single prompt exec");
+    assert_eq!(single["output"], "uid=0(root)", "{single}");
+    assert!(
+        !single["output"]
+            .as_str()
+            .expect("output string")
+            .contains("[agent]")
+    );
+    assert_eq!(
+        *state.tx_log.lock().expect("tx_log lock"),
+        vec!["id # [agent]".to_owned()]
+    );
+
+    state.tx_log.lock().expect("tx_log lock").clear();
+    state
+        .scripted
+        .lock()
+        .expect("scripted lock")
+        .push_back("echo ok # [agent]\r\nok\r\nroot@rk3588:~# ".into());
+    let batch = call_json(
+        &client,
+        "serial_exec",
+        json!({ "dutId": "dut-a", "commands": ["echo ok"], "leaseId": lease_id }),
+    )
+    .await
+    .expect("batch exec");
+    assert_eq!(batch["results"][0]["command"], "echo ok");
+    assert_eq!(batch["results"][0]["output"], "ok");
+    assert_eq!(
+        *state.tx_log.lock().expect("tx_log lock"),
+        vec!["echo ok # [agent]".to_owned()]
+    );
+
+    // 3. Soft reboot and thenSend tag commands; custom marker applies dynamically.
+    *state.command_marker.lock().expect("command_marker lock") = Some("# [bot]".into());
+    state.tx_log.lock().expect("tx_log lock").clear();
+    let soft = call_json(
+        &client,
+        "serial_exec",
+        json!({
+            "dutId": "dut-a",
+            "reboot": "soft",
+            "rebootCommand": "reboot\r",
+            "thenSend": "printenv\r",
+            "timeoutMs": 500,
+            "leaseId": lease_id
+        }),
+    )
+    .await
+    .expect("soft reboot + thenSend");
+    assert_eq!(soft["ok"], true, "{soft}");
+    assert_eq!(soft["rebootTriggered"], "soft", "{soft}");
+    assert_eq!(
+        *state.tx_log.lock().expect("tx_log lock"),
+        vec![
+            "reboot # [bot]\r".to_owned(),
+            "printenv # [bot]\r".to_owned()
+        ]
+    );
+
+    // 4. Bypasses: bare CR, heredoc, raw, keys, wake, and interactive Password: reply stay untagged.
+    state.tx_log.lock().expect("tx_log lock").clear();
+    state.raw_writes.lock().expect("raw_writes lock").clear();
+    let bare_cr = call_json(
+        &client,
+        "serial_exec",
+        json!({ "dutId": "dut-a", "text": "\r", "timeoutMs": 200, "leaseId": lease_id }),
+    )
+    .await
+    .expect("bare CR write");
+    assert_eq!(bare_cr["ok"], true, "{bare_cr}");
+    let heredoc = call_json(
+        &client,
+        "serial_exec",
+        json!({ "dutId": "dut-a", "text": "cat <<'EOF'\nhi\nEOF\n", "timeoutMs": 200, "leaseId": lease_id }),
+    )
+    .await
+    .expect("heredoc write");
+    assert_eq!(heredoc["ok"], true, "{heredoc}");
+    let raw = call_json(
+        &client,
+        "serial_exec",
+        json!({ "dutId": "dut-a", "text": "secret", "raw": true, "timeoutMs": 200, "leaseId": lease_id }),
+    )
+    .await
+    .expect("raw write");
+    assert_eq!(raw["ok"], true, "{raw}");
+    let keys_wake = call_json(
+        &client,
+        "serial_exec",
+        json!({ "dutId": "dut-a", "keys": ["ctrl+c"], "wake": true, "timeoutMs": 200, "leaseId": lease_id }),
+    )
+    .await
+    .expect("keys + wake");
+    assert_eq!(keys_wake["ok"], true, "{keys_wake}");
+    assert_eq!(keys_wake["keysSent"], 1, "{keys_wake}");
+    *state.on_poll_rx.lock().expect("on_poll_rx lock") = Some("Password: ".into());
+    let interactive = call_json(
+        &client,
+        "serial_exec",
+        json!({
+            "dutId": "dut-a",
+            "waitFor": "Password:",
+            "send": "s3cr3t\r",
+            "timeoutMs": 500,
+            "leaseId": lease_id
+        }),
+    )
+    .await
+    .expect("interactive password reply");
+    assert_eq!(interactive["ok"], true, "{interactive}");
+    assert_eq!(
+        *state.tx_log.lock().expect("tx_log lock"),
+        vec![
+            "\r".to_owned(),
+            "cat <<'EOF'\nhi\nEOF\n".to_owned(),
+            "s3cr3t\r".to_owned()
+        ]
+    );
+    assert_eq!(
+        *state.raw_writes.lock().expect("raw_writes lock"),
+        vec![b"secret".to_vec(), b"\r".to_vec(), vec![0x03]]
+    );
+
+    // 5. Agent self-toggle disables tagging standalone, then re-enables alongside a command.
+    let off = call_json(
+        &client,
+        "serial_exec",
+        json!({ "dutId": "dut-a", "commandTag": false, "leaseId": lease_id }),
+    )
+    .await
+    .expect("disable commandTag");
+    assert_eq!(off["commandTag"], false);
+    state.tx_log.lock().expect("tx_log lock").clear();
+    let untagged = call_json(
+        &client,
+        "serial_exec",
+        json!({ "dutId": "dut-a", "text": "uname -r\r", "timeoutMs": 200, "leaseId": lease_id }),
+    )
+    .await
+    .expect("untagged write");
+    assert_eq!(untagged["ok"], true, "{untagged}");
+    assert_eq!(
+        *state.tx_log.lock().expect("tx_log lock"),
+        vec!["uname -r\r".to_owned()]
+    );
+
+    let on = call_json(
+        &client,
+        "serial_exec",
+        json!({ "dutId": "dut-a", "commandTag": true, "text": "date\r", "timeoutMs": 200, "leaseId": lease_id }),
+    )
+    .await
+    .expect("re-enable commandTag");
+    assert_eq!(on["commandTag"], true);
+    assert_eq!(
+        *state.tx_log.lock().expect("tx_log lock"),
+        vec!["uname -r\r".to_owned(), "date # [bot]\r".to_owned()]
+    );
+
+    client.cancel().await.ok();
+    task.abort();
+}
+
+/// SDV for `McpServerCore::serial_write_tool` command tagging and untagged `requestId` replay.
+/// # Brief
+/// 1. Configure `# [agent]` marker and call `serial_write_tool` with `text: "dmesg\r"` and
+///    `requestId: "sw-tag-1"`; verify `queued`, `replayed: false`, and tagged wire output.
+/// 2. Replay the exact untagged `text` with the same `requestId`; verify `replayed: true` and
+///    no duplicate write.
+/// 3. Reuse `requestId` with different `text`; verify `REQUEST_ID_CONFLICT`.
+#[test]
+fn sdv_mcp_serial_write_tool_tags_and_replays_on_untagged_digest() {
+    use duthub_core::Principal;
+    use duthub_mcp::auth_http::CurrentPrincipal;
+    use duthub_mcp::server::McpServerCore;
+    use rmcp::handler::server::wrapper::{Json, Parameters};
+
+    let leases = Arc::new(ControlLeaseManager::new(None));
+    let state = Arc::new(MockComAndConsoleState::new(leases.clone()));
+    *state.command_marker.lock().expect("command_marker lock") = Some("# [agent]".into());
+    let token = duthub_core::agent_access::generate_token();
+    let access = build_rw_access(leases.clone(), "cred-sw", "sw-agent", &token);
+    let server = McpServerCore::new(state.clone(), Some(access));
+    let holder = LeaseHolder::Agent {
+        agent_name: "sw-agent".into(),
+        credential_id: "cred-sw".into(),
+    };
+    let grant = leases
+        .acquire_with_session("dut-a", &holder, "sw-tag", None)
+        .expect("acquire lease");
+    let principal = Principal::Agent {
+        credential_id: "cred-sw".into(),
+        agent_name: "sw-agent".into(),
+    };
+    let send = |text: &str| {
+        server.serial_write_tool(
+            Parameters(
+                serde_json::from_value(json!({
+                    "dutId": "dut-a",
+                    "text": text,
+                    "leaseId": grant.lease_id,
+                    "requestId": "sw-tag-1"
+                }))
+                .expect("serial_write args"),
+            ),
+            CurrentPrincipal(principal.clone()),
+        )
+    };
+
+    let Json(first) = send("dmesg\r").expect("first serial_write_tool");
+    assert_eq!(first["status"], "queued", "{first}");
+    assert_eq!(first["replayed"], false, "{first}");
+    assert_eq!(
+        *state.tx_log.lock().expect("tx_log lock"),
+        vec!["dmesg # [agent]\r".to_owned()]
+    );
+
+    let Json(replay) = send("dmesg\r").expect("replayed serial_write_tool");
+    assert_eq!(replay["replayed"], true, "{replay}");
+    assert_eq!(
+        *state.tx_log.lock().expect("tx_log lock"),
+        vec!["dmesg # [agent]\r".to_owned()]
+    );
+
+    let conflict = send("uptime\r")
+        .err()
+        .expect("changed text with same requestId must conflict");
+    assert_eq!(
+        conflict.data.expect("conflict data")["code"],
+        "REQUEST_ID_CONFLICT"
+    );
 }

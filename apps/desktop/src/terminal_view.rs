@@ -22,7 +22,8 @@ use gpui_kit::{
 use smallvec::SmallVec;
 
 use crate::highlight::{
-    CompiledRule, RowMatches, SearchStyle, row_segments_with_selection, search_row, terminal_search,
+    CompiledRule, RowMatches, SearchStyle, logical_row_segments_with_selection,
+    row_segments_with_selection, search_row, terminal_search,
 };
 use crate::terminal_selection::TerminalSelection;
 use crate::theme::{self, Palette, ThemeMode};
@@ -31,6 +32,7 @@ pub const DEFAULT_TERMINAL_FONT_SIZE: f32 = 12.5;
 pub const COPY_FLASH_DURATION: Duration = Duration::from_millis(260);
 const MAX_CHUNKS: usize = 2_000;
 const HISTORY_OVERLAP: usize = 128;
+const MAX_WRAPPED_LOGICAL_ROWS: usize = 64;
 
 /// Resolved selection foreground/background colors applied in terminal rendering and preview.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -588,6 +590,67 @@ impl TerminalBuffer {
         }
     }
 
+    /// Reconstruct the unwrapped logical line containing the snapshot row at `item_idx`.
+    ///
+    /// Returns `None` on the fast path when neither the row nor its predecessor wraps,
+    /// avoiding allocations for standalone physical rows.
+    #[must_use]
+    pub fn snapshot_logical_line_for_item(
+        &self,
+        item_idx: usize,
+    ) -> Option<(String, std::ops::Range<usize>)> {
+        let tail_chunks = self.disconnect_prefix_len();
+        let row_idx = item_idx.checked_sub(tail_chunks)?;
+        let total = self.displayed_rows_len();
+        let row = self.displayed_row(row_idx)?;
+        let prev_wrapped = row_idx
+            .checked_sub(1)
+            .and_then(|i| self.displayed_row(i))
+            .is_some_and(|r| r.wrapped);
+        if !row.wrapped && !prev_wrapped {
+            return None;
+        }
+
+        let mut start = row_idx;
+        while start > 0 && row_idx - start < MAX_WRAPPED_LOGICAL_ROWS - 1 {
+            let Some(prev) = self.displayed_row(start - 1) else {
+                break;
+            };
+            if !prev.wrapped {
+                break;
+            }
+            start -= 1;
+        }
+
+        let mut end = row_idx;
+        while end + 1 < total && end - start + 1 < MAX_WRAPPED_LOGICAL_ROWS {
+            let Some(cur) = self.displayed_row(end) else {
+                break;
+            };
+            if !cur.wrapped {
+                break;
+            }
+            end += 1;
+        }
+
+        let mut logical = String::new();
+        let mut row_start_char = 0usize;
+        let mut row_end_char = 0usize;
+        for i in start..=end {
+            let Some(r) = self.displayed_row(i) else {
+                break;
+            };
+            if i == row_idx {
+                row_start_char = logical.chars().count();
+            }
+            logical.push_str(&r.text);
+            if i == row_idx {
+                row_end_char = logical.chars().count();
+            }
+        }
+        Some((logical, row_start_char..row_end_char))
+    }
+
     /// Plain text copy of all currently visible terminal rows or chunks.
     #[must_use]
     pub fn plain_text(&self) -> String {
@@ -1083,6 +1146,7 @@ fn render_selected_segment(
 pub fn render_snapshot_row_item(
     row_idx: usize,
     row: &ScreenRow,
+    logical_line: Option<(&str, std::ops::Range<usize>)>,
     cursor_char: Option<u32>,
     rules: &[CompiledRule],
     selection: Option<(usize, usize)>,
@@ -1105,7 +1169,19 @@ pub fn render_snapshot_row_item(
     if let Some(bg) = row.bg {
         el = el.bg(theme::rgba_hex(bg));
     }
-    let segments = row_segments_with_selection(&row.text, rules, cursor_char, selection, search);
+    let segments = if let Some((logical_text, row_char_range)) = logical_line {
+        logical_row_segments_with_selection(
+            logical_text,
+            &row.text,
+            row_char_range,
+            rules,
+            cursor_char,
+            selection,
+            search,
+        )
+    } else {
+        row_segments_with_selection(&row.text, rules, cursor_char, selection, search)
+    };
     if segments.is_empty() {
         return el.child(" ").into_any_element();
     }
@@ -1339,6 +1415,7 @@ pub fn render_snapshot_rows(
             render_snapshot_row_item(
                 row_idx,
                 row,
+                None,
                 cursor_char,
                 rules,
                 None,
@@ -1418,6 +1495,7 @@ mod tests {
                 text: format!("{i}"),
                 fg: None,
                 bg: None,
+                wrapped: false,
             })
             .collect()
     }

@@ -49,9 +49,10 @@ Returns `{ count, ports: [{ portName, kind, status, description?, manufacturer?,
 | `timeoutMs` | `number` | Overall wait budget (`200..=30000` ms, default `5000`). |
 | `markLabel` | `string` | Writes `[mark] <label>` log boundary (can be called alone with `read` permission). |
 | `requestId` | `string` | Idempotency key (`1..=128` printable ASCII chars). |
+| `commandTag` | `boolean` | Turn the per-DUT Agent command marker (default on, `# [agent]` shell comment appended by duthub for highlighting; skipped for `raw`, `keys`, `wake`, multi-line/heredoc, and interactive sub-prompt replies) off or on; persists per DUT. Can be sent alone or with a command. In prompt-aware mode, the echoed marker is stripped from `output`. |
 | `leaseId` / `sessionName` / `waitMs` / `notifyOnBlocked` | lease controls | Reuse an acquired lease or wait in FIFO queue (`waitMs` default `5000`, max `60000`). |
 
-Response diagnostics: `rebootTriggered` (`"soft" | "reset" | "powerCycle" | "download"`), `matchedBy` (`"expect" | "expectRegex" | "settled" | "immediate" | "timeout"`), `bytesObserved` (device bytes only), `stalled`, `keysSent` (when `keys` used), `keysRepeated` (when keys were repeated), `screenTail` (last 30 rendered lines whenever `matchedBy == "timeout"` or `stalled == true`), plus `output` and `lastSeq`.
+Response diagnostics: `rebootTriggered` (`"soft" | "reset" | "powerCycle" | "download"`), `matchedBy` (`"prompt" | "subPrompt" | "expect" | "expectRegex" | "settled" | "immediate" | "timeout"`), `bytesObserved` (device bytes only), `stalled`, `keysSent` (when `keys` used), `keysRepeated` (when keys were repeated), `screenTail` (last 30 rendered lines whenever `matchedBy == "timeout"` or `stalled == true`), `commandTag` (when toggled), plus `output` and `lastSeq`.
 
 ### `log_export` (Read-Only, Plan-Allowed)
 | Field | Type | Notes |

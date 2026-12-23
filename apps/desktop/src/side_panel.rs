@@ -1254,6 +1254,7 @@ impl Workbench {
                 term = term.child(render_snapshot_row_item(
                     vis_idx,
                     row,
+                    None,
                     cursor_char,
                     &self.compiled_highlight_rules,
                     effective_range,
@@ -1996,6 +1997,7 @@ mod tests {
                 reference_log: None,
                 reference_similarity: None,
                 split_logs: false,
+                highlight_agent_commands: true,
             },
             adb: AdbConfig::default(),
             relay: RelayConfig::Disabled,

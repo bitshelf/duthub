@@ -137,45 +137,17 @@ pub fn row_segments(text: &str, rules: &[CompiledRule], cursor_char: Option<u32>
     row_segments_with_selection(text, rules, cursor_char, None, RowMatches::default())
 }
 
-/// Splits a row into styled segments with an optional character-offset selection
-/// range `(start, end)`.
-#[must_use]
-pub fn row_segments_with_selection(
+fn collect_highlight_colors<'a>(
     text: &str,
-    rules: &[CompiledRule],
-    cursor_char: Option<u32>,
-    selection: Option<(usize, usize)>,
-    search: RowMatches,
-) -> Vec<Segment> {
-    let mut hits = search.hits.iter().enumerate().peekable();
-    // Fast path: plain text with no highlight rules, cursor, or selection.
-    if rules.is_empty() && cursor_char.is_none() && selection.is_none() && hits.peek().is_none() {
-        if text.is_empty() {
-            return Vec::new();
-        }
-        return vec![Segment {
-            text: text.to_owned(),
-            color: None,
-            is_cursor: false,
-            selected: false,
-            search_match: None,
-        }];
-    }
-
-    // Build a byte-offset -> char-index lookup once so regex matches map in O(log N)
-    // instead of rescanning from byte 0 on every match.
-    let mut char_byte_offsets: Vec<usize> = Vec::with_capacity(text.len());
-    let mut chars: Vec<char> = Vec::with_capacity(text.len());
-    for (byte_idx, ch) in text.char_indices() {
-        char_byte_offsets.push(byte_idx);
-        chars.push(ch);
-    }
-    let len = chars.len();
+    byte_offsets: &[usize],
+    len: usize,
+    rules: &'a [CompiledRule],
+) -> Vec<Option<&'a str>> {
     let byte_to_char = |byte_pos: usize| -> usize {
         if byte_pos >= text.len() {
             len
         } else {
-            char_byte_offsets.binary_search(&byte_pos).unwrap_or(len)
+            byte_offsets.binary_search(&byte_pos).unwrap_or(len)
         }
     };
 
@@ -202,30 +174,28 @@ pub fn row_segments_with_selection(
             add_match(hit);
         }
     }
-    if ranges.is_empty() && cursor_char.is_none() && selection.is_none() && hits.peek().is_none() {
-        if text.is_empty() {
-            return Vec::new();
-        }
-        return vec![Segment {
-            text: text.to_owned(),
-            color: None,
-            is_cursor: false,
-            selected: false,
-            search_match: None,
-        }];
-    }
-    ranges.sort_by_key(|(start, _, _)| *start);
-
-    // 2) Assign per-character foreground colors (cursor overrides highlight).
     let mut colors: Vec<Option<&str>> = vec![None; len];
-    for (start, end, color) in &ranges {
-        for cell in colors.iter_mut().take(*end).skip(*start) {
+    for (start, end, color) in ranges {
+        for cell in colors.iter_mut().take(end).skip(start) {
             *cell = Some(color);
         }
     }
+    colors
+}
+
+fn build_segments(
+    chars: Vec<char>,
+    char_byte_offsets: &[usize],
+    colors: &[Option<&str>],
+    cursor_char: Option<u32>,
+    selection: Option<(usize, usize)>,
+    search: RowMatches<'_>,
+) -> Vec<Segment> {
+    let len = chars.len();
+    let mut hits = search.hits.iter().enumerate().peekable();
     let cursor_idx = cursor_char.map(|cc| (cc as usize).min(len));
 
-    // 3) Merge adjacent characters with matching style; append virtual cursor
+    // Merge adjacent characters with matching style; append virtual cursor
     // space when cursor lies at or past the trimmed line end.
     let mut segments: Vec<Segment> = Vec::new();
     for (idx, ch) in chars.into_iter().enumerate() {
@@ -245,7 +215,11 @@ pub fn row_segments_with_selection(
                     SearchStyle::Ordinary
                 }
             });
-        let color = if is_cursor { None } else { colors[idx] };
+        let color = if is_cursor {
+            None
+        } else {
+            colors.get(idx).copied().flatten()
+        };
         if let Some(last) = segments.last_mut()
             && !is_cursor
             && !last.is_cursor
@@ -274,6 +248,124 @@ pub fn row_segments_with_selection(
         });
     }
     segments
+}
+
+/// Splits a row into styled segments with an optional character-offset selection
+/// range `(start, end)`.
+#[must_use]
+pub fn row_segments_with_selection(
+    text: &str,
+    rules: &[CompiledRule],
+    cursor_char: Option<u32>,
+    selection: Option<(usize, usize)>,
+    search: RowMatches,
+) -> Vec<Segment> {
+    // Fast path: plain text with no highlight rules, cursor, selection, or search hits.
+    if rules.is_empty() && cursor_char.is_none() && selection.is_none() && search.hits.is_empty() {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        return vec![Segment {
+            text: text.to_owned(),
+            color: None,
+            is_cursor: false,
+            selected: false,
+            search_match: None,
+        }];
+    }
+
+    let mut char_byte_offsets: Vec<usize> = Vec::with_capacity(text.len());
+    let mut chars: Vec<char> = Vec::with_capacity(text.len());
+    for (byte_idx, ch) in text.char_indices() {
+        char_byte_offsets.push(byte_idx);
+        chars.push(ch);
+    }
+    let len = chars.len();
+    let colors = collect_highlight_colors(text, &char_byte_offsets, len, rules);
+    if colors.iter().all(Option::is_none)
+        && cursor_char.is_none()
+        && selection.is_none()
+        && search.hits.is_empty()
+    {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        return vec![Segment {
+            text: text.to_owned(),
+            color: None,
+            is_cursor: false,
+            selected: false,
+            search_match: None,
+        }];
+    }
+    build_segments(
+        chars,
+        &char_byte_offsets,
+        &colors,
+        cursor_char,
+        selection,
+        search,
+    )
+}
+
+/// Splits a physical row into styled segments using highlight rules evaluated against
+/// its unwrapped `logical_text`, slicing `row_char_range` for foreground colors while
+/// keeping cursor, selection, and search coordinates row-local.
+#[must_use]
+pub fn logical_row_segments_with_selection(
+    logical_text: &str,
+    row_text: &str,
+    row_char_range: Range<usize>,
+    rules: &[CompiledRule],
+    cursor_char: Option<u32>,
+    selection: Option<(usize, usize)>,
+    search: RowMatches,
+) -> Vec<Segment> {
+    if rules.is_empty() {
+        return row_segments_with_selection(row_text, rules, cursor_char, selection, search);
+    }
+    let mut logical_offsets: Vec<usize> = Vec::with_capacity(logical_text.len());
+    for (byte_idx, _) in logical_text.char_indices() {
+        logical_offsets.push(byte_idx);
+    }
+    let logical_colors =
+        collect_highlight_colors(logical_text, &logical_offsets, logical_offsets.len(), rules);
+    let Some(row_colors) = logical_colors.get(row_char_range) else {
+        return row_segments_with_selection(row_text, rules, cursor_char, selection, search);
+    };
+    if row_colors.iter().all(Option::is_none)
+        && cursor_char.is_none()
+        && selection.is_none()
+        && search.hits.is_empty()
+    {
+        if row_text.is_empty() {
+            return Vec::new();
+        }
+        return vec![Segment {
+            text: row_text.to_owned(),
+            color: None,
+            is_cursor: false,
+            selected: false,
+            search_match: None,
+        }];
+    }
+    let mut row_byte_offsets: Vec<usize> = Vec::with_capacity(row_text.len());
+    let mut row_chars: Vec<char> = Vec::with_capacity(row_text.len());
+    for (byte_idx, ch) in row_text.char_indices() {
+        row_byte_offsets.push(byte_idx);
+        row_chars.push(ch);
+    }
+    if row_colors.len() != row_chars.len() {
+        return row_segments_with_selection(row_text, rules, cursor_char, selection, search);
+    }
+    build_segments(
+        row_chars,
+        &row_byte_offsets,
+        row_colors,
+        cursor_char,
+        selection,
+        search,
+    )
 }
 
 #[cfg(test)]
@@ -946,5 +1038,197 @@ mod tests {
                 (" ls", None, false),
             ]
         );
+    }
+
+    /// UT for built-in Agent command highlighting across Linux, Android, U-Boot, and custom markers.
+    /// # Brief
+    /// 1. Verify default rules color Linux `user@host`, Android `status|host`, and path without
+    ///    blocking the amber Agent command segment.
+    /// 2. Verify U-Boot, standalone lines, internal `#`, and custom markers ending in `#`
+    ///    highlight in amber while human commands stay uncolored.
+    /// 3. Verify a 20,000-character non-matching line completes quickly with no backtracking stall.
+    #[test]
+    fn ut_agent_command_highlight_preserves_prompts_and_ignores_human_lines() {
+        let compiled = compile_prompt_rules(&duthub_core::model::default_highlight_rules());
+
+        let linux = row_segments("root@rk3576:/data# dmesg | tail # [agent]", &compiled, None);
+        assert_eq!(
+            cells(&linux),
+            vec![
+                ("root@rk3576", Some("#7ec699"), false),
+                (":/data", Some("#56a8f5"), false),
+                ("# ", None, false),
+                ("dmesg | tail # [agent]", Some("#edbe7a"), false),
+            ]
+        );
+
+        let android = row_segments("130|console:/ $ logcat -d # [agent]", &compiled, None);
+        assert_eq!(
+            cells(&android),
+            vec![
+                ("130|console", Some("#7ec699"), false),
+                (":/", Some("#56a8f5"), false),
+                (" $ ", None, false),
+                ("logcat -d # [agent]", Some("#edbe7a"), false),
+            ]
+        );
+
+        let uboot = row_segments("=> printenv # [agent]", &compiled, None);
+        assert_eq!(
+            cells(&uboot),
+            vec![
+                ("=> ", None, false),
+                ("printenv # [agent]", Some("#edbe7a"), false),
+            ]
+        );
+
+        let busybox = row_segments("/ # ls -la # [agent]", &compiled, None);
+        assert_eq!(
+            cells(&busybox),
+            vec![
+                ("/ # ", None, false),
+                ("ls -la # [agent]", Some("#edbe7a"), false),
+            ]
+        );
+
+        let overwritten = row_segments(
+            "root@rk3576:/data# cat /proc/cmdline # [agent]old_tail",
+            &compiled,
+            None,
+        );
+        assert_eq!(
+            cells(&overwritten),
+            vec![
+                ("root@rk3576", Some("#7ec699"), false),
+                (":/data", Some("#56a8f5"), false),
+                ("# ", None, false),
+                (
+                    "cat /proc/cmdline # [agent]old_tail",
+                    Some("#edbe7a"),
+                    false
+                ),
+            ]
+        );
+
+        let standalone = row_segments("ls # foo # [agent]", &compiled, None);
+        assert_eq!(
+            cells(&standalone),
+            vec![("ls # foo # [agent]", Some("#edbe7a"), false)]
+        );
+
+        // Human commands, ordinary comments, and JSON/quoted marker literals must remain uncolored.
+        for human in [
+            "root@rk3576:/data# dmesg | tail",
+            "root@rk3576:/data# ls # human note",
+            "=> printenv bootargs",
+            r##"{"marker": "# [agent]"}"##,
+            r"root@rk3576:/data# echo '# [agent]'",
+        ] {
+            let segs = row_segments(human, &compiled, None);
+            assert!(
+                segs.iter().all(|s| s.color.as_deref() != Some("#edbe7a")),
+                "human command must not be highlighted as agent: {human:?} -> {:?}",
+                cells(&segs)
+            );
+        }
+
+        // Custom marker ending with `#` must stay amber rather than being claimed by SUFFIX_PATTERN.
+        let custom_rules = compile_prompt_rules(
+            &duthub_core::model::default_highlight_rules_for_marker("# [bot]#"),
+        );
+        let custom_segs = row_segments("root@rk3576:/data# id # [bot]#", &custom_rules, None);
+        assert_eq!(
+            cells(&custom_segs),
+            vec![
+                ("root@rk3576", Some("#7ec699"), false),
+                (":/data", Some("#56a8f5"), false),
+                ("# ", None, false),
+                ("id # [bot]#", Some("#edbe7a"), false),
+            ]
+        );
+
+        let long_line = format!("root@rk3576:/data# {}", "a ".repeat(10_000));
+        let start = std::time::Instant::now();
+        let long_segs = row_segments(&long_line, &compiled, None);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "20k spaced non-matching line took {:?}",
+            start.elapsed()
+        );
+        assert!(
+            long_segs
+                .iter()
+                .all(|s| s.color.as_deref() != Some("#edbe7a"))
+        );
+    }
+
+    /// UT for logical-line highlighting across soft-wrapped rows and split markers.
+    /// # Brief
+    /// 1. Concatenate a 3-row soft-wrapped Agent command whose marker splits across rows 1 and 2.
+    /// 2. Verify prompt coloring stays on row 0 and all three rows highlight the command in amber.
+    /// 3. Verify out-of-range slicing safely falls back to physical-row highlighting.
+    #[test]
+    fn ut_logical_row_segments_highlights_wrapped_and_split_agent_commands() {
+        let compiled = compile_prompt_rules(&duthub_core::model::default_highlight_rules());
+        let r0 = "root@rk3576:/data# for c in 0 1 2; do ";
+        let r1 = "cat /sys/devices/system/cpu/cpu$c/cpufreq # [ag";
+        let r2 = "ent]";
+        let logical = format!("{r0}{r1}{r2}");
+        let l0 = r0.chars().count();
+        let l1 = r1.chars().count();
+        let l2 = r2.chars().count();
+
+        let seg0 = logical_row_segments_with_selection(
+            &logical,
+            r0,
+            0..l0,
+            &compiled,
+            None,
+            None,
+            RowMatches::default(),
+        );
+        assert_eq!(
+            cells(&seg0),
+            vec![
+                ("root@rk3576", Some("#7ec699"), false),
+                (":/data", Some("#56a8f5"), false),
+                ("# ", None, false),
+                ("for c in 0 1 2; do ", Some("#edbe7a"), false),
+            ]
+        );
+
+        let seg1 = logical_row_segments_with_selection(
+            &logical,
+            r1,
+            l0..l0 + l1,
+            &compiled,
+            None,
+            None,
+            RowMatches::default(),
+        );
+        assert_eq!(cells(&seg1), vec![(r1, Some("#edbe7a"), false)]);
+
+        let seg2 = logical_row_segments_with_selection(
+            &logical,
+            r2,
+            l0 + l1..l0 + l1 + l2,
+            &compiled,
+            None,
+            None,
+            RowMatches::default(),
+        );
+        assert_eq!(cells(&seg2), vec![(r2, Some("#edbe7a"), false)]);
+
+        // Out-of-range slice falls back safely without panicking.
+        let fallback = logical_row_segments_with_selection(
+            "short",
+            "short",
+            10..20,
+            &compiled,
+            None,
+            None,
+            RowMatches::default(),
+        );
+        assert_eq!(cells(&fallback), vec![("short", None, false)]);
     }
 }

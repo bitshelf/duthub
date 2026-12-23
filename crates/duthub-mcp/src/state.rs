@@ -455,6 +455,17 @@ pub trait McpState: Send + Sync + 'static {
         self.serial_write(dut_id, text, writer)
     }
 
+    /// Return the shell-comment marker MCP should append to single-line Agent commands
+    /// for `dut_id`, or `None` when command tagging is disabled for that DUT.
+    fn agent_command_marker(&self, _dut_id: &str) -> Option<String> {
+        None
+    }
+
+    /// Persist the per-DUT Agent command tagging switch (`highlightAgentCommands`).
+    fn set_highlight_agent_commands(&self, _dut_id: &str, _enabled: bool) -> Result<bool, String> {
+        Err("commandTag toggle is unavailable on this state source".into())
+    }
+
     fn adb_list(&self) -> Vec<AdbDeviceDto>;
     fn discover_adb_devices(&self) -> Result<Vec<AdbDeviceDto>, String> {
         Ok(self.adb_list())

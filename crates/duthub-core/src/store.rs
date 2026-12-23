@@ -326,12 +326,56 @@ pub fn load_settings(dir: &Path) -> DeviceResult<SettingsFile> {
 /// entries are ordinary rules: the user can disable, edit or delete them.
 fn seed_default_highlight_rules(settings: &mut SettingsFile) {
     if settings.serial.highlight_rules.is_empty() {
-        settings.serial.highlight_rules = crate::model::default_highlight_rules();
+        settings.serial.highlight_rules = settings.serial.default_highlight_rules();
     } else {
         use crate::model::PromptRule;
         for rule in &mut settings.serial.highlight_rules {
-            if rule.regex == PromptRule::OLD_ANDROID_HOST_PATTERN {
-                rule.regex = PromptRule::ANDROID_HOST_PATTERN.into();
+            match rule.regex.as_str() {
+                PromptRule::OLD_USER_HOST_PATTERN => {
+                    rule.regex = PromptRule::USER_HOST_PATTERN.into();
+                }
+                PromptRule::OLD_ANDROID_HOST_PATTERN | PromptRule::OLD_ANDROID_HOST_PATTERN_V2 => {
+                    rule.regex = PromptRule::ANDROID_HOST_PATTERN.into();
+                }
+                PromptRule::OLD_PATH_PATTERN => {
+                    rule.regex = PromptRule::PATH_PATTERN.into();
+                }
+                _ => {
+                    if let Some(upgraded) =
+                        PromptRule::upgrade_legacy_agent_command_pattern(&rule.regex)
+                    {
+                        rule.regex = upgraded;
+                    }
+                }
+            }
+        }
+        // Upgrade untouched legacy built-in rule sets to include the Agent command rule
+        // right before the suffix rule unless the operator explicitly dismissed it.
+        if !settings.serial.agent_rule_dismissed {
+            let has_agent_rule = settings
+                .serial
+                .highlight_rules
+                .iter()
+                .any(|rule| PromptRule::is_builtin_agent_command_pattern(&rule.regex));
+            let has_user_host = settings
+                .serial
+                .highlight_rules
+                .iter()
+                .any(|rule| rule.regex == PromptRule::USER_HOST_PATTERN);
+            let suffix_pos = settings
+                .serial
+                .highlight_rules
+                .iter()
+                .position(|rule| rule.regex == PromptRule::SUFFIX_PATTERN);
+            if !has_agent_rule
+                && has_user_host
+                && let Some(pos) = suffix_pos
+            {
+                let marker = settings.serial.effective_agent_command_marker().to_owned();
+                settings
+                    .serial
+                    .highlight_rules
+                    .insert(pos, PromptRule::default_agent_command_rule_for(&marker));
             }
         }
     }
@@ -735,6 +779,7 @@ mod tests {
                 reference_log: None,
                 reference_similarity: None,
                 split_logs: false,
+                highlight_agent_commands: true,
             },
             adb: crate::model::AdbConfig::default(),
             relay: crate::model::RelayConfig::Disabled,
@@ -780,6 +825,7 @@ mod tests {
                 reference_log: None,
                 reference_similarity: None,
                 split_logs: false,
+                highlight_agent_commands: true,
             },
             adb: crate::model::AdbConfig::default(),
             relay: crate::model::RelayConfig::Disabled,
@@ -1130,6 +1176,177 @@ mod tests {
         assert_eq!(
             loaded.serial.highlight_rules,
             settings.serial.highlight_rules
+        );
+    }
+
+    /// UT for upgrading legacy 4-rule settings and respecting `agent_rule_dismissed`.
+    /// # Brief
+    /// 1. Seed a legacy 4-rule built-in list without the Agent rule and reload.
+    /// 2. Verify the Agent rule is inserted directly before `SUFFIX_PATTERN`.
+    /// 3. Set `agent_rule_dismissed = true`, remove the Agent rule, and verify reload omits it.
+    #[test]
+    fn ut_load_settings_upgrades_legacy_builtin_rules_and_respects_dismissal() {
+        use crate::model::PromptRule;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = default_settings();
+        settings
+            .serial
+            .highlight_rules
+            .retain(|rule| !PromptRule::is_builtin_agent_command_pattern(&rule.regex));
+        assert_eq!(settings.serial.highlight_rules.len(), 4);
+        save_settings_atomic(dir.path(), &settings).unwrap();
+
+        let upgraded = load_settings(dir.path()).unwrap();
+        assert_eq!(upgraded.serial.highlight_rules.len(), 5);
+        assert_eq!(
+            upgraded.serial.highlight_rules[3].regex,
+            PromptRule::AGENT_COMMAND_PATTERN
+        );
+        assert_eq!(
+            upgraded.serial.highlight_rules[4].regex,
+            PromptRule::SUFFIX_PATTERN
+        );
+
+        let mut dismissed = settings;
+        dismissed.serial.agent_rule_dismissed = true;
+        save_settings_atomic(dir.path(), &dismissed).unwrap();
+        let reloaded = load_settings(dir.path()).unwrap();
+        assert_eq!(reloaded.serial.highlight_rules.len(), 4);
+        assert!(
+            reloaded
+                .serial
+                .highlight_rules
+                .iter()
+                .all(|rule| !PromptRule::is_builtin_agent_command_pattern(&rule.regex))
+        );
+    }
+
+    /// UT for migrating legacy unanchored prompt rules and v1 Agent rules on load.
+    /// # Brief
+    /// 1. Load a 4-rule legacy unanchored rule set and verify all three prompt rules migrate and
+    ///    the v2 Agent command rule is inserted before `SUFFIX_PATTERN`.
+    /// 2. Load a 5-rule live-style config (legacy unanchored prompts + v1 Agent rule with custom
+    ///    color/enabled/description) and verify patterns upgrade in-place while preserving preferences.
+    #[test]
+    fn ut_load_settings_migrates_legacy_unanchored_rules_and_v1_agent_pattern() {
+        use crate::model::PromptRule;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut legacy_four = default_settings();
+        legacy_four.serial.highlight_rules = vec![
+            PromptRule {
+                regex: PromptRule::OLD_USER_HOST_PATTERN.into(),
+                description: None,
+                color: "#7ec699".into(),
+                enabled: true,
+            },
+            PromptRule {
+                regex: PromptRule::OLD_ANDROID_HOST_PATTERN_V2.into(),
+                description: None,
+                color: "#7ec699".into(),
+                enabled: true,
+            },
+            PromptRule {
+                regex: PromptRule::OLD_PATH_PATTERN.into(),
+                description: None,
+                color: "#56a8f5".into(),
+                enabled: true,
+            },
+            PromptRule {
+                regex: PromptRule::SUFFIX_PATTERN.into(),
+                description: None,
+                color: "#c8ccd4".into(),
+                enabled: true,
+            },
+        ];
+        save_settings_atomic(dir.path(), &legacy_four).unwrap();
+        let migrated_four = load_settings(dir.path()).unwrap();
+        assert_eq!(
+            migrated_four.serial.highlight_rules,
+            crate::model::default_highlight_rules()
+        );
+
+        let v1_agent = concat!(
+            r"^(?:",
+            r"(?:\([^)\s]+\)[ \t]+)?\[?[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+(?::[~/][^\s\]$#]*\]?[ \t]*|:[^\s\]$#]+\]?|[ \t]+[^\s\]$#]+\][ \t]*|\]?)[$#][ \t]+",
+            r"|(?:[0-9]+\|)?[A-Za-z0-9_.-]+:(?:~[^\s$#]*|/(?:[^/\s$#][^\s$#]*)?)[ \t]*[$#][ \t]+",
+            r"|[A-Za-z0-9_.-]+[$#][ \t]+",
+            r"|[$#][ \t]+",
+            r"|=>[ \t]+",
+            r")?(?P<highlight>[^\r\n]*?[ \t]# \[agent\](?:\\[rn])*[ \t]*)$"
+        );
+        let mut live_five = default_settings();
+        live_five.serial.highlight_rules = vec![
+            PromptRule {
+                regex: PromptRule::OLD_USER_HOST_PATTERN.into(),
+                description: Some("User".into()),
+                color: "#11aa22".into(),
+                enabled: false,
+            },
+            PromptRule {
+                regex: PromptRule::OLD_ANDROID_HOST_PATTERN_V2.into(),
+                description: Some("Android".into()),
+                color: "#22bb33".into(),
+                enabled: true,
+            },
+            PromptRule {
+                regex: PromptRule::OLD_PATH_PATTERN.into(),
+                description: Some("Path".into()),
+                color: "#33cc44".into(),
+                enabled: true,
+            },
+            PromptRule {
+                regex: v1_agent.into(),
+                description: Some("Agent".into()),
+                color: "#abcdef".into(),
+                enabled: true,
+            },
+            PromptRule {
+                regex: PromptRule::SUFFIX_PATTERN.into(),
+                description: Some("Suffix".into()),
+                color: "#c8ccd4".into(),
+                enabled: true,
+            },
+        ];
+        save_settings_atomic(dir.path(), &live_five).unwrap();
+        let migrated_five = load_settings(dir.path()).unwrap();
+        assert_eq!(migrated_five.serial.highlight_rules.len(), 5);
+        assert_eq!(
+            migrated_five.serial.highlight_rules[0].regex,
+            PromptRule::USER_HOST_PATTERN
+        );
+        assert_eq!(
+            migrated_five.serial.highlight_rules[0]
+                .description
+                .as_deref(),
+            Some("User")
+        );
+        assert_eq!(migrated_five.serial.highlight_rules[0].color, "#11aa22");
+        assert!(!migrated_five.serial.highlight_rules[0].enabled);
+        assert_eq!(
+            migrated_five.serial.highlight_rules[1].regex,
+            PromptRule::ANDROID_HOST_PATTERN
+        );
+        assert_eq!(
+            migrated_five.serial.highlight_rules[2].regex,
+            PromptRule::PATH_PATTERN
+        );
+        assert_eq!(
+            migrated_five.serial.highlight_rules[3].regex,
+            PromptRule::AGENT_COMMAND_PATTERN
+        );
+        assert_eq!(
+            migrated_five.serial.highlight_rules[3]
+                .description
+                .as_deref(),
+            Some("Agent")
+        );
+        assert_eq!(migrated_five.serial.highlight_rules[3].color, "#abcdef");
+        assert!(migrated_five.serial.highlight_rules[3].enabled);
+        assert_eq!(
+            migrated_five.serial.highlight_rules[4].regex,
+            PromptRule::SUFFIX_PATTERN
         );
     }
 }
