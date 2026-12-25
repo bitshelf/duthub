@@ -23,6 +23,11 @@ pub const BUNDLED_LICENSES: &[BundledLicense] = &[
         text: include_str!("../../../assets/fonts/cascadia-mono/OFL.txt"),
     },
     BundledLicense {
+        component: "Symbols Nerd Font",
+        license: "MIT / SIL OFL 1.1 / Apache-2.0 / CC BY 4.0",
+        text: include_str!("../../../assets/fonts/nerd-fonts/LICENSE.txt"),
+    },
+    BundledLicense {
         component: "Lucide icons",
         license: "ISC / MIT",
         text: include_str!("../../../assets/licenses/lucide.txt"),
@@ -57,5 +62,14 @@ mod tests {
             .find(|entry| entry.component == "Cascadia Mono")
             .map(|entry| entry.text);
         assert!(ofl.is_some_and(|text| text.contains("Reserved Font Name")));
+        let nerd = BUNDLED_LICENSES
+            .iter()
+            .find(|entry| entry.component == "Symbols Nerd Font")
+            .map(|entry| entry.text);
+        assert!(
+            nerd.is_some_and(|text| {
+                text.contains("Ryan L McIntyre") && text.contains("Codicons")
+            })
+        );
     }
 }

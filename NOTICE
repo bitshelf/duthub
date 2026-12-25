@@ -61,6 +61,29 @@ copy of the executable carries the copyright notice and license together with
 the font. The binary hashes and the download provenance are recorded in
 `assets/fonts/cascadia-mono/README.md`.
 
+Third-party font: Symbols Nerd Font (bundled)
+---------------------------------------------
+
+duthub bundles the unmodified `SymbolsNerdFont-Regular.ttf` font from the Nerd
+Fonts `NerdFontsSymbolsOnly` release and registers it with GPUI at startup as
+the built-in icon fallback for terminal rows alongside `Cascadia Mono`.
+
+  Files:     assets/fonts/nerd-fonts/SymbolsNerdFont-Regular.ttf
+             assets/fonts/nerd-fonts/LICENSE.txt
+  Source:    https://github.com/ryanoasis/nerd-fonts
+  Release:   v3.4.0 (NerdFontsSymbolsOnly)
+  License:   MIT (Nerd Fonts); aggregated glyph sets under MIT (Powerline,
+             Powerline Extra, Octicons, Devicons, Seti-UI, IEC Power Symbols),
+             SIL OFL 1.1 (Font Awesome font, Font Logos, Pomicons, Weather
+             Icons), Apache-2.0 (Material Design Icons), and CC BY 4.0
+             (Microsoft VS Code Codicons)
+  Copyright: Copyright (c) 2014 Ryan L McIntyre and upstream icon set authors
+
+The font file is not modified. The complete MIT notice and aggregated upstream
+attributions are embedded in `duthub.exe` (`apps/desktop/src/licenses.rs`) and
+viewable under Settings > About > Third-party licenses. The SHA-256 hash and
+provenance are recorded in `assets/fonts/nerd-fonts/README.md`.
+
 Third-party icons: Lucide (bundled)
 -----------------------------------
 

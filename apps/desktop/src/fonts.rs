@@ -1,15 +1,20 @@
 //! Bundled fonts registered with GPUI at startup.
 //!
-//! The bytes are the unmodified Cascadia Mono variable fonts from
-//! `assets/fonts/cascadia-mono/` (SIL Open Font License 1.1). Startup follows
-//! zed's embedded font loading: enumerate the `fonts` asset directory, read
-//! every TTF through the asset source, then hand the bytes to
+//! Includes the unmodified Cascadia Mono variable fonts from
+//! `assets/fonts/cascadia-mono/` (SIL Open Font License 1.1) and the unmodified
+//! `SymbolsNerdFont-Regular.ttf` icon fallback font from
+//! `assets/fonts/nerd-fonts/` (MIT + attributed upstream glyph sets). Startup
+//! follows zed's embedded font loading: enumerate the `fonts` asset directory,
+//! read every TTF through the asset source, then hand the bytes to
 //! `TextSystem::add_fonts`.
 
 use std::borrow::Cow;
 
 /// Family name exposed by the bundled Cascadia Mono faces.
 pub const BUNDLED_MONO_FAMILY: &str = "Cascadia Mono";
+
+/// Family name exposed by the bundled Symbols Nerd Font icon fallback face.
+pub const BUNDLED_ICON_FALLBACK_FAMILY: &str = "Symbols Nerd Font";
 
 /// Asset directory served by [`crate::icons::IconAssets`] for font files.
 pub const FONT_DIR: &str = "fonts";
@@ -24,6 +29,10 @@ pub const FONT_ASSETS: &[(&str, &[u8])] = &[
     (
         "fonts/cascadia-mono/CascadiaMonoItalic.ttf",
         include_bytes!("../../../assets/fonts/cascadia-mono/CascadiaMonoItalic.ttf"),
+    ),
+    (
+        "fonts/nerd-fonts/SymbolsNerdFont-Regular.ttf",
+        include_bytes!("../../../assets/fonts/nerd-fonts/SymbolsNerdFont-Regular.ttf"),
     ),
 ];
 
@@ -53,15 +62,19 @@ pub fn load_embedded_fonts(cx: &gpui_kit::App) {
         tracing::warn!(%error, "failed to register bundled fonts");
         return;
     }
-    let available = cx
-        .text_system()
-        .all_font_names()
+    let all_names = cx.text_system().all_font_names();
+    let available = all_names
         .iter()
         .any(|name| name.eq_ignore_ascii_case(BUNDLED_MONO_FAMILY));
+    let icon_fallback_available = all_names
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(BUNDLED_ICON_FALLBACK_FAMILY));
     tracing::info!(
         registered,
         available,
         family = BUNDLED_MONO_FAMILY,
+        icon_fallback_available,
+        icon_fallback_family = BUNDLED_ICON_FALLBACK_FAMILY,
         "bundled fonts registered"
     );
 }
@@ -90,10 +103,12 @@ mod tests {
         let assets = crate::icons::IconAssets;
         let paths = assets.list(FONT_DIR).expect("list fonts");
         assert_eq!(paths.len(), FONT_ASSETS.len());
-        let bytes = assets
-            .load(FONT_ASSETS[0].0)
-            .expect("load font")
-            .expect("font present");
-        assert_eq!(bytes.as_ref(), FONT_ASSETS[0].1);
+        for (expected_path, expected_bytes) in FONT_ASSETS {
+            let bytes = assets
+                .load(expected_path)
+                .expect("load font")
+                .expect("font present");
+            assert_eq!(bytes.as_ref(), *expected_bytes);
+        }
     }
 }
