@@ -810,6 +810,62 @@ pub fn terminal_grid_for(
     (cols, rows)
 }
 
+/// Returns `true` for codepoints covered by the bundled Symbols Nerd Font fallback face.
+#[must_use]
+pub const fn is_nerd_font_symbol(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x23FB..=0x23FE | 0x2B58 | 0xE000..=0xF8FF | 0xF0000..=0xFFFFD
+    )
+}
+
+fn has_nerd_font_symbol(text: &str) -> bool {
+    text.chars().any(is_nerd_font_symbol)
+}
+
+fn split_icon_fallback_runs(text: &str) -> Vec<(bool, &str)> {
+    let mut runs = Vec::new();
+    let mut chars = text.char_indices();
+    let Some((first_idx, first_ch)) = chars.next() else {
+        return runs;
+    };
+    let mut run_start = first_idx;
+    let mut run_icon = is_nerd_font_symbol(first_ch);
+    for (idx, ch) in chars {
+        let icon = is_nerd_font_symbol(ch);
+        if icon != run_icon {
+            runs.push((run_icon, &text[run_start..idx]));
+            run_start = idx;
+            run_icon = icon;
+        }
+    }
+    runs.push((run_icon, &text[run_start..]));
+    runs
+}
+
+fn render_text_with_icon_fallback(text: String) -> AnyElement {
+    if !has_nerd_font_symbol(&text) {
+        return SharedString::from(text).into_any_element();
+    }
+    let runs = split_icon_fallback_runs(&text);
+    div()
+        .flex()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .children(runs.into_iter().map(|(is_icon, slice)| {
+            let chunk = div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .child(SharedString::from(slice.to_owned()));
+            if is_icon {
+                chunk.font_family(crate::fonts::BUNDLED_ICON_FALLBACK_FAMILY)
+            } else {
+                chunk
+            }
+        }))
+        .into_any_element()
+}
+
 /// Map a horizontal pixel coordinate inside a row to a character index via GPUI's shaper.
 #[must_use]
 pub fn terminal_col_for_x(
@@ -828,17 +884,28 @@ pub fn terminal_col_for_x(
     } else {
         Cow::Borrowed(row_text)
     };
+    let runs: Vec<TextRun> = split_icon_fallback_runs(clean.as_ref())
+        .into_iter()
+        .map(|(is_icon, slice)| {
+            let family = if is_icon {
+                crate::fonts::BUNDLED_ICON_FALLBACK_FAMILY.to_owned()
+            } else {
+                font_family.to_string()
+            };
+            TextRun {
+                len: slice.len(),
+                font: gpui_kit::font(family),
+                color: Hsla::default(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }
+        })
+        .collect();
     let shaped = window.text_system().shape_line(
         SharedString::from(clean.as_ref().to_owned()),
         font_size,
-        &[TextRun {
-            len: clean.len(),
-            font: gpui_kit::font(font_family.to_string()),
-            color: Hsla::default(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }],
+        &runs,
         None,
     );
     let byte_idx = if closest {
@@ -1036,7 +1103,7 @@ fn render_cursor_segment(
                     cell = cell.rounded(px(2.5));
                 }
                 cell = apply_shader(cell);
-                cell.child(SharedString::from(text.clone()))
+                cell.child(render_text_with_icon_fallback(text.clone()))
             }
             TerminalCursorStyle::Bar => {
                 let width = (2.0 * thickness).clamp(1.0, 8.0);
@@ -1051,7 +1118,8 @@ fn render_cursor_segment(
                     bar = bar.rounded(px(1.5));
                 }
                 bar = apply_shader(bar);
-                cell.child(SharedString::from(text.clone())).child(bar)
+                cell.child(render_text_with_icon_fallback(text.clone()))
+                    .child(bar)
             }
             TerminalCursorStyle::Underline => {
                 let height = (2.0 * thickness).clamp(1.0, 8.0);
@@ -1066,7 +1134,8 @@ fn render_cursor_segment(
                     bar = bar.rounded(px(1.5));
                 }
                 bar = apply_shader(bar);
-                cell.child(SharedString::from(text.clone())).child(bar)
+                cell.child(render_text_with_icon_fallback(text.clone()))
+                    .child(bar)
             }
             TerminalCursorStyle::Hollow => {
                 let border = (1.0 * thickness).clamp(1.0, 4.0);
@@ -1079,7 +1148,8 @@ fn render_cursor_segment(
                     outline = outline.rounded(px(2.5));
                 }
                 outline = apply_shader(outline);
-                cell.child(SharedString::from(text.clone())).child(outline)
+                cell.child(render_text_with_icon_fallback(text.clone()))
+                    .child(outline)
             }
         }
     };
@@ -1125,7 +1195,7 @@ fn render_selected_segment(
             .whitespace_nowrap()
             .bg(final_background)
             .text_color(final_text)
-            .child(SharedString::from(text))
+            .child(render_text_with_icon_fallback(text))
             .with_animation(anim_id, animation, move |el, delta| {
                 el.bg(lerp_rgba(pulse_background, final_background, delta))
                     .text_color(lerp_rgba(pulse_text, final_text, delta))
@@ -1137,7 +1207,7 @@ fn render_selected_segment(
             .whitespace_nowrap()
             .bg(rest_background)
             .text_color(rest_text)
-            .child(SharedString::from(text))
+            .child(render_text_with_icon_fallback(text))
             .into_any_element()
     }
 }
@@ -1195,6 +1265,7 @@ pub fn render_snapshot_row_item(
         && segments[0].search_match.is_none()
         && !segments[0].selected
         && segments[0].color.is_none()
+        && !has_nerd_font_symbol(&segments[0].text)
     {
         return el
             .child(SharedString::from(segments[0].text.clone()))
@@ -1239,7 +1310,8 @@ pub fn render_snapshot_row_item(
                     SearchStyle::Ordinary => cell.bg(p.match_).text_color(p.match_fg),
                 };
             }
-            cell.child(SharedString::from(seg.text)).into_any_element()
+            cell.child(render_text_with_icon_fallback(seg.text))
+                .into_any_element()
         }))
         .into_any_element()
 }
@@ -1280,7 +1352,11 @@ pub fn render_chunk_line_item(
     if segments.is_empty() {
         return el.child(" ").into_any_element();
     }
-    if segments.len() == 1 && !segments[0].selected && segments[0].search_match.is_none() {
+    if segments.len() == 1
+        && !segments[0].selected
+        && segments[0].search_match.is_none()
+        && !has_nerd_font_symbol(&segments[0].text)
+    {
         return el
             .child(SharedString::from(segments[0].text.clone()))
             .into_any_element();
@@ -1309,7 +1385,8 @@ pub fn render_chunk_line_item(
                     SearchStyle::Ordinary => cell.bg(p.match_).text_color(p.match_fg),
                 };
             }
-            cell.child(SharedString::from(seg.text)).into_any_element()
+            cell.child(render_text_with_icon_fallback(seg.text))
+                .into_any_element()
         }))
         .into_any_element()
 }
@@ -1343,7 +1420,11 @@ pub fn render_plain_line_item(
     if segments.is_empty() {
         return el.child(" ").into_any_element();
     }
-    if segments.len() == 1 && !segments[0].selected && segments[0].search_match.is_none() {
+    if segments.len() == 1
+        && !segments[0].selected
+        && segments[0].search_match.is_none()
+        && !has_nerd_font_symbol(&segments[0].text)
+    {
         return el
             .child(SharedString::from(segments[0].text.clone()))
             .into_any_element();
@@ -1372,7 +1453,8 @@ pub fn render_plain_line_item(
                     SearchStyle::Ordinary => cell.bg(p.match_).text_color(p.match_fg),
                 };
             }
-            cell.child(SharedString::from(seg.text)).into_any_element()
+            cell.child(render_text_with_icon_fallback(seg.text))
+                .into_any_element()
         }))
         .into_any_element()
 }
@@ -1844,5 +1926,35 @@ mod tests {
             text: "a\r\nb\nc".into(),
         });
         assert_eq!(raw_buf.list_item_text(0).as_deref(), Some("a b c"));
+    }
+
+    #[test]
+    fn nerd_font_symbol_detection_and_run_splitting() {
+        assert!(!is_nerd_font_symbol('A'));
+        assert!(!is_nerd_font_symbol('中'));
+        assert!(is_nerd_font_symbol('\u{23fb}'));
+        assert!(is_nerd_font_symbol('\u{2b58}'));
+        assert!(is_nerd_font_symbol('\u{e0b0}'));
+        assert!(is_nerd_font_symbol('\u{f0001}'));
+
+        assert_eq!(split_icon_fallback_runs(""), Vec::<(bool, &str)>::new());
+        assert_eq!(
+            split_icon_fallback_runs("plain ascii"),
+            vec![(false, "plain ascii")]
+        );
+
+        let sample = "dir \u{e0b0}\u{f0001} ok \u{23fb}";
+        let runs = split_icon_fallback_runs(sample);
+        assert_eq!(
+            runs,
+            vec![
+                (false, "dir "),
+                (true, "\u{e0b0}\u{f0001}"),
+                (false, " ok "),
+                (true, "\u{23fb}"),
+            ]
+        );
+        let total_bytes: usize = runs.iter().map(|(_, s)| s.len()).sum();
+        assert_eq!(total_bytes, sample.len());
     }
 }
