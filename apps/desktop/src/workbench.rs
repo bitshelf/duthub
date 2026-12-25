@@ -109,6 +109,8 @@ pub struct Workbench {
     pub(crate) smooth_scroll_shell: crate::terminal_panel::SmoothScrollState,
     pub(crate) wheel_autoscroll: Option<crate::terminal_panel::WheelAutoscroll>,
     pub(crate) wheel_autoscroll_gen: u64,
+    pub(crate) selection_drag_scroll: Option<crate::terminal_panel::SelectionDragScroll>,
+    pub(crate) selection_drag_scroll_gen: u64,
     pub(crate) cell_width_cache: std::cell::RefCell<CellWidthCache>,
     node_summary: Option<DutNodeSummary>,
     pub(crate) mcp_status: Option<McpStatusDto>,
@@ -224,6 +226,8 @@ impl Workbench {
             smooth_scroll_shell: crate::terminal_panel::SmoothScrollState::default(),
             wheel_autoscroll: None,
             wheel_autoscroll_gen: 0,
+            selection_drag_scroll: None,
+            selection_drag_scroll_gen: 0,
             cell_width_cache: std::cell::RefCell::new(HashMap::new()),
             node_summary: None,
             mcp_status: None,
@@ -4245,6 +4249,7 @@ impl Render for Workbench {
         }
         let main_area = split.into_any_element();
 
+        let weak_mouse_move = cx.entity().downgrade();
         div()
             .id("workbench-root")
             .test_support()
@@ -4271,13 +4276,40 @@ impl Render for Workbench {
                 this.handle_key_event(event, window, cx);
                 cx.notify();
             }))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
-                let left_pressed = ev.pressed_button == Some(MouseButton::Left);
-                let middle_pressed = ev.pressed_button == Some(MouseButton::Middle);
-                this.update_terminal_selection(ev.position, left_pressed, window, cx);
-                this.update_shell_selection(ev.position, left_pressed, window, cx);
-                this.update_wheel_autoscroll(ev.position, middle_pressed, window, cx);
-            }))
+            .child(
+                // Window-level MouseMoveEvent listener bypasses hitbox `is_hovered` filtering
+                // so drags continue updating and accelerating past window bounds via SetCapture.
+                gpui_kit::canvas(
+                    |bounds, _, _| bounds,
+                    move |_, _, window, _| {
+                        let weak_inner = weak_mouse_move.clone();
+                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                            if phase != gpui_kit::DispatchPhase::Bubble {
+                                return;
+                            }
+                            let left_pressed = ev.pressed_button == Some(MouseButton::Left);
+                            let middle_pressed = ev.pressed_button == Some(MouseButton::Middle);
+                            let _ = weak_inner.update(cx, |this, cx| {
+                                this.update_terminal_selection(
+                                    ev.position,
+                                    left_pressed,
+                                    window,
+                                    cx,
+                                );
+                                this.update_shell_selection(ev.position, left_pressed, window, cx);
+                                this.update_wheel_autoscroll(
+                                    ev.position,
+                                    middle_pressed,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, _w, cx| {

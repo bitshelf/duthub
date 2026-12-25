@@ -24,7 +24,8 @@ use crate::i18n;
 use crate::icons::icon;
 use crate::inputs::{FormBinding, In, text_field};
 use crate::terminal_selection::{
-    RowHit, SelectionGranularity, TerminalSelection, TextPoint, hit_test_row,
+    DragEdge, RowHit, SelectionGranularity, TerminalSelection, TextPoint, classify_drag_edge,
+    drag_autoscroll_step, edge_clamped_row, hit_test_row,
 };
 use crate::terminal_view::{
     COPY_FLASH_DURATION, CopyFlash, CopyFlashVisual, SelectionVisual, TerminalBuffer,
@@ -40,6 +41,8 @@ const LIVE_SCROLLBACK_CAP_HINT: usize = 400;
 const GARBLE_BAUD_CHOICES: [u32; 4] = [9_600, 115_200, 921_600, 1_500_000];
 const AUTOSCROLL_DRAG_THRESHOLD_PX: f32 = 6.0;
 const AUTOSCROLL_DEADZONE_PX: f32 = 8.0;
+const HISTORY_PREFETCH_ROWS: f32 = 3.0;
+pub(crate) const SIDE_SHELL_PADDING_PX: f32 = 12.0;
 const TYPING_SOLID_WINDOW_MS: u64 = 400;
 pub(crate) const TERMINAL_KEY_CONTEXT: &str = "DuthubTerminal";
 
@@ -68,6 +71,17 @@ pub(crate) struct WheelAutoscroll {
     pub(crate) scrolling: bool,
     pub(crate) sticky: bool,
     pub(crate) generation: u64,
+}
+
+/// Active frame-paced auto-scroll session while left-dragging a text selection past viewport edges.
+#[derive(Debug, Clone)]
+pub(crate) struct SelectionDragScroll {
+    pub(crate) target: WheelScrollTarget,
+    pub(crate) dut_id: String,
+    pub(crate) pointer: Point<Pixels>,
+    pub(crate) last_tick: std::time::Instant,
+    pub(crate) generation: u64,
+    pub(crate) scheduled: bool,
 }
 
 gpui_kit::actions!(duthub_terminal, [TerminalTab, TerminalBackTab]);
@@ -219,12 +233,14 @@ impl Workbench {
             return;
         }
         self.smooth_scroll_main.active = false;
+        self.stop_selection_drag_scroll(WheelScrollTarget::MainTerminal);
         if let Some(dut_id) = self.active_tab_dut.as_deref()
             && let Some(buf) = self.terminals.get_mut(dut_id)
         {
             let had_scrollback = buf.scrollback.take().is_some();
             if buf.scrollback_pending.take().is_some() || had_scrollback {
                 buf.selection = None;
+                buf.selection_anchor = None;
                 buf.copy_flash = None;
             }
             buf.scroll_to_bottom_pending = true;
@@ -267,8 +283,219 @@ impl Workbench {
 
     pub(crate) fn cancel_scroll_sessions(&mut self) {
         self.wheel_autoscroll = None;
+        self.selection_drag_scroll = None;
         self.smooth_scroll_main.active = false;
         self.smooth_scroll_shell.active = false;
+        for buf in self.terminals.values_mut() {
+            if let Some(sel) = buf.selection.as_mut()
+                && sel.dragging
+            {
+                sel.dragging = false;
+                if sel.is_empty() {
+                    buf.selection = None;
+                }
+            }
+        }
+        if let Some(sel) = self.side_panel.shell_selection.as_mut()
+            && sel.dragging
+        {
+            sel.dragging = false;
+            if sel.is_empty() {
+                self.side_panel.shell_selection = None;
+            }
+        }
+    }
+
+    pub(crate) fn selection_viewport_y_bounds(
+        &self,
+        target: WheelScrollTarget,
+    ) -> Option<(Pixels, Pixels)> {
+        match target {
+            WheelScrollTarget::MainTerminal => {
+                let bounds = self.terminal_scroll.0.borrow().base_handle.bounds();
+                (bounds.size.height > px(0.)).then(|| (bounds.top(), bounds.bottom()))
+            }
+            WheelScrollTarget::SideShell => {
+                let bounds = self.side_panel.shell_scroll.bounds();
+                let top = bounds.top() + px(SIDE_SHELL_PADDING_PX);
+                let bottom = bounds.bottom() - px(SIDE_SHELL_PADDING_PX);
+                (bottom > top).then_some((top, bottom))
+            }
+        }
+    }
+
+    pub(crate) fn stop_selection_drag_scroll(&mut self, target: WheelScrollTarget) {
+        if self
+            .selection_drag_scroll
+            .as_ref()
+            .is_some_and(|state| state.target == target)
+        {
+            self.selection_drag_scroll = None;
+        }
+    }
+
+    pub(crate) fn sync_selection_drag_scroll(
+        &mut self,
+        target: WheelScrollTarget,
+        dut_id: &str,
+        position: Point<Pixels>,
+        edge: DragEdge,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if edge == DragEdge::Inside {
+            self.stop_selection_drag_scroll(target);
+            return;
+        }
+        self.smooth_scroll_mut(target).active = false;
+        let now = std::time::Instant::now();
+        let launch_gen = if let Some(state) = self.selection_drag_scroll.as_mut()
+            && state.target == target
+            && state.dut_id == dut_id
+        {
+            state.pointer = position;
+            if state.scheduled {
+                None
+            } else {
+                state.scheduled = true;
+                state.last_tick = now;
+                Some(state.generation)
+            }
+        } else {
+            self.selection_drag_scroll_gen = self.selection_drag_scroll_gen.wrapping_add(1);
+            let generation = self.selection_drag_scroll_gen;
+            self.selection_drag_scroll = Some(SelectionDragScroll {
+                target,
+                dut_id: dut_id.to_owned(),
+                pointer: position,
+                last_tick: now,
+                generation,
+                scheduled: true,
+            });
+            Some(generation)
+        };
+        if let Some(generation) = launch_gen {
+            Self::schedule_selection_drag_scroll_tick(generation, window, cx);
+        }
+    }
+
+    fn refresh_dragging_selection_after_scroll(
+        &mut self,
+        target: WheelScrollTarget,
+        dut_id: &str,
+        window: &Window,
+    ) -> bool {
+        let Some((top, bottom)) = self.selection_viewport_y_bounds(target) else {
+            return false;
+        };
+        let position = window.mouse_position();
+        let edge = classify_drag_edge(f32::from(position.y), f32::from(top), f32::from(bottom));
+        match target {
+            WheelScrollTarget::MainTerminal => {
+                self.apply_terminal_selection_drag_point(dut_id, position, edge, window)
+            }
+            WheelScrollTarget::SideShell => {
+                self.apply_shell_selection_drag_point(position, edge, window)
+            }
+        }
+    }
+
+    fn schedule_selection_drag_scroll_tick(
+        generation: u64,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.entity().downgrade();
+        window.on_next_frame(move |window, cx| {
+            // Ignore if the workbench entity was dropped before the next frame.
+            let _ = weak.update(cx, |this, cx| {
+                let Some(active) = this.selection_drag_scroll.clone() else {
+                    return;
+                };
+                if active.generation != generation || !active.scheduled {
+                    return;
+                }
+                let target_dragging = match active.target {
+                    WheelScrollTarget::MainTerminal => {
+                        this.active_tab_dut.as_deref() == Some(active.dut_id.as_str())
+                            && this
+                                .terminals
+                                .get(&active.dut_id)
+                                .and_then(|b| b.selection)
+                                .is_some_and(|s| s.dragging)
+                    }
+                    WheelScrollTarget::SideShell => {
+                        this.side_panel.shell_open
+                            && this.active_tab_dut.as_deref() == Some(active.dut_id.as_str())
+                            && this.side_panel.shell_selection.is_some_and(|s| s.dragging)
+                    }
+                };
+                if this.overlay_blocks_terminal(window, cx) || !target_dragging {
+                    this.selection_drag_scroll = None;
+                    return;
+                }
+                let now = std::time::Instant::now();
+                let dt_secs = active.last_tick.elapsed().as_secs_f32();
+                if let Some(state) = this.selection_drag_scroll.as_mut()
+                    && state.generation == generation
+                {
+                    state.last_tick = now;
+                }
+                let Some((top, bottom)) = this.selection_viewport_y_bounds(active.target) else {
+                    this.selection_drag_scroll = None;
+                    return;
+                };
+                let edge = classify_drag_edge(
+                    f32::from(active.pointer.y),
+                    f32::from(top),
+                    f32::from(bottom),
+                );
+                let Some(step) = drag_autoscroll_step(
+                    edge,
+                    dt_secs,
+                    this.settings.serial.effective_scroll_speed_multiplier(),
+                ) else {
+                    this.selection_drag_scroll = None;
+                    return;
+                };
+                let handle = this.scroll_handle_for(active.target);
+                let mut offset = handle.offset();
+                let cur_y = f32::from(offset.y);
+                let max_y = f32::from(handle.max_offset().y).max(0.0);
+                let next_y = (cur_y + step).clamp(-max_y, 0.0);
+                let moved = (next_y - cur_y).abs() > 0.01;
+                if moved {
+                    offset.y = px(next_y);
+                    handle.set_offset(offset);
+                }
+                if active.target == WheelScrollTarget::MainTerminal && step > 0.0 {
+                    let (_, font_size, _) = this.terminal_font_metrics(window);
+                    let row_height = terminal_row_height(font_size, window);
+                    this.scroll_terminal_history(&active.dut_id, px(step), row_height, cx);
+                }
+                let sel_changed = match active.target {
+                    WheelScrollTarget::MainTerminal => this.apply_terminal_selection_drag_point(
+                        &active.dut_id,
+                        active.pointer,
+                        edge,
+                        window,
+                    ),
+                    WheelScrollTarget::SideShell => {
+                        this.apply_shell_selection_drag_point(active.pointer, edge, window)
+                    }
+                };
+                if moved || sel_changed {
+                    cx.notify();
+                }
+                if moved {
+                    Self::schedule_selection_drag_scroll_tick(generation, window, cx);
+                } else if let Some(state) = this.selection_drag_scroll.as_mut()
+                    && state.generation == generation
+                {
+                    state.scheduled = false;
+                }
+            });
+        });
     }
 
     fn scroll_handle_for(&self, target: WheelScrollTarget) -> gpui_kit::ScrollHandle {
@@ -318,12 +545,19 @@ impl Workbench {
                     let state = this.smooth_scroll_mut(target);
                     state.active = false;
                     state.target_y = clamped_target;
+                    if let Some(dut_id) = this.active_tab_dut.clone() {
+                        let _ =
+                            this.refresh_dragging_selection_after_scroll(target, &dut_id, window);
+                    }
                     cx.notify();
                     return;
                 }
                 offset.y = px(cur_y + diff * 0.28);
                 handle.set_offset(offset);
                 this.smooth_scroll_mut(target).target_y = clamped_target;
+                if let Some(dut_id) = this.active_tab_dut.clone() {
+                    let _ = this.refresh_dragging_selection_after_scroll(target, &dut_id, window);
+                }
                 Self::schedule_smooth_scroll_frame(target, generation, window, cx);
                 cx.notify();
             });
@@ -386,10 +620,12 @@ impl Workbench {
             if let Some(generation) = launch_gen {
                 Self::schedule_smooth_scroll_frame(target, generation, window, cx);
             }
+            let _ = self.refresh_dragging_selection_after_scroll(target, dut_id, window);
         } else {
             self.smooth_scroll_mut(target).active = false;
             offset.y = px((cur_y + f32::from(scaled_y)).clamp(-max_y, 0.0));
             handle.set_offset(offset);
+            let _ = self.refresh_dragging_selection_after_scroll(target, dut_id, window);
             cx.notify();
         }
         true
@@ -578,17 +814,20 @@ impl Workbench {
     }
 
     pub(crate) fn clear_terminal_selection(&mut self, dut_id: &str) -> bool {
+        self.stop_selection_drag_scroll(WheelScrollTarget::MainTerminal);
         self.terminals.get_mut(dut_id).is_some_and(|buf| {
             let cleared = buf.selection.take().is_some();
+            buf.selection_anchor = None;
             buf.copy_flash = None;
             cleared
         })
     }
 
-    fn hit_test_terminal_point(
+    fn hit_test_terminal_point_with_edge(
         &self,
         dut_id: &str,
         position: Point<Pixels>,
+        edge: DragEdge,
         closest: bool,
         window: &Window,
     ) -> Option<TextPoint> {
@@ -607,33 +846,79 @@ impl Workbench {
         let (font_family, font_size, _) = self.terminal_font_metrics(window);
         let row_height =
             self.effective_terminal_row_height(item_count, terminal_row_height(font_size, window));
-        let rel_y = f32::from(position.y - bounds.origin.y) - f32::from(offset.y);
-        match hit_test_row(rel_y, f32::from(row_height), item_count)? {
-            RowHit::Above => Some(TextPoint { row: 0, col: 0 }),
-            RowHit::Below => {
-                let last_row = item_count - 1;
-                let last_len = buf
-                    .list_item_text(last_row)
-                    .map_or(0, |text| text.chars().count());
-                Some(TextPoint {
-                    row: last_row,
-                    col: last_len,
-                })
+        // Match Rex out-of-bounds alignment: clamp row vertically to the visible edge
+        // while keeping the pointer's live horizontal X coordinate mapped to a column.
+        let row = match edge {
+            DragEdge::Above(_) | DragEdge::Below(_) => edge_clamped_row(
+                edge,
+                f32::from(offset.y),
+                f32::from(bounds.size.height),
+                f32::from(row_height),
+                item_count,
+            )?,
+            DragEdge::Inside => {
+                let rel_y = f32::from(position.y - bounds.origin.y) - f32::from(offset.y);
+                match hit_test_row(rel_y, f32::from(row_height), item_count)? {
+                    RowHit::Above => 0,
+                    RowHit::Below => item_count - 1,
+                    RowHit::Row(row) => row,
+                }
             }
-            RowHit::Row(row) => {
-                let row_text = buf.list_item_text(row).unwrap_or(Cow::Borrowed(""));
-                let rel_x = position.x - bounds.origin.x - offset.x;
-                let col = terminal_col_for_x(
-                    row_text.as_ref(),
-                    rel_x,
-                    &font_family,
-                    font_size,
-                    closest,
-                    window,
-                );
-                Some(TextPoint { row, col })
-            }
-        }
+        };
+        let row_text = buf.list_item_text(row).unwrap_or(Cow::Borrowed(""));
+        let rel_x = position.x - bounds.origin.x - offset.x;
+        let col = terminal_col_for_x(
+            row_text.as_ref(),
+            rel_x,
+            &font_family,
+            font_size,
+            closest,
+            window,
+        );
+        Some(TextPoint { row, col })
+    }
+
+    fn hit_test_terminal_point(
+        &self,
+        dut_id: &str,
+        position: Point<Pixels>,
+        closest: bool,
+        window: &Window,
+    ) -> Option<TextPoint> {
+        self.hit_test_terminal_point_with_edge(dut_id, position, DragEdge::Inside, closest, window)
+    }
+
+    fn apply_terminal_selection_drag_point(
+        &mut self,
+        dut_id: &str,
+        position: Point<Pixels>,
+        edge: DragEdge,
+        window: &Window,
+    ) -> bool {
+        let Some(granularity) = self
+            .terminals
+            .get(dut_id)
+            .and_then(|b| b.selection)
+            .filter(|sel| sel.dragging)
+            .map(|sel| sel.granularity)
+        else {
+            return false;
+        };
+        let closest = granularity == SelectionGranularity::Char;
+        let Some(point) =
+            self.hit_test_terminal_point_with_edge(dut_id, position, edge, closest, window)
+        else {
+            return false;
+        };
+        let row_text = self
+            .terminals
+            .get(dut_id)
+            .and_then(|b| b.list_item_text(point.row))
+            .map_or_default(Cow::into_owned);
+        self.terminals
+            .get_mut(dut_id)
+            .and_then(|buf| buf.selection.as_mut())
+            .is_some_and(|selection| selection.update(point, &row_text))
     }
 
     pub(crate) fn begin_terminal_selection(
@@ -642,10 +927,16 @@ impl Workbench {
         ev: &MouseDownEvent,
         window: &Window,
     ) {
+        self.stop_selection_drag_scroll(WheelScrollTarget::MainTerminal);
+        self.smooth_scroll_main.active = false;
+        if let Some(buf) = self.terminals.get_mut(dut_id) {
+            buf.freeze_displayed_tail();
+        }
         let closest = ev.click_count <= 1;
         let Some(point) = self.hit_test_terminal_point(dut_id, ev.position, closest, window) else {
             if let Some(buf) = self.terminals.get_mut(dut_id) {
                 buf.selection = None;
+                buf.selection_anchor = None;
             }
             return;
         };
@@ -654,13 +945,28 @@ impl Workbench {
             .get(dut_id)
             .and_then(|b| b.list_item_text(point.row))
             .map_or_default(Cow::into_owned);
-        let selection = match ev.click_count {
-            0 | 1 => TerminalSelection::start_char(point),
-            2 => TerminalSelection::start_word(point.row, point.col, &row_text),
-            _ => TerminalSelection::start_line(point.row, &row_text),
-        };
         if let Some(buf) = self.terminals.get_mut(dut_id) {
-            buf.selection = Some(selection);
+            if ev.modifiers.shift && ev.click_count <= 1 {
+                if let Some(sel) = buf.selection.as_mut() {
+                    sel.dragging = true;
+                    let _ = sel.update(point, &row_text);
+                } else if let Some(anchor) = buf.selection_anchor {
+                    let mut sel = TerminalSelection::start_char(anchor);
+                    let _ = sel.update(point, &row_text);
+                    buf.selection = Some(sel);
+                } else {
+                    buf.selection = Some(TerminalSelection::start_char(point));
+                    buf.selection_anchor = Some(point);
+                }
+            } else {
+                let selection = match ev.click_count {
+                    0 | 1 => TerminalSelection::start_char(point),
+                    2 => TerminalSelection::start_word(point.row, point.col, &row_text),
+                    _ => TerminalSelection::start_line(point.row, &row_text),
+                };
+                buf.selection = Some(selection);
+                buf.selection_anchor = Some(point);
+            }
             buf.copy_flash = None;
         }
     }
@@ -675,37 +981,38 @@ impl Workbench {
         let Some(dut_id) = self.active_tab_dut.clone() else {
             return;
         };
-        let Some(granularity) = self
+        if !self
             .terminals
             .get(&dut_id)
             .and_then(|b| b.selection)
-            .filter(|sel| sel.dragging)
-            .map(|sel| sel.granularity)
-        else {
+            .is_some_and(|sel| sel.dragging)
+        {
             return;
-        };
+        }
         if !left_pressed {
             self.finish_terminal_selection(cx);
             return;
         }
-        let closest = granularity == SelectionGranularity::Char;
-        let Some(point) = self.hit_test_terminal_point(&dut_id, position, closest, window) else {
-            return;
-        };
-        let row_text = self
-            .terminals
-            .get(&dut_id)
-            .and_then(|b| b.list_item_text(point.row))
-            .map_or_default(Cow::into_owned);
-        if let Some(buf) = self.terminals.get_mut(&dut_id)
-            && let Some(selection) = buf.selection.as_mut()
-            && selection.update(point, &row_text)
-        {
+        let edge = self
+            .selection_viewport_y_bounds(WheelScrollTarget::MainTerminal)
+            .map_or(DragEdge::Inside, |(top, bottom)| {
+                classify_drag_edge(f32::from(position.y), f32::from(top), f32::from(bottom))
+            });
+        if self.apply_terminal_selection_drag_point(&dut_id, position, edge, window) {
             cx.notify();
         }
+        self.sync_selection_drag_scroll(
+            WheelScrollTarget::MainTerminal,
+            &dut_id,
+            position,
+            edge,
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn finish_terminal_selection(&mut self, cx: &mut Context<Self>) {
+        self.stop_selection_drag_scroll(WheelScrollTarget::MainTerminal);
         let active_dut = self.active_tab_dut.clone();
         let mut changed = false;
         let mut active_finished = false;
@@ -810,6 +1117,40 @@ impl Workbench {
         let _ = self.core.enqueue_session_write_bytes(dut_id, bytes);
     }
 
+    pub(crate) fn apply_terminal_history_page(
+        &mut self,
+        target_dut: &str,
+        screen: ScreenSnapshot,
+        res_skip: usize,
+        earlier: usize,
+        row_height: Pixels,
+    ) -> usize {
+        // Measure count and row height before prepending while uniform_list still holds the old total.
+        let count_before = self
+            .terminals
+            .get(target_dut)
+            .map_or(0, TerminalBuffer::list_item_count);
+        let effective_row_h = self.effective_terminal_row_height(count_before, row_height);
+        let Some(buf) = self.terminals.get_mut(target_dut) else {
+            return 0;
+        };
+        let added = buf.prepend_terminal_history(screen, res_skip, earlier);
+        if added > 0 && self.active_tab_dut.as_deref() == Some(target_dut) {
+            let scroll = self.terminal_scroll.0.borrow().base_handle.clone();
+            let mut offset = scroll.offset();
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "history page row counts fit accurately inside f32"
+            )]
+            let shift_px = effective_row_h * (added as f32);
+            offset.y = (offset.y - shift_px).min(px(0.));
+            scroll.set_offset(offset);
+            self.smooth_scroll_main.active = false;
+            self.smooth_scroll_main.target_y = f32::from(offset.y);
+        }
+        added
+    }
+
     pub(crate) fn scroll_terminal_history(
         &mut self,
         dut_id: &str,
@@ -820,14 +1161,14 @@ impl Workbench {
         if !self.is_live() || !self.is_dut_open(dut_id) {
             return;
         }
-        let wheel_offset = self.terminal_scroll.0.borrow().base_handle.offset().y;
-        if delta <= px(0.) || wheel_offset < -px(1.) {
-            return;
-        }
-        let Some(buf) = self.terminals.get_mut(dut_id) else {
-            return;
+        let (wheel_offset, max_y) = {
+            let state = self.terminal_scroll.0.borrow();
+            (
+                state.base_handle.offset().y,
+                state.base_handle.max_offset().y,
+            )
         };
-        if buf.scrollback_pending.is_some() || buf.selection.is_some_and(|s| s.dragging) {
+        if delta <= px(0.) || wheel_offset < -(row_height * HISTORY_PREFETCH_ROWS) {
             return;
         }
         let scrollback_cap = self
@@ -836,7 +1177,17 @@ impl Workbench {
             .scrollback_rows
             .map_or(LIVE_SCROLLBACK_CAP_HINT, |v| v as usize)
             .min(LIVE_SCROLLBACK_CAP_HINT);
-        let Some(skip) = buf.next_history_skip(scrollback_cap) else {
+        let Some(buf) = self.terminals.get_mut(dut_id) else {
+            return;
+        };
+        if buf.scrollback_pending.is_some() {
+            return;
+        }
+        if max_y <= px(0.) && buf.displayed_rows_len() < scrollback_cap {
+            return;
+        }
+        buf.freeze_displayed_tail();
+        let Some(skip) = buf.next_history_skip() else {
             return;
         };
         let req_id = uuid::Uuid::new_v4();
@@ -850,13 +1201,6 @@ impl Workbench {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let target_dut = dut_id_from_target(&fetched);
-                let count_before = this
-                    .terminals
-                    .get(&target_dut)
-                    .map_or(0, TerminalBuffer::list_item_count);
-                let effective_row_h = this.effective_terminal_row_height(count_before, row_height);
-                let scroll = this.terminal_scroll.0.borrow().base_handle.clone();
-                let mut offset = scroll.offset();
                 let Some(buf) = this.terminals.get_mut(&target_dut) else {
                     for b in this.terminals.values_mut() {
                         if b.scrollback_pending == Some(req_id) {
@@ -869,9 +1213,6 @@ impl Workbench {
                     return;
                 }
                 buf.scrollback_pending = None;
-                if offset.y < -px(1.) || buf.selection.is_some_and(|s| s.dragging) {
-                    return;
-                }
                 if let Ok(val) = fetched
                     && let Some(screen_val) = val.get("screen").cloned()
                     && let Ok(screen) = serde_json::from_value::<ScreenSnapshot>(screen_val)
@@ -886,14 +1227,14 @@ impl Workbench {
                         .and_then(serde_json::Value::as_u64)
                         .and_then(|v| usize::try_from(v).ok())
                         .unwrap_or(0);
-                    let added = buf.prepend_terminal_history(screen, res_skip, earlier);
+                    let added = this.apply_terminal_history_page(
+                        &target_dut,
+                        screen,
+                        res_skip,
+                        earlier,
+                        row_height,
+                    );
                     if added > 0 {
-                        offset.y = offset.y.max(wheel_offset).min(delta)
-                            - effective_row_h * f32::from(u16::try_from(added).unwrap_or(u16::MAX));
-                        offset.y = offset.y.min(px(0.));
-                        scroll.set_offset(offset);
-                        this.smooth_scroll_main.active = false;
-                        this.smooth_scroll_main.target_y = f32::from(offset.y);
                         cx.notify();
                     }
                 }
@@ -1259,6 +1600,55 @@ impl Workbench {
         {
             self.smooth_scroll_main.active = false;
             self.terminal_scroll.scroll_to_bottom();
+        }
+        // Resume a paused upward/downward drag auto-scroll once new history rows make scrolling possible.
+        let resume_drag_gen = self
+            .selection_drag_scroll
+            .as_ref()
+            .filter(|state| {
+                state.target == WheelScrollTarget::MainTerminal
+                    && state.dut_id == dut_id
+                    && !state.scheduled
+            })
+            .and_then(|state| {
+                let dragging = self
+                    .terminals
+                    .get(dut_id)
+                    .and_then(|b| b.selection)
+                    .is_some_and(|s| s.dragging);
+                if !dragging {
+                    return None;
+                }
+                let (top, bottom) =
+                    self.selection_viewport_y_bounds(WheelScrollTarget::MainTerminal)?;
+                let edge = classify_drag_edge(
+                    f32::from(state.pointer.y),
+                    f32::from(top),
+                    f32::from(bottom),
+                );
+                let (off_y, max_y) = {
+                    let s = self.terminal_scroll.0.borrow();
+                    (
+                        f32::from(s.base_handle.offset().y),
+                        f32::from(s.base_handle.max_offset().y).max(0.0),
+                    )
+                };
+                let can_move = match edge {
+                    DragEdge::Above(_) => off_y < -0.5,
+                    DragEdge::Below(_) => max_y + off_y > 0.5,
+                    DragEdge::Inside => false,
+                };
+                can_move.then_some((state.generation, state.pointer, edge))
+            });
+        if let Some((generation, pointer, edge)) = resume_drag_gen {
+            if let Some(state) = self.selection_drag_scroll.as_mut()
+                && state.generation == generation
+            {
+                state.scheduled = true;
+                state.last_tick = std::time::Instant::now();
+            }
+            let _ = self.apply_terminal_selection_drag_point(dut_id, pointer, edge, window);
+            Self::schedule_selection_drag_scroll_tick(generation, window, cx);
         }
         if self.find.open {
             self.refresh_terminal_find(cx);
@@ -1714,8 +2104,10 @@ impl Workbench {
                             buf.scrollback = None;
                             buf.scrollback_pending = None;
                             buf.selection = None;
+                            buf.selection_anchor = None;
                             buf.copy_flash = None;
                         }
+                        this.stop_selection_drag_scroll(WheelScrollTarget::MainTerminal);
                         this.reset_terminal_scroll();
                         cx.notify();
                     }),

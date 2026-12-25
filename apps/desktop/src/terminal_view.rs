@@ -25,7 +25,7 @@ use crate::highlight::{
     CompiledRule, RowMatches, SearchStyle, logical_row_segments_with_selection,
     row_segments_with_selection, search_row, terminal_search,
 };
-use crate::terminal_selection::TerminalSelection;
+use crate::terminal_selection::{TerminalSelection, TextPoint};
 use crate::theme::{self, Palette, ThemeMode};
 
 pub const DEFAULT_TERMINAL_FONT_SIZE: f32 = 12.5;
@@ -167,6 +167,7 @@ pub struct TerminalBuffer {
     pub scrollback: Option<TerminalScrollback>,
     pub scrollback_pending: Option<uuid::Uuid>,
     pub selection: Option<TerminalSelection>,
+    pub selection_anchor: Option<TextPoint>,
     pub copy_flash: Option<CopyFlash>,
     pub line_ending: &'static str,
     pub baud_draft: Option<String>,
@@ -198,6 +199,7 @@ impl TerminalBuffer {
         self.scrollback = None;
         self.scrollback_pending = None;
         self.selection = None;
+        self.selection_anchor = None;
         self.copy_flash = None;
         self.disconnected_reason = None;
         self.min_seq = fence;
@@ -217,6 +219,7 @@ impl TerminalBuffer {
         self.scrollback = None;
         self.scrollback_pending = None;
         self.selection = None;
+        self.selection_anchor = None;
         self.copy_flash = None;
         self.screen_text.clear();
         self.last_garbled_level = GarbleLevel::Clean;
@@ -369,22 +372,16 @@ impl TerminalBuffer {
 
     /// Next scrollback `skip` offset to request when the user scrolls past the top of the buffer.
     #[must_use]
-    pub fn next_history_skip(&self, live_cap: usize) -> Option<usize> {
+    pub fn next_history_skip(&self) -> Option<usize> {
         match &self.scrollback {
             Some(history) => match history.earlier {
                 EarlierHistory::Available(_) => {
                     Some(history.oldest_from_tail.saturating_sub(HISTORY_OVERLAP - 1))
                 }
-                EarlierHistory::Unknown if history.tail.rows.len() >= live_cap => Some(0),
+                EarlierHistory::Unknown if !history.tail.rows.is_empty() => Some(0),
                 EarlierHistory::Unknown | EarlierHistory::Exhausted => None,
             },
-            None if self
-                .snapshot
-                .as_ref()
-                .is_some_and(|s| s.rows.len() >= live_cap) =>
-            {
-                Some(0)
-            }
+            None if self.snapshot.as_ref().is_some_and(|s| !s.rows.is_empty()) => Some(0),
             _ => None,
         }
     }
@@ -460,6 +457,9 @@ impl TerminalBuffer {
         if let Some(selection) = self.selection.as_mut() {
             selection.shift_rows(added);
         }
+        if let Some(anchor) = self.selection_anchor.as_mut() {
+            anchor.row = anchor.row.saturating_add(added);
+        }
         if let Some(flash) = self.copy_flash.as_mut() {
             flash.selection.shift_rows(added);
         }
@@ -480,6 +480,10 @@ impl TerminalBuffer {
             return false;
         }
         let forced_jump = std::mem::take(&mut self.scroll_to_bottom_pending);
+        if !forced_jump && self.selection.is_some_and(|sel| !sel.is_empty()) {
+            self.freeze_displayed_tail();
+            return false;
+        }
         let has_new_output = self.output_seq != self.last_followed_seq;
         self.last_followed_seq = self.output_seq;
 
@@ -500,6 +504,7 @@ impl TerminalBuffer {
                 self.scrollback_pending = None;
                 if had_older || tail_stale {
                     self.selection = None;
+                    self.selection_anchor = None;
                 }
                 resumed_stale_tail = tail_stale;
             } else if history.older.is_empty() {
@@ -1634,6 +1639,7 @@ mod tests {
         sel.update(TextPoint { row: 12, col: 2 }, "112");
         sel.dragging = false;
         buf.selection = Some(sel);
+        buf.selection_anchor = Some(TextPoint { row: 10, col: 0 });
         buf.copy_flash = Some(CopyFlash {
             selection: sel,
             generation: 7,
@@ -1653,18 +1659,72 @@ mod tests {
             buf.selection.unwrap().normalized(),
             (TextPoint { row: 60, col: 0 }, TextPoint { row: 62, col: 2 })
         );
+        assert_eq!(buf.selection_anchor, Some(TextPoint { row: 60, col: 0 }));
         assert_eq!(
             buf.copy_flash.unwrap().selection.normalized(),
             (TextPoint { row: 60, col: 0 }, TextPoint { row: 62, col: 2 })
         );
+
+        // Live output must preserve a completed non-empty selection even when near bottom.
+        buf.update_snapshot(
+            2,
+            ScreenSnapshot {
+                rows: make_rows(105..185),
+                cursor_row: Some(79),
+                cursor_char: Some(2),
+                ..ScreenSnapshot::default()
+            },
+        );
+        assert!(!buf.follow_terminal_tail(true, true));
+        assert!(buf.selection.is_some());
+        assert_eq!(
+            buf.selection.unwrap().normalized(),
+            (TextPoint { row: 60, col: 0 }, TextPoint { row: 62, col: 2 })
+        );
+
+        // Clearing selection resumes live tail on the next follow call.
+        buf.selection = None;
+        buf.selection_anchor = None;
+        assert!(buf.follow_terminal_tail(true, true));
+        assert!(buf.scrollback.is_none());
+
         buf.reset_display();
         assert!(buf.copy_flash.is_none());
+        assert!(buf.selection_anchor.is_none());
 
         // New output does not snap while dragging
         let mut dragging = TerminalSelection::start_char(TextPoint { row: 5, col: 0 });
         dragging.dragging = true;
         buf.selection = Some(dragging);
         assert!(!buf.follow_terminal_tail(false, true));
+    }
+
+    #[test]
+    fn next_history_skip_probes_short_snapshot_and_caches_exhausted() {
+        let mut buf = TerminalBuffer::new();
+        buf.update_snapshot(
+            1,
+            ScreenSnapshot {
+                rows: make_rows(0..395),
+                ..ScreenSnapshot::default()
+            },
+        );
+        // Leading blank rows trimmed below 400 still probe history once.
+        assert_eq!(buf.next_history_skip(), Some(0));
+        buf.freeze_displayed_tail();
+        assert_eq!(buf.next_history_skip(), Some(0));
+
+        // Zero-addition page marks EarlierHistory::Exhausted so no repeated probes occur.
+        let added = buf.prepend_terminal_history(
+            ScreenSnapshot {
+                rows: make_rows(0..395),
+                ..ScreenSnapshot::default()
+            },
+            0,
+            0,
+        );
+        assert_eq!(added, 0);
+        assert_eq!(buf.next_history_skip(), None);
     }
 
     #[test]

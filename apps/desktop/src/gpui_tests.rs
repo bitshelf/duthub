@@ -13,7 +13,7 @@ use duthub_core::model::{
 };
 use gpui_kit::base::Root;
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::test::TestWindowExt;
+use gpui_kit::test::{TestEventExt as _, TestWindowExt};
 use gpui_kit::{AppContext as _, Entity, Point, TestAppContext, WindowHandle, px, size};
 use rand::RngExt as _;
 use rand::rngs::StdRng;
@@ -1131,4 +1131,489 @@ fn connection_flash_panel_buttons_follow_preset_commands(cx: &mut TestAppContext
         assert!(window.try_find("flash-reboot-btn").is_none());
     })
     .expect("verify flash panel buttons match preset config");
+}
+
+fn step_drag_frames(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App, frames: usize) {
+    for _ in 0..frames {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+    }
+}
+
+fn numbered_rows(range: std::ops::Range<usize>) -> Vec<ScreenRow> {
+    range
+        .map(|i| ScreenRow {
+            text: format!("line-{i:03}: sample serial log output payload"),
+            fg: None,
+            bg: None,
+            wrapped: false,
+        })
+        .collect()
+}
+
+#[gpui_kit::test]
+fn terminal_drag_selection_auto_scrolls_up_beyond_viewport_and_window_and_copies_all_rows(
+    cx: &mut TestAppContext,
+) {
+    let harness = open_test_workbench(cx);
+    harness.workbench.update(cx, |wb, cx| {
+        wb.duts = vec![sample_dut("dut-a", "Board Alpha")];
+        wb.selected_dut_id = Some("dut-a".to_owned());
+        wb.settings.serial.copy_on_select = false;
+        let mut buf = TerminalBuffer::new();
+        buf.update_snapshot(
+            1,
+            ScreenSnapshot {
+                rows: numbered_rows(0..200),
+                cursor_row: Some(199),
+                cursor_char: Some(0),
+                ..ScreenSnapshot::default()
+            },
+        );
+        wb.terminals.insert("dut-a".to_owned(), buf);
+        wb.open_dut_tab("dut-a", false);
+        cx.notify();
+    });
+
+    let (start_pos, initial_offset_y, mid_x) = cx
+        .update_window(harness.window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let wb = harness.workbench.read(cx);
+            let (bounds, offset) = {
+                let s = wb.terminal_scroll.0.borrow();
+                (s.base_handle.bounds(), s.base_handle.offset())
+            };
+            assert!(bounds.size.height > px(0.));
+            let start = Point::new(bounds.origin.x + px(140.), bounds.bottom() - px(30.));
+            (start, f32::from(offset.y), bounds.origin.x + px(140.))
+        })
+        .expect("measure settled terminal viewport");
+
+    let initial_top_row = cx
+        .update_window(harness.window.into(), |_, window, cx| {
+            window.pointer_down(start_pos, gpui_kit::MouseButton::Left, cx);
+            // Drag well above the window top keeping mid-line X (Rex live-X alignment).
+            window.pointer_move(
+                Point::new(mid_x, px(-40.)),
+                Some(gpui_kit::MouseButton::Left),
+                cx,
+            );
+            let wb = harness.workbench.read(cx);
+            let sel = wb.terminals["dut-a"].selection.expect("active selection");
+            assert!(sel.dragging);
+            let (start, _) = sel.normalized();
+            assert!(
+                start.col > 0,
+                "Rex alignment keeps live X column while dragging above viewport"
+            );
+            let top_row_before = start.row;
+            step_drag_frames(window, cx, 20);
+            top_row_before
+        })
+        .expect("drag above window top and step frames");
+
+    harness.workbench.read_with(cx, |wb, _| {
+        let off_y = f32::from(wb.terminal_scroll.0.borrow().base_handle.offset().y);
+        assert!(
+            off_y > initial_offset_y + 100.0,
+            "expected upward auto-scroll: initial={initial_offset_y}, after={off_y}"
+        );
+        let sel = wb.terminals["dut-a"].selection.expect("active selection");
+        let (start, end) = sel.normalized();
+        assert!(
+            start.row + 5 < initial_top_row,
+            "expected selection to extend well above initial screen: before={initial_top_row}, now={}",
+            start.row
+        );
+        assert!(end.row > start.row + 15);
+        assert!(wb.selection_drag_scroll.is_some());
+    });
+
+    // Move left of text margin while still above window top: column snaps to 0 per Rex.
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.pointer_move(
+            Point::new(px(2.), px(-40.)),
+            Some(gpui_kit::MouseButton::Left),
+            cx,
+        );
+        window.pointer_up(
+            Point::new(px(2.), px(-40.)),
+            gpui_kit::MouseButton::Left,
+            cx,
+        );
+    })
+    .expect("move to left margin and release");
+
+    harness.workbench.update(cx, |wb, cx| {
+        assert!(wb.selection_drag_scroll.is_none());
+        let sel = wb.terminals["dut-a"].selection.expect("finished selection");
+        assert!(!sel.dragging);
+        let (start, _) = sel.normalized();
+        assert_eq!(start.col, 0);
+        assert!(wb.copy_terminal_selection("dut-a", false, cx));
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("copied multi-screen text");
+        let lines: Vec<&str> = copied.lines().collect();
+        assert!(
+            lines.len() > 20,
+            "expected multi-screen copy, got {} lines",
+            lines.len()
+        );
+        assert!(lines[0].starts_with(&format!("line-{:03}:", start.row)));
+    });
+}
+
+#[gpui_kit::test]
+fn terminal_drag_selection_auto_scrolls_down_and_preserves_selection_against_live_output(
+    cx: &mut TestAppContext,
+) {
+    let harness = open_test_workbench(cx);
+    harness.workbench.update(cx, |wb, cx| {
+        wb.duts = vec![sample_dut("dut-a", "Board Alpha")];
+        wb.selected_dut_id = Some("dut-a".to_owned());
+        wb.settings.serial.copy_on_select = false;
+        wb.settings.terminal.scroll_on_output = true;
+        let mut buf = TerminalBuffer::new();
+        buf.update_snapshot(
+            1,
+            ScreenSnapshot {
+                rows: numbered_rows(0..200),
+                cursor_row: Some(199),
+                cursor_char: Some(0),
+                ..ScreenSnapshot::default()
+            },
+        );
+        wb.terminals.insert("dut-a".to_owned(), buf);
+        wb.open_dut_tab("dut-a", false);
+        cx.notify();
+    });
+
+    let (start_pos, below_pos, inside_pos) = cx
+        .update_window(harness.window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let scroll = harness
+                .workbench
+                .read(cx)
+                .terminal_scroll
+                .0
+                .borrow()
+                .base_handle
+                .clone();
+            scroll.set_offset(Point::default());
+            window.render_frame(cx);
+            let bounds = scroll.bounds();
+            let start = Point::new(bounds.origin.x + px(40.), bounds.origin.y + px(15.));
+            let below = Point::new(bounds.origin.x + px(220.), bounds.bottom() + px(120.));
+            let inside = Point::new(bounds.origin.x + px(220.), bounds.origin.y + px(100.));
+            (start, below, inside)
+        })
+        .expect("position terminal at top");
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.pointer_down(start_pos, gpui_kit::MouseButton::Left, cx);
+        window.pointer_move(below_pos, Some(gpui_kit::MouseButton::Left), cx);
+        step_drag_frames(window, cx, 20);
+    })
+    .expect("drag below viewport bottom");
+
+    harness.workbench.read_with(cx, |wb, _| {
+        let off_y = f32::from(wb.terminal_scroll.0.borrow().base_handle.offset().y);
+        assert!(
+            off_y < -100.0,
+            "expected downward auto-scroll, got offset_y={off_y}"
+        );
+        assert!(wb.selection_drag_scroll.is_some());
+    });
+
+    // Moving back inside viewport stops auto-scroll immediately while keeping drag active.
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.pointer_move(inside_pos, Some(gpui_kit::MouseButton::Left), cx);
+    })
+    .expect("return pointer inside viewport");
+
+    harness.workbench.read_with(cx, |wb, _| {
+        assert!(wb.selection_drag_scroll.is_none());
+        assert!(
+            wb.terminals["dut-a"]
+                .selection
+                .is_some_and(|sel| sel.dragging)
+        );
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.pointer_up(inside_pos, gpui_kit::MouseButton::Left, cx);
+    })
+    .expect("release selection");
+
+    let expected_span = harness.workbench.read_with(cx, |wb, _| {
+        wb.terminals["dut-a"].selection.unwrap().normalized()
+    });
+
+    // Live serial output arriving after release must preserve frozen tail and selection.
+    harness.workbench.update(cx, |wb, cx| {
+        let buf = wb.terminals.get_mut("dut-a").unwrap();
+        buf.update_snapshot(
+            2,
+            ScreenSnapshot {
+                rows: numbered_rows(50..250),
+                cursor_row: Some(199),
+                cursor_char: Some(0),
+                ..ScreenSnapshot::default()
+            },
+        );
+        cx.notify();
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .expect("render after live output");
+
+    harness.workbench.update(cx, |wb, cx| {
+        let sel = wb.terminals["dut-a"]
+            .selection
+            .expect("selection must survive live output until copied or dismissed");
+        assert_eq!(sel.normalized(), expected_span);
+        assert!(wb.copy_terminal_selection("dut-a", true, cx));
+        assert!(wb.terminals["dut-a"].selection.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn terminal_drag_selection_resumes_across_prepended_history_and_shift_click_extends(
+    cx: &mut TestAppContext,
+) {
+    let harness = open_test_workbench(cx);
+    harness.workbench.update(cx, |wb, cx| {
+        wb.duts = vec![sample_dut("dut-a", "Board Alpha")];
+        wb.selected_dut_id = Some("dut-a".to_owned());
+        wb.settings.serial.copy_on_select = false;
+        let mut buf = TerminalBuffer::new();
+        buf.update_snapshot(
+            1,
+            ScreenSnapshot {
+                rows: numbered_rows(100..200),
+                cursor_row: Some(99),
+                cursor_char: Some(0),
+                ..ScreenSnapshot::default()
+            },
+        );
+        wb.terminals.insert("dut-a".to_owned(), buf);
+        wb.open_dut_tab("dut-a", false);
+        cx.notify();
+    });
+
+    let (start_pos, above_pos, row_height) = cx
+        .update_window(harness.window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let scroll = harness
+                .workbench
+                .read(cx)
+                .terminal_scroll
+                .0
+                .borrow()
+                .base_handle
+                .clone();
+            scroll.set_offset(Point::default());
+            window.render_frame(cx);
+            let bounds = scroll.bounds();
+            let (_, font_size, _) = harness.workbench.read(cx).terminal_font_metrics(window);
+            let row_h = crate::terminal_view::terminal_row_height(font_size, window);
+            (
+                Point::new(bounds.origin.x + px(40.), bounds.origin.y + px(80.)),
+                Point::new(bounds.origin.x + px(40.), px(-40.)),
+                row_h,
+            )
+        })
+        .expect("position terminal at top of frozen tail");
+
+    // Drag upward at row 0 so SelectionDragScroll reaches the top and pauses.
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.pointer_down(start_pos, gpui_kit::MouseButton::Left, cx);
+        window.pointer_move(above_pos, Some(gpui_kit::MouseButton::Left), cx);
+        step_drag_frames(window, cx, 10);
+    })
+    .expect("pause drag scroll at top of tail");
+
+    let (offset_before, sel_before) = harness.workbench.read_with(cx, |wb, _| {
+        let state = wb
+            .selection_drag_scroll
+            .as_ref()
+            .expect("drag scroll state");
+        assert!(!state.scheduled, "expected loop paused at top boundary");
+        (
+            f32::from(wb.terminal_scroll.0.borrow().base_handle.offset().y),
+            wb.terminals["dut-a"].selection.unwrap().normalized(),
+        )
+    });
+
+    // Prepend older rows 0..100 while dragging.
+    harness.workbench.update(cx, |wb, cx| {
+        let added = wb.apply_terminal_history_page(
+            "dut-a",
+            ScreenSnapshot {
+                rows: numbered_rows(0..120),
+                ..ScreenSnapshot::default()
+            },
+            0,
+            0,
+            row_height,
+        );
+        assert_eq!(added, 100);
+        let offset_after = f32::from(wb.terminal_scroll.0.borrow().base_handle.offset().y);
+        assert!(
+            offset_after < offset_before - 1000.0,
+            "expected zero-jump negative offset compensation: before={offset_before}, after={offset_after}"
+        );
+        let sel_after = wb.terminals["dut-a"].selection.unwrap().normalized();
+        assert_eq!(sel_after.0.row, sel_before.0.row + 100);
+        assert_eq!(sel_after.1.row, sel_before.1.row + 100);
+        cx.notify();
+    });
+
+    // Next render resumes SelectionDragScroll upward into rows 0..100.
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        step_drag_frames(window, cx, 15);
+        window.pointer_up(above_pos, gpui_kit::MouseButton::Left, cx);
+    })
+    .expect("resume drag scroll into prepended history");
+
+    harness.workbench.update(cx, |wb, cx| {
+        let sel = wb.terminals["dut-a"].selection.unwrap();
+        let (start, end) = sel.normalized();
+        assert!(
+            start.row < 100,
+            "expected selection to cross into prepended history rows, got start={}",
+            start.row
+        );
+        assert!(
+            end.row >= 100,
+            "expected selection to retain tail anchor row, got end={}",
+            end.row
+        );
+        assert!(wb.copy_terminal_selection("dut-a", true, cx));
+    });
+
+    // Shift+Click extends from a remembered anchor across scrolled screens.
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        let scroll = harness
+            .workbench
+            .read(cx)
+            .terminal_scroll
+            .0
+            .borrow()
+            .base_handle
+            .clone();
+        scroll.set_offset(Point::default());
+        window.render_frame(cx);
+        let bounds = scroll.bounds();
+        let anchor_pos = Point::new(bounds.origin.x + px(40.), bounds.origin.y + px(12.));
+        window.pointer_down(anchor_pos, gpui_kit::MouseButton::Left, cx);
+        window.pointer_up(anchor_pos, gpui_kit::MouseButton::Left, cx);
+
+        scroll.set_offset(Point::new(px(0.), px(-900.)));
+        window.render_frame(cx);
+
+        window.change_modifiers(
+            gpui_kit::Modifiers {
+                shift: true,
+                ..gpui_kit::Modifiers::default()
+            },
+            cx,
+        );
+        let target_pos = Point::new(bounds.origin.x + px(220.), bounds.origin.y + px(120.));
+        window.pointer_down(target_pos, gpui_kit::MouseButton::Left, cx);
+        window.pointer_up(target_pos, gpui_kit::MouseButton::Left, cx);
+    })
+    .expect("shift-click across scrolled screens");
+
+    harness.workbench.update(cx, |wb, cx| {
+        let sel = wb.terminals["dut-a"]
+            .selection
+            .expect("shift-click selection");
+        let (start, end) = sel.normalized();
+        assert_eq!(start.row, 0);
+        assert!(
+            end.row > 30,
+            "expected Shift+Click to span multiple screens, got end={}",
+            end.row
+        );
+        assert!(wb.copy_terminal_selection("dut-a", true, cx));
+    });
+}
+
+#[gpui_kit::test]
+fn side_shell_drag_selection_auto_scrolls_and_copies_across_screens(cx: &mut TestAppContext) {
+    let harness = open_test_workbench(cx);
+    harness.workbench.update(cx, |wb, cx| {
+        wb.duts = vec![sample_dut("dut-a", "Board Alpha")];
+        wb.selected_dut_id = Some("dut-a".to_owned());
+        wb.settings.serial.copy_on_select = false;
+        wb.open_dut_tab("dut-a", false);
+        wb.side_panel.visible = Some(crate::side_panel::ToolPanel::UsbShell);
+        wb.side_panel.shell_open = true;
+        wb.side_panel.dut_id = Some("dut-a".to_owned());
+        wb.side_panel.shell_focus = Some(cx.focus_handle());
+        wb.apply_usb_shell_screen(
+            ScreenSnapshot {
+                rows: numbered_rows(0..120),
+                cursor_row: Some(119),
+                cursor_char: Some(0),
+                ..ScreenSnapshot::default()
+            },
+            false,
+        );
+        cx.notify();
+    });
+
+    let (start_pos, above_pos, initial_off_y) = cx
+        .update_window(harness.window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let wb = harness.workbench.read(cx);
+            let bounds = wb.side_panel.shell_scroll.bounds();
+            assert!(bounds.size.height > px(0.));
+            let off_y = f32::from(wb.side_panel.shell_scroll.offset().y);
+            let start = Point::new(bounds.origin.x + px(40.), bounds.bottom() - px(30.));
+            let above = Point::new(bounds.origin.x + px(40.), px(-30.));
+            (start, above, off_y)
+        })
+        .expect("measure side shell viewport");
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.pointer_down(start_pos, gpui_kit::MouseButton::Left, cx);
+        window.pointer_move(above_pos, Some(gpui_kit::MouseButton::Left), cx);
+        step_drag_frames(window, cx, 20);
+        window.pointer_up(above_pos, gpui_kit::MouseButton::Left, cx);
+    })
+    .expect("drag above side shell viewport");
+
+    harness.workbench.update(cx, |wb, cx| {
+        assert!(wb.selection_drag_scroll.is_none());
+        let after_off_y = f32::from(wb.side_panel.shell_scroll.offset().y);
+        assert!(
+            after_off_y > initial_off_y + 100.0,
+            "expected side shell upward auto-scroll: before={initial_off_y}, after={after_off_y}"
+        );
+        let sel = wb.side_panel.shell_selection.expect("side shell selection");
+        let (start, end) = sel.normalized();
+        assert!(end.row > start.row + 15);
+        assert!(!wb.copy_terminal_selection("dut-a", false, cx));
+        let text = sel
+            .extract_text(120, |r| {
+                wb.side_panel
+                    .shell_screen
+                    .as_ref()
+                    .and_then(|s| s.rows.get(r))
+                    .map(|row| std::borrow::Cow::Borrowed(row.text.as_str()))
+            })
+            .expect("extracted multi-screen shell text");
+        assert!(text.lines().count() > 15);
+    });
 }
