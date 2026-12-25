@@ -93,16 +93,6 @@ pub struct GlobalAlertSettings {
     pub mute_taskbar_alerts: bool,
 }
 
-/// Per-DUT garbled-byte detection switch (`duts.json` `garbledByDut`).
-/// Detection is opt-in: an absent entry means "off", and a map with no enabled
-/// entries is omitted from disk entirely.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GarbledDetection {
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub enabled: bool,
-}
-
 fn global_alerts_is_default(alerts: &GlobalAlertSettings) -> bool {
     alerts == &GlobalAlertSettings::default()
 }
@@ -1371,7 +1361,7 @@ fn default_adb() -> String {
 
 /// Root object of `duts.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DutsFile {
     pub version: u32,
     #[serde(default)]
@@ -1380,10 +1370,6 @@ pub struct DutsFile {
     pub relay_boards: Vec<RelayBoard>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub alerts_by_dut: std::collections::BTreeMap<String, AlertSettings>,
-    /// Per-DUT garbled-byte detection switches; an absent entry means "off"
-    /// and an all-off map is omitted so legacy duts.json round-trips unchanged.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub garbled_by_dut: std::collections::BTreeMap<String, GarbledDetection>,
     /// Saved DUTs whose dedicated MCP listener is disabled.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub disabled_mcp_duts: std::collections::BTreeSet<String>,
@@ -1654,8 +1640,12 @@ fn heartbeat_is_default(heartbeat: &crate::heartbeat::HeartbeatConfig) -> bool {
     heartbeat.is_default()
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "persisted camelCase JSON flags for independent per-DUT serial options"
+)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SerialConfig {
     pub host: String,
     pub port: String,
@@ -1679,6 +1669,31 @@ pub struct SerialConfig {
     /// human typing. Defaults to `true` (omitted on serialize when `true`).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub highlight_agent_commands: bool,
+    /// Protect disk serial logs, VT terminal, and boot learning from garbled RX
+    /// caused by baud-rate mismatches. Defaults to `true` (omitted when `true`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub garble_guard: bool,
+}
+
+/// Minimum supported serial baud rate.
+pub const MIN_SERIAL_BAUD: u32 = 1;
+/// Maximum supported serial baud rate.
+pub const MAX_SERIAL_BAUD: u32 = 10_000_000;
+/// Default TTL for temporary MCP Agent baud-rate overrides (seconds).
+pub const DEFAULT_BAUD_OVERRIDE_TTL_SECS: u64 = 180;
+/// Minimum allowed TTL for temporary MCP Agent baud-rate overrides (seconds).
+pub const MIN_BAUD_OVERRIDE_TTL_SECS: u64 = 15;
+/// Maximum allowed TTL for temporary MCP Agent baud-rate overrides (seconds).
+pub const MAX_BAUD_OVERRIDE_TTL_SECS: u64 = 600;
+/// Default passive RX verification window after `serial_set_baud` (ms).
+pub const DEFAULT_BAUD_VERIFY_MS: u64 = 300;
+/// Maximum passive RX verification window after `serial_set_baud` (ms).
+pub const MAX_BAUD_VERIFY_MS: u64 = 3_000;
+
+/// Return `true` when `baud` is within the supported serial baud-rate range.
+#[must_use]
+pub const fn is_valid_serial_baud(baud: u32) -> bool {
+    baud >= MIN_SERIAL_BAUD && baud <= MAX_SERIAL_BAUD
 }
 
 pub const DEFAULT_BOOT_SIMILARITY: u8 =
@@ -2207,6 +2222,32 @@ mod tests {
         assert!(!decoded_off.highlight_agent_commands);
     }
 
+    #[test]
+    fn serial_config_garble_guard_defaults_true_and_omits_when_true() {
+        let mut cfg: SerialConfig = serde_json::from_value(serde_json::json!({
+            "host": "local",
+            "port": "COM8",
+            "baud": 115_200,
+            "format": "8N1"
+        }))
+        .unwrap();
+        assert!(cfg.garble_guard);
+        let encoded_default = serde_json::to_value(&cfg).unwrap();
+        assert!(encoded_default.get("garbleGuard").is_none());
+
+        cfg.garble_guard = false;
+        let encoded_off = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(encoded_off["garbleGuard"], serde_json::json!(false));
+        let decoded_off: SerialConfig = serde_json::from_value(encoded_off).unwrap();
+        assert!(!decoded_off.garble_guard);
+
+        assert!(!is_valid_serial_baud(0));
+        assert!(is_valid_serial_baud(115_200));
+        assert!(is_valid_serial_baud(1_500_000));
+        assert!(is_valid_serial_baud(MAX_SERIAL_BAUD));
+        assert!(!is_valid_serial_baud(MAX_SERIAL_BAUD + 1));
+    }
+
     /// UT for `SerialSettings::agent_command_marker` validation, omission, and roundtrip.
     /// # Brief
     /// 1. Confirm default settings omit `agentCommandMarker` and `agentRuleDismissed`.
@@ -2527,18 +2568,6 @@ mod tests {
     }
 
     #[test]
-    fn garbled_detection_enabled_only_serializes_when_true() {
-        assert_eq!(
-            serde_json::to_value(GarbledDetection { enabled: true }).unwrap(),
-            serde_json::json!({"enabled": true})
-        );
-        assert_eq!(
-            serde_json::to_value(GarbledDetection { enabled: false }).unwrap(),
-            serde_json::json!({})
-        );
-    }
-
-    #[test]
     fn terminal_scroll_settings_roundtrip_camel_case_and_skip_false_scroll_on_output() {
         let legacy: TerminalSettings = serde_json::from_str("{}").unwrap();
         assert!(!legacy.scroll_on_output);
@@ -2640,7 +2669,6 @@ mod tests {
             hosts: Vec::new(),
             relay_boards: Vec::new(),
             alerts_by_dut: std::collections::BTreeMap::new(),
-            garbled_by_dut: std::collections::BTreeMap::new(),
             disabled_mcp_duts: std::collections::BTreeSet::new(),
             mcp_loopback_only_duts: std::collections::BTreeSet::new(),
             duts: Vec::new(),

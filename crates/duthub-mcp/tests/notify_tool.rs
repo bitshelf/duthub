@@ -265,7 +265,7 @@ async fn endpoint_without_a_notifier_hides_and_rejects_notify_user() {
     task.abort();
 }
 
-/// With a notifier the endpoint exposes 22 tools and a notice without a DUT
+/// With a notifier the endpoint exposes 23 tools and a notice without a DUT
 /// binds to the listener's DUT.
 #[tokio::test]
 async fn dut_bound_endpoint_lists_all_tools_and_queues_a_notice() {
@@ -289,7 +289,7 @@ async fn dut_bound_endpoint_lists_all_tools_and_queues_a_notice() {
 
     let tools = client.list_all_tools().await.expect("tools/list");
     let names = tool_names(&tools);
-    assert_eq!(names.len(), 22, "{names:?}");
+    assert_eq!(names.len(), 23, "{names:?}");
     assert!(
         names.iter().any(|name| name == "list_com_ports"),
         "{names:?}"
@@ -297,6 +297,10 @@ async fn dut_bound_endpoint_lists_all_tools_and_queues_a_notice() {
     assert!(names.iter().any(|name| name == NOTIFY), "{names:?}");
     assert!(names.iter().any(|name| name == "dut_control"), "{names:?}");
     assert!(names.iter().any(|name| name == "serial_exec"), "{names:?}");
+    assert!(
+        names.iter().any(|name| name == "serial_set_baud"),
+        "{names:?}"
+    );
     assert!(names.iter().any(|name| name == "adb_exec"), "{names:?}");
     assert!(
         names.iter().any(|name| name == "agent_feedback"),
@@ -593,6 +597,15 @@ async fn evidence_scope_rejects_notify_user() {
         .await
         .expect_err("evidence surface has no notify tool");
     assert!(error.contains("EVIDENCE_SCOPE_ONLY"), "{error}");
+
+    let baud_err = call(
+        &client,
+        "serial_set_baud",
+        json!({"dutId": "dut-a", "baud": 1_500_000}),
+    )
+    .await
+    .expect_err("evidence surface has no serial_set_baud tool");
+    assert!(baud_err.contains("EVIDENCE_SCOPE_ONLY"), "{baud_err}");
 
     client.cancel().await.ok();
     server_task.abort();

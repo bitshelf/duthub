@@ -1075,6 +1075,78 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn render_baud_override_banner(
+        dut_id: &str,
+        info: &duthub_core::ipc::BaudOverrideInfo,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let now_ms = duthub_core::audit::unix_ms();
+        let remain_secs = info.expires_at_unix_ms.saturating_sub(now_ms) / 1000;
+        let remain = if remain_secs >= 60 {
+            format!("{}m{}s", remain_secs / 60, remain_secs % 60)
+        } else {
+            format!("{remain_secs}s")
+        };
+        let mut msg = i18n::message(
+            "baudOverrideBanner",
+            &[
+                ("baud", &info.baud.to_string()),
+                ("defaultBaud", &info.configured_baud.to_string()),
+                ("remaining", &remain),
+            ],
+        );
+        if let Some(reason) = info.reason.as_deref().filter(|s| !s.is_empty()) {
+            msg.push_str(" — ");
+            msg.push_str(reason);
+        }
+        let revert_dut = dut_id.to_owned();
+        let default_baud = info.configured_baud;
+        div()
+            .id("terminal-baud-override-banner")
+            .test_support()
+            .px(px(12.))
+            .py(px(6.))
+            .bg(gpui_kit::Rgba {
+                a: 0.14,
+                ..p.accent
+            })
+            .border_b_1()
+            .border_color(p.accent)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(icon("bolt").size(px(14.)).text_color(p.accent))
+            .child(div().text_xs().text_color(p.text).child(msg))
+            .child(
+                Button::new("baud-override-revert")
+                    .compact()
+                    .label(SharedString::from(i18n::message(
+                        "baudOverrideRevert",
+                        &[("baud", &default_baud.to_string())],
+                    )))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        match this.core.session_revert_baud(&revert_dut) {
+                            Ok(outcome) => {
+                                this.refresh_config();
+                                this.status_toast = Some(i18n::message(
+                                    "baudOverrideReverted",
+                                    &[("baud", &outcome.baud.to_string())],
+                                ));
+                            }
+                            Err(err) => {
+                                this.status_toast = Some(i18n::message(
+                                    "baudSwitchFailed",
+                                    &[("error", &err.to_string())],
+                                ));
+                            }
+                        }
+                        cx.notify();
+                    })),
+            )
+    }
+
     pub(crate) fn render_garble_banner(
         dut_id: &str,
         stats: &GarbledStats,
@@ -1082,10 +1154,23 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let pct = control_percent_text(stats.control_permille);
-        let msg = format!(
-            "{} ({pct}%)",
-            i18n::message("garbledNoticeDetail", &[("percent", &pct)])
-        );
+        let msg = if stats.log_guard_paused {
+            let suppressed = if stats.suppressed_log_bytes >= 1024 {
+                let tenths = stats.suppressed_log_bytes.saturating_mul(10) / 1024;
+                format!("{}.{} KiB", tenths / 10, tenths % 10)
+            } else {
+                format!("{} B", stats.suppressed_log_bytes)
+            };
+            i18n::message(
+                "garbledLogPausedDetail",
+                &[("percent", &pct), ("suppressed", &suppressed)],
+            )
+        } else {
+            format!(
+                "{} ({pct}%)",
+                i18n::message("garbledNoticeDetail", &[("percent", &pct)])
+            )
+        };
         let mut row = div()
             .px(px(12.))
             .py(px(6.))
@@ -1106,8 +1191,17 @@ impl Workbench {
                     .compact()
                     .label(SharedString::from(baud.to_string()))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.core.session_set_baud(&target_dut, baud).is_ok() {
-                            this.status_toast = Some(format!("{target_dut} @ {baud}"));
+                        match this.core.session_set_baud(&target_dut, baud) {
+                            Ok(_) => {
+                                this.refresh_config();
+                                this.status_toast = Some(format!("{target_dut} @ {baud}"));
+                            }
+                            Err(err) => {
+                                this.status_toast = Some(i18n::message(
+                                    "baudSwitchFailed",
+                                    &[("error", &err.to_string())],
+                                ));
+                            }
                         }
                         cx.notify();
                     })),
@@ -1186,8 +1280,13 @@ impl Workbench {
             .terminals
             .get(dut_id)
             .and_then(|b| b.snapshot.as_ref())
-            .filter(|s| s.garbled.level == GarbleLevel::Garbled)
+            .filter(|s| s.garbled.level == GarbleLevel::Garbled || s.garbled.log_guard_paused)
             .map(|s| s.garbled.clone());
+        let baud_override_info = self
+            .terminals
+            .get(dut_id)
+            .and_then(|b| b.snapshot.as_ref())
+            .and_then(|s| s.baud_override.clone());
         let device_cursor_style = self
             .terminals
             .get(dut_id)
@@ -1439,6 +1538,9 @@ impl Workbench {
             .and_then(|lease| Self::render_lease_banner(dut_id, lease, p, cx));
         let find_open = self.find.open;
         let find_bar = find_open.then(|| self.render_find_bar(p, window, cx).into_any_element());
+        let baud_override_bar = baud_override_info
+            .as_ref()
+            .map(|info| Self::render_baud_override_banner(dut_id, info, p, cx).into_any_element());
         let garble_bar = garbled_stats
             .as_ref()
             .map(|stats| Self::render_garble_banner(dut_id, stats, p, cx).into_any_element());
@@ -1451,6 +1553,9 @@ impl Workbench {
             .w_full()
             .bg(p.term);
         if let Some(bar) = lease_bar {
+            root = root.child(bar);
+        }
+        if let Some(bar) = baud_override_bar {
             root = root.child(bar);
         }
         if let Some(bar) = garble_bar {

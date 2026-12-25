@@ -13,9 +13,7 @@ use std::time::Instant;
 
 use duthub_core::agent_config::{AgentBindingsFile, AgentDefinition, AgentsFile};
 use duthub_core::alerts::AlertSource;
-use duthub_core::model::{
-    AlertSettings, DownloadProxyMode, DutConfig, GarbledDetection, PromptRule,
-};
+use duthub_core::model::{AlertSettings, DownloadProxyMode, DutConfig, PromptRule};
 use duthub_proto::dto::{
     ExportedClientConfigDto, HeartbeatStatusDto, LeaseStatusDto, MediaDeviceChoicesDto,
     SandboxStatusDto, UsbDeviceDto, VideoModesDto,
@@ -771,11 +769,10 @@ pub fn alerts_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Wor
     if !enabled {
         return header.render(w, None, p, cx);
     }
-    let garbled_on = w
-        .duts_file
-        .garbled_by_dut
-        .get(&id)
-        .is_some_and(|g| g.enabled);
+    let garbled_on = !settings
+        .suppressed_sources
+        .iter()
+        .any(|key| key == AlertSource::SerialGarbled.key());
     let garbled_id = id.clone();
     let agent_notice_on = !settings
         .suppressed_sources
@@ -791,7 +788,14 @@ pub fn alerts_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Wor
             "",
             toggle("opt-serial-garbled", garbled_on, p).on_click(cx.listener(
                 move |this, checked: &bool, _, cx| {
-                    this.edit_dut_garbled_detection(&garbled_id, *checked);
+                    let source = AlertSource::SerialGarbled;
+                    this.edit_dut_alerts(&garbled_id, |cfg| {
+                        if *checked {
+                            cfg.suppressed_sources.retain(|key| key != source.key());
+                        } else if !cfg.suppressed_sources.iter().any(|key| key == source.key()) {
+                            cfg.suppressed_sources.push(source.key().into());
+                        }
+                    });
                     cx.notify();
                 },
             )),
@@ -886,18 +890,6 @@ impl Workbench {
             .entry(dut_id.to_owned())
             .or_default();
         update(cfg);
-        if self.is_live() {
-            let _ = self
-                .core
-                .config_save_duts(&self.duts_file, Some(self.duts_revision));
-            self.refresh_config();
-        }
-    }
-
-    pub(crate) fn edit_dut_garbled_detection(&mut self, dut_id: &str, enabled: bool) {
-        self.duts_file
-            .garbled_by_dut
-            .insert(dut_id.to_owned(), GarbledDetection { enabled });
         if self.is_live() {
             let _ = self
                 .core

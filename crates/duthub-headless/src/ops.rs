@@ -982,6 +982,7 @@ impl DaemonCore {
                 reference_similarity: None,
                 split_logs: false,
                 highlight_agent_commands: true,
+                garble_guard: true,
             },
             adb: AdbConfig::default(),
             relay: RelayConfig::UsbSerial {

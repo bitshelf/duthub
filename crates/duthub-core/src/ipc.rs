@@ -64,16 +64,48 @@ pub enum GarbleLevel {
     Garbled,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires reference predicate"
+)]
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 /// Garbled-byte statistics carried by every screen snapshot. All integers:
 /// `ScreenSnapshot` derives `Eq`, so no floats are allowed here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct GarbledStats {
     pub level: GarbleLevel,
-    /// Unexpected control bytes per mille of the sliding window.
+    /// Unexpected control bytes and invalid UTF-8 bytes per mille of the window.
     pub control_permille: u16,
-    /// Number of raw bytes currently in the window.
+    /// Number of raw bytes currently in the sliding window.
     pub window_bytes: u32,
+    /// True while disk log persistence is paused by the garble log guard.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub log_guard_paused: bool,
+    /// Raw bytes suppressed from disk logging during the current/latest garble episode.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub suppressed_log_bytes: u64,
+}
+
+/// Metadata describing an active temporary MCP Agent baud-rate override.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaudOverrideInfo {
+    /// Active temporary baud rate currently applied to the live serial session.
+    pub baud: u32,
+    /// Human-configured baseline baud rate stored in `duts.json`.
+    pub configured_baud: u32,
+    /// Unix timestamp (ms) when the override expires and auto-reverts.
+    pub expires_at_unix_ms: u64,
+    /// Optional label identifying the Agent or session holding the override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    /// Optional sanitized reason provided when requesting the override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Terminal screen snapshot pushed from the terminal emulator to the UI.
@@ -96,6 +128,9 @@ pub struct ScreenSnapshot {
     /// and the UI must not read them as a serial baud-rate signal.
     #[serde(default)]
     pub garbled: GarbledStats,
+    /// Active temporary MCP Agent baud override metadata, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baud_override: Option<BaudOverrideInfo>,
 }
 
 /// Event payload streamed to the UI.
@@ -195,14 +230,55 @@ mod tests {
                 level: GarbleLevel::Watch,
                 control_permille: 42,
                 window_bytes: 4096,
+                log_guard_paused: false,
+                suppressed_log_bytes: 0,
             },
+            baud_override: None,
         };
         let json = serde_json::to_string(&screen).unwrap();
         let value = serde_json::to_value(&screen).unwrap();
         assert!(value["rows"][0].get("wrapped").is_none());
+        assert!(value["garbled"].get("logGuardPaused").is_none());
+        assert!(value["garbled"].get("suppressedLogBytes").is_none());
+        assert!(value.get("baudOverride").is_none());
         let back: ScreenSnapshot = serde_json::from_str(&json).unwrap();
         assert_eq!(screen, back);
         assert_eq!(value["garbled"]["controlPermille"], serde_json::json!(42));
+
+        let guarded = ScreenSnapshot {
+            garbled: GarbledStats {
+                level: GarbleLevel::Garbled,
+                control_permille: 640,
+                window_bytes: 1024,
+                log_guard_paused: true,
+                suppressed_log_bytes: 12_345,
+            },
+            baud_override: Some(BaudOverrideInfo {
+                baud: 1_500_000,
+                configured_baud: 115_200,
+                expires_at_unix_ms: 1_700_000_180_000,
+                holder: Some("agent-1".into()),
+                reason: Some("u-boot 1.5M".into()),
+            }),
+            ..ScreenSnapshot::default()
+        };
+        let guarded_json = serde_json::to_value(&guarded).unwrap();
+        assert_eq!(
+            guarded_json["garbled"]["logGuardPaused"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            guarded_json["garbled"]["suppressedLogBytes"],
+            serde_json::json!(12_345)
+        );
+        assert_eq!(
+            guarded_json["baudOverride"]["configuredBaud"],
+            serde_json::json!(115_200)
+        );
+        assert_eq!(
+            serde_json::from_value::<ScreenSnapshot>(guarded_json).unwrap(),
+            guarded
+        );
 
         let wrapped_row = ScreenRow {
             text: "part1 ".into(),

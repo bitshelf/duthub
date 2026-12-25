@@ -694,6 +694,7 @@ mod tests {
                 reference_similarity: None,
                 split_logs: false,
                 highlight_agent_commands: true,
+                garble_guard: true,
             },
             adb: duthub_core::model::AdbConfig::default(),
             relay: binding,

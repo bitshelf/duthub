@@ -57,12 +57,17 @@ fn due_key_note(last: Option<&(Vec<u8>, Instant)>, bytes: &[u8], now: Instant) -
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "session actor receives owned channel, port config, shared state flags, and VT bounds"
+)]
 pub async fn run_real_session(
     ctx: SessionCtx,
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
     port: String,
     baud: u32,
     opened_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    active_baud: std::sync::Arc<std::sync::atomic::AtomicU32>,
     scrollback_rows: usize,
     snapshot_max_rows: usize,
 ) {
@@ -73,11 +78,15 @@ pub async fn run_real_session(
     let mut screen_dirty = false;
 
     let mut current_baud = baud;
+    active_baud.store(current_baud, std::sync::atomic::Ordering::Release);
     let mut ending = LineEnding::default();
     let mut attempt: u32 = 0;
     let mut ever_opened = false;
     // The bytes and time of the last key annotation, to space out repeats.
     let mut last_key_note: Option<(Vec<u8>, Instant)> = None;
+    let mut pending_baud_reply: Option<
+        tokio::sync::oneshot::Sender<duthub_core::DeviceResult<()>>,
+    > = None;
 
     'reconnect: loop {
         // Open the serial device. Print the attempt first so the terminal reads
@@ -89,6 +98,11 @@ pub async fn run_real_session(
                 Err(err) => {
                     ctx.emit_text(&connect_failed_notice(&port, &err), ChunkStyle::Error);
                     ctx.emit_disconnected(&format!("{SERIAL_OPEN_FAILED_REASON_PREFIX}{err}"));
+                    if let Some(reply) = pending_baud_reply.take() {
+                        let _ = reply.send(Err(duthub_core::DeviceError::Invalid(format!(
+                            "failed to open {port} @ {current_baud}: {err}"
+                        ))));
+                    }
                     // Report the initial open failure once and exit.
                     // This avoids flooding the log when the port is already in use.
                     // After a successful connection, use backoff for a disconnect or failed reopen.
@@ -97,14 +111,42 @@ pub async fn run_real_session(
                     }
                     attempt += 1;
                     let backoff = reconnect_backoff(attempt, RECONNECT_BASE, RECONNECT_MAX);
-                    ctx.reconnect_wait(backoff).await;
+                    if let Some(cmd) = tokio::select! {
+                        () = ctx.reconnect_wait(backoff) => None,
+                        cmd = cmd_rx.recv() => Some(cmd),
+                    } {
+                        match cmd {
+                            None | Some(SessionCommand::Close) => return,
+                            Some(SessionCommand::SetBaud {
+                                baud: new_baud,
+                                reply,
+                            }) => {
+                                current_baud = new_baud;
+                                pending_baud_reply = reply;
+                                attempt = 0;
+                            }
+                            Some(SessionCommand::RefreshScreen) => {
+                                if let Some(snap) = vt
+                                    .tick_snapshot(Instant::now(), true, snapshot_max_rows)
+                                    .await
+                                {
+                                    ctx.emit_screen(snap);
+                                }
+                            }
+                            Some(_) => {}
+                        }
+                    }
                     continue 'reconnect;
                 }
             };
         attempt = 0;
         ever_opened = true;
+        active_baud.store(current_baud, std::sync::atomic::Ordering::Release);
         opened_flag.store(true, std::sync::atomic::Ordering::Relaxed);
         ctx.emit_text(SERIAL_CONNECTED_NOTICE, ChunkStyle::Dim);
+        if let Some(reply) = pending_baud_reply.take() {
+            let _ = reply.send(Ok(()));
+        }
 
         // Handle serial reads and snapshot ticks, and dispatch pending commands in order.
         // Batch consecutive keyboard input that shares the same lease.
@@ -126,16 +168,32 @@ pub async fn run_real_session(
                             }
                             Ok(n) => {
                                 let span = tracing::info_span!("serial.receive", bytes = n);
-                                // Pass RX bytes to the session log and serial event bus.
-                                span.in_scope(|| ctx.emit_raw(&buf[..n]));
-                                // Feed the bytes into the emulator for echo, cursor updates, and ANSI behavior.
+                                // Filter RX bytes through the garble log guard before disk/bus/VT.
+                                let raw = span.in_scope(|| ctx.emit_raw(&buf[..n]));
                                 let now = Instant::now();
-                                if last_snapshot
-                                    .is_none_or(|last| now.duration_since(last) >= SNAPSHOT_TICK)
-                                {
+                                if let Some(vt_bytes) = raw.vt_bytes {
+                                    if last_snapshot
+                                        .is_none_or(|last| now.duration_since(last) >= SNAPSHOT_TICK)
+                                    {
+                                        if let Some(snap) = vt
+                                            .feed_and_snapshot(vt_bytes, snapshot_max_rows)
+                                            .instrument(span)
+                                            .await
+                                        {
+                                            ctx.emit_screen(snap);
+                                            screen_dirty = false;
+                                            last_snapshot = Some(now);
+                                            snapshot_tick.reset();
+                                        } else {
+                                            screen_dirty = true;
+                                        }
+                                    } else {
+                                        vt.feed(vt_bytes).instrument(span).await;
+                                        screen_dirty = true;
+                                    }
+                                } else if raw.force_snapshot {
                                     if let Some(snap) = vt
-                                        .feed_and_snapshot(buf[..n].to_vec(), snapshot_max_rows)
-                                        .instrument(span)
+                                        .tick_snapshot(now, true, snapshot_max_rows)
                                         .await
                                     {
                                         ctx.emit_screen(snap);
@@ -145,9 +203,6 @@ pub async fn run_real_session(
                                     } else {
                                         screen_dirty = true;
                                     }
-                                } else {
-                                    vt.feed(buf[..n].to_vec()).instrument(span).await;
-                                    screen_dirty = true;
                                 }
                                 continue 'event;
                             }
@@ -164,6 +219,15 @@ pub async fn run_real_session(
                             Some(c) => c,
                         },
                         _ = snapshot_tick.tick() => {
+                            if ctx.garble_needs_quiet_poll() {
+                                let quiet = ctx.poll_garble_quiet();
+                                if let Some(vt_bytes) = quiet.vt_bytes {
+                                    vt.feed(vt_bytes).await;
+                                    screen_dirty = true;
+                                } else if quiet.force_snapshot {
+                                    screen_dirty = true;
+                                }
+                            }
                             if let Some(snap) = vt
                                 .tick_snapshot(Instant::now(), screen_dirty, snapshot_max_rows)
                                 .await
@@ -296,21 +360,102 @@ pub async fn run_real_session(
                         ChunkStyle::Dim,
                     );
                 }
-                SessionCommand::SetBaud(new_baud) => {
-                    // Close the handle before reopening at the requested speed.
-                    current_baud = new_baud;
-                    // Bytes sampled at the old baud rate say nothing about the
-                    // new one; clear the window before reconnecting.
-                    ctx.reset_garble();
+                SessionCommand::RefreshScreen => {
+                    let now = Instant::now();
+                    if let Some(snap) = vt.tick_snapshot(now, true, snapshot_max_rows).await {
+                        screen_dirty = false;
+                        ctx.emit_screen(snap);
+                        last_snapshot = Some(now);
+                        snapshot_tick.reset();
+                    } else {
+                        screen_dirty = true;
+                    }
+                }
+                SessionCommand::SetBaud {
+                    baud: new_baud,
+                    reply,
+                } => {
+                    let prev_baud = current_baud;
                     let _ = stream.shutdown().await;
-                    continue 'reconnect;
+                    drop(stream);
+                    ctx.emit_text(&connecting_notice(&port, new_baud), ChunkStyle::Dim);
+                    match tokio_serial::SerialStream::open(&tokio_serial::new(&port, new_baud)) {
+                        Ok(reopened) => {
+                            current_baud = new_baud;
+                            active_baud.store(new_baud, std::sync::atomic::Ordering::Release);
+                            ctx.reset_garble_for_baud(prev_baud, new_baud);
+                            ctx.emit_text(SERIAL_CONNECTED_NOTICE, ChunkStyle::Dim);
+                            stream = reopened;
+                            let now = Instant::now();
+                            if let Some(snap) = vt.tick_snapshot(now, true, snapshot_max_rows).await
+                            {
+                                screen_dirty = false;
+                                ctx.emit_screen(snap);
+                                last_snapshot = Some(now);
+                                snapshot_tick.reset();
+                            }
+                            if let Some(tx) = reply {
+                                let _ = tx.send(Ok(()));
+                            }
+                        }
+                        Err(err) => {
+                            ctx.emit_text(&connect_failed_notice(&port, &err), ChunkStyle::Error);
+                            let open_err = duthub_core::DeviceError::Invalid(format!(
+                                "failed to open {port} @ {new_baud}: {err}"
+                            ));
+                            // Restore the previous working handle when the adapter rejects `new_baud`.
+                            if let Ok(restored) = tokio_serial::SerialStream::open(
+                                &tokio_serial::new(&port, prev_baud),
+                            ) {
+                                ctx.emit_text(
+                                    &format!(
+                                        "[serial] reverted {port} back to {prev_baud} baud after reopen failure"
+                                    ),
+                                    ChunkStyle::Dim,
+                                );
+                                stream = restored;
+                                if let Some(tx) = reply {
+                                    let _ = tx.send(Err(open_err));
+                                }
+                            } else {
+                                if let Some(tx) = reply {
+                                    let _ = tx.send(Err(open_err));
+                                }
+                                continue 'reconnect;
+                            }
+                        }
+                    }
                 }
             }
         }
-        // Retry after a disconnect. A manual reconnect can wake the backoff early.
+        // Retry after a disconnect. A manual reconnect or baud change can wake the backoff early.
         attempt += 1;
         let backoff = reconnect_backoff(attempt, RECONNECT_BASE, RECONNECT_MAX);
-        ctx.reconnect_wait(backoff).await;
+        if let Some(cmd) = tokio::select! {
+            () = ctx.reconnect_wait(backoff) => None,
+            cmd = cmd_rx.recv() => Some(cmd),
+        } {
+            match cmd {
+                None | Some(SessionCommand::Close) => return,
+                Some(SessionCommand::SetBaud {
+                    baud: new_baud,
+                    reply,
+                }) => {
+                    current_baud = new_baud;
+                    pending_baud_reply = reply;
+                    attempt = 0;
+                }
+                Some(SessionCommand::RefreshScreen) => {
+                    if let Some(snap) = vt
+                        .tick_snapshot(Instant::now(), true, snapshot_max_rows)
+                        .await
+                    {
+                        ctx.emit_screen(snap);
+                    }
+                }
+                Some(_) => {}
+            }
+        }
     }
 }
 

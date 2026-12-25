@@ -484,6 +484,7 @@ impl Workbench {
                 reference_log: None,
                 reference_similarity: None,
                 highlight_agent_commands: true,
+                garble_guard: true,
             },
             adb: duthub_core::model::AdbConfig::default(),
             relay: RelayConfig::Disabled,

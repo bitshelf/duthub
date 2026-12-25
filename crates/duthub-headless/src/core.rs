@@ -270,6 +270,351 @@ impl HostEvents for AgentEventBridge {
 }
 
 /// Transport-agnostic headless core owning every daemon subsystem.
+#[derive(Debug)]
+struct ActiveBaudOverride {
+    info: duthub_core::ipc::BaudOverrideInfo,
+    expires_at: Instant,
+    bound_lease_id: Option<String>,
+    bound_lease_generation: Option<u64>,
+}
+
+/// Coordinates temporary, TTL-leased Agent baud-rate overrides against the
+/// human-configured canonical `dut.serial.baud` baseline in `duts.json`.
+#[derive(Debug)]
+pub(crate) struct BaudOverrideManager {
+    config: Arc<ConfigStore>,
+    device: Arc<DeviceService>,
+    audit: Arc<AuditSink>,
+    entries: Mutex<HashMap<String, ActiveBaudOverride>>,
+    last_configured_baud: Mutex<HashMap<String, u32>>,
+}
+
+impl BaudOverrideManager {
+    fn new(config: Arc<ConfigStore>, device: Arc<DeviceService>, audit: Arc<AuditSink>) -> Self {
+        Self {
+            config,
+            device,
+            audit,
+            entries: Mutex::new(HashMap::new()),
+            last_configured_baud: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn active_info(&self, dut_id: &str) -> Option<duthub_core::ipc::BaudOverrideInfo> {
+        lock_unpoisoned(&self.entries)
+            .get(dut_id)
+            .map(|entry| entry.info.clone())
+    }
+
+    fn has_any(&self) -> bool {
+        !lock_unpoisoned(&self.entries).is_empty()
+    }
+
+    fn configured_baud(&self, dut_id: &str) -> Result<u32, String> {
+        self.config
+            .duts()
+            .duts
+            .into_iter()
+            .find(|dut| dut.id == dut_id)
+            .map(|dut| dut.serial.baud)
+            .ok_or_else(|| format!("DUT not found: {dut_id}"))
+    }
+
+    /// Clear any active temporary override and its snapshot badge without touching hardware.
+    fn clear_entry(&self, dut_id: &str) -> Option<ActiveBaudOverride> {
+        let removed = lock_unpoisoned(&self.entries).remove(dut_id);
+        if removed.is_some() {
+            self.device.set_baud_override_badge(dut_id, None);
+        }
+        removed
+    }
+
+    /// Apply a temporary TTL-leased Agent baud override. Never mutates `duts.json`.
+    pub(crate) fn apply_agent_override(
+        &self,
+        dut_id: &str,
+        baud: u32,
+        ttl_secs: u64,
+        holder: Option<String>,
+        reason: Option<String>,
+        bound_lease: Option<(String, u64)>,
+    ) -> Result<duthub_core::BaudSwitchOutcome, String> {
+        if !duthub_core::model::is_valid_serial_baud(baud) {
+            return Err(format!(
+                "INVALID_BAUD: baud {baud} is outside {}..={}",
+                duthub_core::model::MIN_SERIAL_BAUD,
+                duthub_core::model::MAX_SERIAL_BAUD
+            ));
+        }
+        let configured_baud = self.configured_baud(dut_id)?;
+        let Some(previous_baud) = self.device.active_baud(dut_id) else {
+            return Err(format!(
+                "SESSION_NOT_OPEN: serial session for DUT '{dut_id}' is not open"
+            ));
+        };
+        if baud == configured_baud {
+            return self.revert_agent_override(dut_id, "agent_matched_configured");
+        }
+        if previous_baud != baud {
+            self.device
+                .set_baud_checked(dut_id, baud)
+                .map_err(|err| format!("BAUD_SWITCH_FAILED: {err}"))?;
+        }
+        let clamped_ttl = ttl_secs.clamp(
+            duthub_core::model::MIN_BAUD_OVERRIDE_TTL_SECS,
+            duthub_core::model::MAX_BAUD_OVERRIDE_TTL_SECS,
+        );
+        let expires_at = Instant::now() + Duration::from_secs(clamped_ttl);
+        let expires_at_unix_ms = unix_ms().saturating_add(clamped_ttl.saturating_mul(1_000));
+        let info = duthub_core::ipc::BaudOverrideInfo {
+            baud,
+            configured_baud,
+            expires_at_unix_ms,
+            holder,
+            reason,
+        };
+        let (bound_lease_id, bound_lease_generation) = match bound_lease {
+            Some((id, generation)) => (Some(id), Some(generation)),
+            None => (None, None),
+        };
+        lock_unpoisoned(&self.entries).insert(
+            dut_id.to_owned(),
+            ActiveBaudOverride {
+                info: info.clone(),
+                expires_at,
+                bound_lease_id,
+                bound_lease_generation,
+            },
+        );
+        self.device
+            .set_baud_override_badge(dut_id, Some(info.clone()));
+        let detail = format!(
+            "temporary override {previous_baud} -> {baud} (baseline {configured_baud}, ttl={clamped_ttl}s){}",
+            info.reason
+                .as_deref()
+                .map_or_else(String::new, |r| format!(" reason={r}"))
+        );
+        self.device
+            .emit_session_note(dut_id, &format!("[serial] [baud-override] {detail}"));
+        self.audit.record(
+            "serial.baud_override",
+            None,
+            None,
+            Some(dut_id),
+            duthub_core::audit::AuditOutcome::Ok,
+            Some(&detail),
+        );
+        Ok(duthub_core::BaudSwitchOutcome {
+            previous_baud,
+            baud,
+            configured_baud,
+            applied_live: true,
+            persisted: false,
+            baud_override: Some(info),
+        })
+    }
+
+    /// Revert any active temporary baud override back to the human-configured baseline.
+    pub(crate) fn revert_agent_override(
+        &self,
+        dut_id: &str,
+        reason: &str,
+    ) -> Result<duthub_core::BaudSwitchOutcome, String> {
+        let configured_baud = self.configured_baud(dut_id)?;
+        let active_opt = self.device.active_baud(dut_id);
+        let previous_baud = active_opt.unwrap_or(configured_baud);
+        let had_override = self.clear_entry(dut_id).is_some();
+        let mut applied_live = false;
+        if let Some(active) = active_opt
+            && active != configured_baud
+        {
+            self.device
+                .set_baud_checked(dut_id, configured_baud)
+                .map_err(|err| format!("BAUD_SWITCH_FAILED: {err}"))?;
+            applied_live = true;
+            self.device.emit_session_note(
+                dut_id,
+                &format!(
+                    "[serial] [baud-override] reverted {active} -> {configured_baud} ({reason})"
+                ),
+            );
+        }
+        if had_override || applied_live {
+            self.audit.record(
+                "serial.baud_revert",
+                None,
+                None,
+                Some(dut_id),
+                duthub_core::audit::AuditOutcome::Ok,
+                Some(&format!(
+                    "reverted {previous_baud} -> {configured_baud} ({reason})"
+                )),
+            );
+        }
+        Ok(duthub_core::BaudSwitchOutcome {
+            previous_baud,
+            baud: configured_baud,
+            configured_baud,
+            applied_live,
+            persisted: false,
+            baud_override: None,
+        })
+    }
+
+    /// Apply a human-initiated baud change (optionally persisted to `duts.json`).
+    /// Clears any active temporary Agent override on `dut_id`.
+    pub(crate) fn set_human_baud(
+        &self,
+        dut_id: &str,
+        baud: u32,
+        persist: bool,
+    ) -> Result<
+        (
+            duthub_core::BaudSwitchOutcome,
+            Option<crate::config::ConfigRevisions>,
+        ),
+        String,
+    > {
+        if !duthub_core::model::is_valid_serial_baud(baud) {
+            return Err(format!(
+                "INVALID_BAUD: baud {baud} is outside {}..={}",
+                duthub_core::model::MIN_SERIAL_BAUD,
+                duthub_core::model::MAX_SERIAL_BAUD
+            ));
+        }
+        let configured_before = self.configured_baud(dut_id)?;
+        let active_opt = self.device.active_baud(dut_id);
+        let previous_baud = active_opt.unwrap_or(configured_before);
+        let mut applied_live = false;
+        if active_opt.is_some() {
+            self.device
+                .set_baud_checked(dut_id, baud)
+                .map_err(|err| format!("BAUD_SWITCH_FAILED: {err}"))?;
+            applied_live = true;
+        }
+        self.clear_entry(dut_id);
+        let mut revisions = None;
+        let mut persisted = false;
+        let mut configured_after = configured_before;
+        if persist {
+            let revs = self
+                .config
+                .update_duts_internal(|file| {
+                    if let Some(dut) = file.duts.iter_mut().find(|d| d.id == dut_id)
+                        && dut.serial.baud != baud
+                    {
+                        dut.serial.baud = baud;
+                        return true;
+                    }
+                    false
+                })
+                .map_err(|err| err.to_string())?;
+            lock_unpoisoned(&self.last_configured_baud).insert(dut_id.to_owned(), baud);
+            revisions = Some(revs);
+            persisted = true;
+            configured_after = baud;
+        }
+        self.audit.record(
+            "serial.set_baud",
+            None,
+            None,
+            Some(dut_id),
+            duthub_core::audit::AuditOutcome::Ok,
+            Some(&format!(
+                "human baud {previous_baud} -> {baud} (persist={persist}, applied_live={applied_live})"
+            )),
+        );
+        Ok((
+            duthub_core::BaudSwitchOutcome {
+                previous_baud,
+                baud,
+                configured_baud: configured_after,
+                applied_live,
+                persisted,
+                baud_override: None,
+            },
+            revisions,
+        ))
+    }
+
+    /// Collect DUTs whose override TTL expired (or silently prune closed sessions).
+    pub(crate) fn collect_expired(&self, now: Instant) -> Vec<String> {
+        let mut expired = Vec::new();
+        let mut closed = Vec::new();
+        {
+            let entries = lock_unpoisoned(&self.entries);
+            for (dut_id, entry) in entries.iter() {
+                if self.device.active_baud(dut_id).is_none() {
+                    closed.push(dut_id.clone());
+                } else if now >= entry.expires_at {
+                    expired.push(dut_id.clone());
+                }
+            }
+        }
+        for dut_id in closed {
+            self.clear_entry(&dut_id);
+        }
+        expired
+    }
+
+    /// Collect DUTs whose override must revert because of a lease or Manual Takeover change.
+    pub(crate) fn collect_for_lease_event(
+        &self,
+        event: &duthub_core::lease::LeaseChangeEvent,
+    ) -> Vec<(String, &'static str)> {
+        if !self.has_any() {
+            return Vec::new();
+        }
+        let entries = lock_unpoisoned(&self.entries);
+        if event.manual_control {
+            return entries
+                .keys()
+                .map(|dut_id| (dut_id.clone(), "manual_takeover"))
+                .collect();
+        }
+        let Some(entry) = entries.get(&event.status.dut_id) else {
+            return Vec::new();
+        };
+        let Some(bound_id) = entry.bound_lease_id.as_deref() else {
+            return Vec::new();
+        };
+        let _ = bound_id;
+        let ended = event.status.phase == duthub_core::LeasePhase::Free
+            || Some(event.status.generation) != entry.bound_lease_generation
+            || event.status.holder.as_deref() == Some("GUI");
+        if ended {
+            vec![(event.status.dut_id.clone(), "control_lease_ended")]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Detect explicit human edits to `dut.serial.baud` inside `duts.json` without
+    /// clobbering active temporary Agent overrides on unrelated saves.
+    pub(crate) fn sync_configured_bauds(&self, duts: &DutsFile) -> Vec<(String, u32)> {
+        let mut live_updates = Vec::new();
+        let mut prev_map = lock_unpoisoned(&self.last_configured_baud);
+        let current_ids: HashSet<String> = duts.duts.iter().map(|d| d.id.clone()).collect();
+        prev_map.retain(|id, _| current_ids.contains(id));
+        for dut in &duts.duts {
+            let prev = prev_map.insert(dut.id.clone(), dut.serial.baud);
+            if let Some(old_baud) = prev
+                && old_baud != dut.serial.baud
+            {
+                self.clear_entry(&dut.id);
+                if self
+                    .device
+                    .active_baud(&dut.id)
+                    .is_some_and(|active| active != dut.serial.baud)
+                {
+                    live_updates.push((dut.id.clone(), dut.serial.baud));
+                }
+            }
+        }
+        live_updates
+    }
+}
+
 pub struct DaemonCore {
     runtime: Option<tokio::runtime::Runtime>,
     handle: tokio::runtime::Handle,
@@ -281,6 +626,7 @@ pub struct DaemonCore {
     leases: Arc<ControlLeaseManager>,
     quota: Arc<DutQuota>,
     device: Arc<DeviceService>,
+    baud_overrides: Arc<BaudOverrideManager>,
     control: Arc<ControlService>,
     approval: Arc<ApprovalManager>,
     heartbeat: Arc<HeartbeatService>,
@@ -485,16 +831,32 @@ impl DaemonCore {
             .unwrap_or_else(|| Arc::new(MockHidBackend::default()));
         let probes = Arc::new(ProbeHost::new(hid_backend, options.artifact_root.clone()));
 
+        let baud_overrides = Arc::new(BaudOverrideManager::new(
+            config.clone(),
+            device.clone(),
+            audit.clone(),
+        ));
+
         // Created before the services that raise alerts so they share one stream.
         let (events_tx, _) = broadcast::channel(DAEMON_EVENT_CAPACITY);
         {
             let cfg_for_lease = config.clone();
             let alerts_for_lease = alerts.clone();
             let tx_for_lease = events_tx.clone();
+            let overrides_for_lease = baud_overrides.clone();
+            let handle_for_lease = handle.clone();
             leases.set_change_callback(Arc::new(move |event| {
                 let lease_view =
                     crate::ops::LeaseView::from_status(&event.status, event.manual_control);
                 let _ = tx_for_lease.send(DaemonEvent::LeaseChanged { lease: lease_view });
+                for (dut_id, reason) in overrides_for_lease.collect_for_lease_event(event) {
+                    let mgr = overrides_for_lease.clone();
+                    handle_for_lease.spawn_blocking(move || {
+                        if let Err(err) = mgr.revert_agent_override(&dut_id, reason) {
+                            tracing::warn!(%dut_id, %reason, %err, "failed to auto-revert baud override");
+                        }
+                    });
+                }
                 if let Some(op) = &event.entered_inspection_op {
                     let dut_id = &event.status.dut_id;
                     let dut_name = cfg_for_lease
@@ -537,6 +899,7 @@ impl DaemonCore {
         let mcp_state = Arc::new(RuntimeMcpState::new(
             config.clone(),
             device.clone(),
+            baud_overrides.clone(),
             snapshot.clone(),
             control.clone(),
             approval.clone(),
@@ -580,6 +943,7 @@ impl DaemonCore {
             leases,
             quota,
             device,
+            baud_overrides,
             control,
             approval,
             heartbeat,
@@ -1446,6 +1810,44 @@ impl DaemonCore {
         self.sync_device_watch_targets(&self.config.duts(), settings);
     }
 
+    /// Return the active temporary Agent baud override metadata for `dut_id`, if any.
+    #[must_use]
+    pub fn active_baud_override_info(
+        &self,
+        dut_id: &str,
+    ) -> Option<duthub_core::ipc::BaudOverrideInfo> {
+        self.baud_overrides.active_info(dut_id)
+    }
+
+    /// Apply a human-initiated baud change (optionally persisted to `duts.json`).
+    pub fn set_dut_baud_human(
+        &self,
+        dut_id: &str,
+        baud: u32,
+        persist: bool,
+    ) -> Result<duthub_core::BaudSwitchOutcome, String> {
+        let (outcome, revisions) = self.baud_overrides.set_human_baud(dut_id, baud, persist)?;
+        if let Some(revs) = revisions {
+            let _ = self.events_tx.send(DaemonEvent::ConfigChanged {
+                config_kind: ConfigKind::Duts,
+                revisions: revs,
+            });
+        }
+        self.refresh_mcp_snapshot();
+        Ok(outcome)
+    }
+
+    /// Revert any active temporary Agent baud override back to the configured baseline.
+    pub fn revert_agent_baud_override(
+        &self,
+        dut_id: &str,
+        reason: &str,
+    ) -> Result<duthub_core::BaudSwitchOutcome, String> {
+        let outcome = self.baud_overrides.revert_agent_override(dut_id, reason)?;
+        self.refresh_mcp_snapshot();
+        Ok(outcome)
+    }
+
     /// Apply all side effects triggered when `duts.json` changes.
     fn apply_duts_side_effects(&self, duts: &DutsFile) {
         for dut in &duts.duts {
@@ -1454,10 +1856,8 @@ impl DaemonCore {
             self.control.register_dut(resolved);
             self.heartbeat.register(&dut.id, dut.heartbeat.clone());
 
-            let garble_enabled = duts.garbled_by_dut.get(&dut.id).is_some_and(|g| g.enabled)
-                && duts.alerts_by_dut.get(&dut.id).is_none_or(|a| a.enabled);
             self.device
-                .set_garbled_detection_for(&dut.id, garble_enabled);
+                .set_garbled_detection_for(&dut.id, dut.serial.garble_guard);
 
             let persist_enabled = !dut.serial.disable_log_persistence;
             let split_enabled = persist_enabled && dut.serial.split_logs;
@@ -1474,6 +1874,14 @@ impl DaemonCore {
             }
         }
         self.reconcile_serial_sessions(duts);
+        for (dut_id, new_baud) in self.baud_overrides.sync_configured_bauds(duts) {
+            let device = self.device.clone();
+            self.handle.spawn_blocking(move || {
+                if let Err(err) = device.set_baud_checked(&dut_id, new_baud) {
+                    tracing::warn!(%dut_id, baud = new_baud, %err, "failed to live-apply saved baud rate");
+                }
+            });
+        }
         self.sync_alert_settings(duts);
         self.mcp_state.reconcile_dut_dir_alerts(duts);
         // The monitor reads one bound channel per board; an empty map turns
@@ -1520,10 +1928,11 @@ impl DaemonCore {
 
     /// Reconcile live serial sessions against the newly saved `duts.json`:
     /// close removed/cleared DUT sessions, and close-and-reopen sessions whose
-    /// port or demo/real kind changed.
+    /// port or demo/real kind changed (baud-only changes are applied live).
     fn reconcile_serial_sessions(&self, duts: &DutsFile) {
         for session in self.device.sessions() {
             let Some(dut) = duts.duts.iter().find(|d| d.id == session.dut_id) else {
+                self.baud_overrides.clear_entry(&session.dut_id);
                 let _ = self.device.close_session(&session.dut_id);
                 continue;
             };
@@ -1534,6 +1943,7 @@ impl DaemonCore {
                 duthub_device::SessionKind::Real
             };
             if target_port.is_empty() && session.kind == duthub_device::SessionKind::Real {
+                self.baud_overrides.clear_entry(&dut.id);
                 let _ = self.device.close_session(&dut.id);
                 continue;
             }
@@ -1541,6 +1951,7 @@ impl DaemonCore {
             let switched_to_demo = target_kind == duthub_device::SessionKind::Demo
                 && session.kind != duthub_device::SessionKind::Demo;
             if !target_port.is_empty() && (port_changed || switched_to_demo) {
+                self.baud_overrides.clear_entry(&dut.id);
                 let _ = self.device.close_session(&dut.id);
                 let persist_enabled = !dut.serial.disable_log_persistence;
                 let split = persist_enabled && dut.serial.split_logs;
@@ -1912,6 +2323,16 @@ impl DaemonCore {
                 AlertLevel::Warning,
                 text,
             );
+        }
+
+        // 2b. Auto-revert expired temporary MCP baud overrides.
+        for dut_id in self.baud_overrides.collect_expired(Instant::now()) {
+            let mgr = self.baud_overrides.clone();
+            self.handle.spawn_blocking(move || {
+                if let Err(err) = mgr.revert_agent_override(&dut_id, "lease_expired") {
+                    tracing::warn!(%dut_id, %err, "failed to revert expired baud override");
+                }
+            });
         }
 
         // 3. Agent host tick & transcript deltas.
@@ -2670,6 +3091,7 @@ mod tests {
                 reference_similarity: None,
                 split_logs: false,
                 highlight_agent_commands: true,
+                garble_guard: true,
             },
             adb: AdbConfig::default(),
             relay: RelayConfig::UsbSerial {
@@ -2741,6 +3163,7 @@ mod tests {
                 reference_similarity: None,
                 split_logs: false,
                 highlight_agent_commands: true,
+                garble_guard: true,
             },
             adb: AdbConfig::default(),
             relay: RelayConfig::Disabled,
@@ -3534,6 +3957,148 @@ mod tests {
     }
 
     #[test]
+    fn baud_override_never_mutates_duts_json_and_reverts_on_expiry_lease_and_manual_takeover() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_dir = tmp.path().join(".duthub");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("duts.json"),
+            serde_json::to_string(&serde_json::json!({
+                "version": 1,
+                "duts": [{
+                    "id": "dut-baud",
+                    "name": "Board",
+                    "serial": { "host": "local", "port": "DEMO", "baud": 115_200, "format": "8N1" }
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let core = DaemonCore::start(test_options(tmp.path())).expect("start core");
+
+        core.device()
+            .open_named_session(
+                "dut-baud",
+                "Board",
+                "DEMO",
+                115_200,
+                duthub_device::SessionKind::Demo,
+            )
+            .expect("open demo session");
+        assert_eq!(core.device().active_baud("dut-baud"), Some(115_200));
+
+        // 1. Agent temporary override switches live baud without touching duts.json.
+        let outcome = core
+            .baud_overrides
+            .apply_agent_override(
+                "dut-baud",
+                1_500_000,
+                15,
+                Some("agent:test".into()),
+                Some("uboot 1.5M".into()),
+                None,
+            )
+            .expect("apply agent override");
+        assert_eq!(outcome.baud, 1_500_000);
+        assert_eq!(outcome.configured_baud, 115_200);
+        assert!(!outcome.persisted);
+        assert_eq!(core.device().active_baud("dut-baud"), Some(1_500_000));
+        assert!(core.active_baud_override_info("dut-baud").is_some());
+        let saved: DutsFile =
+            serde_json::from_str(&std::fs::read_to_string(cfg_dir.join("duts.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved.duts[0].serial.baud, 115_200);
+
+        // 2. Unrelated duts.json save must NOT clobber the active temporary override.
+        core.config()
+            .update_duts_internal(|file| {
+                file.duts[0].name = "Board Renamed".into();
+                true
+            })
+            .expect("rename dut");
+        core.apply_duts_side_effects(&core.config().duts());
+        assert_eq!(core.device().active_baud("dut-baud"), Some(1_500_000));
+        assert!(core.active_baud_override_info("dut-baud").is_some());
+
+        // 3. TTL expiry collects and reverts back to configured baseline.
+        let expired = core
+            .baud_overrides
+            .collect_expired(Instant::now() + Duration::from_secs(20));
+        assert_eq!(expired, vec!["dut-baud".to_owned()]);
+        core.revert_agent_baud_override("dut-baud", "lease_expired")
+            .expect("revert expired");
+        assert_eq!(core.device().active_baud("dut-baud"), Some(115_200));
+        assert!(core.active_baud_override_info("dut-baud").is_none());
+
+        // 4. Bound explicit lease end triggers auto-revert.
+        let grant = core
+            .leases()
+            .acquire(
+                "dut-baud",
+                &duthub_core::LeaseHolder::Agent {
+                    credential_id: "c1".into(),
+                    agent_name: "agent-c1".into(),
+                },
+                None,
+            )
+            .expect("acquire lease");
+        core.baud_overrides
+            .apply_agent_override(
+                "dut-baud",
+                1_500_000,
+                180,
+                Some("agent:c1".into()),
+                None,
+                Some((grant.lease_id.clone(), grant.generation)),
+            )
+            .expect("apply bound override");
+        core.leases()
+            .release("dut-baud", &grant.lease_id)
+            .expect("release lease");
+        let reverted = (0..40).any(|_| {
+            std::thread::sleep(Duration::from_millis(25));
+            core.device().active_baud("dut-baud") == Some(115_200)
+                && core.active_baud_override_info("dut-baud").is_none()
+        });
+        assert!(reverted, "bound lease release must auto-revert override");
+
+        // 5. Manual takeover triggers auto-revert for active overrides.
+        core.baud_overrides
+            .apply_agent_override("dut-baud", 921_600, 180, None, None, None)
+            .expect("apply override before manual takeover");
+        core.leases()
+            .set_manual_control(true)
+            .expect("enable manual takeover");
+        let reverted = (0..40).any(|_| {
+            std::thread::sleep(Duration::from_millis(25));
+            core.device().active_baud("dut-baud") == Some(115_200)
+                && core.active_baud_override_info("dut-baud").is_none()
+        });
+        assert!(reverted, "manual takeover must auto-revert override");
+        core.leases()
+            .set_manual_control(false)
+            .expect("disable manual takeover");
+
+        // 6. Human baud change persists to duts.json and clears override.
+        core.baud_overrides
+            .apply_agent_override("dut-baud", 921_600, 180, None, None, None)
+            .expect("apply override");
+        let human = core
+            .set_dut_baud_human("dut-baud", 1_500_000, true)
+            .expect("human set baud");
+        assert!(human.persisted);
+        assert_eq!(human.baud, 1_500_000);
+        assert_eq!(human.configured_baud, 1_500_000);
+        assert!(core.active_baud_override_info("dut-baud").is_none());
+        let saved: DutsFile =
+            serde_json::from_str(&std::fs::read_to_string(cfg_dir.join("duts.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved.duts[0].serial.baud, 1_500_000);
+
+        core.shutdown();
+    }
+
+    #[test]
     fn upsert_dut_reconciles_serial_port_change_immediately() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg_dir = tmp.path().join(".duthub");
@@ -3566,7 +4131,7 @@ mod tests {
             Some("DEMO".to_owned())
         );
 
-        // Switching DEMO -> COM99 closes DEMO immediately and attempts COM99.
+        // Clearing the serial port for a Real session closes it; switching DEMO -> COM99 closes DEMO.
         let mut updated = core.config().duts().duts[0].clone();
         updated.serial.port = "COM99".to_owned();
         let _ = core.upsert_dut(updated, None).expect("upsert updated port");

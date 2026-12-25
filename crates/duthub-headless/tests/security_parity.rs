@@ -105,6 +105,7 @@ fn sample_dut(id: &str) -> DutConfig {
         split_logs: false,
         reference_similarity: None,
         highlight_agent_commands: true,
+        garble_guard: true,
     };
     dut.relay = RelayConfig::UsbSerial {
         host: "local".into(),

@@ -339,6 +339,18 @@ pub struct HidResultDto {
     pub reports_sent: usize,
 }
 
+/// Request payload for applying a temporary leased Agent baud-rate override.
+#[derive(Debug, Clone)]
+pub struct BaudOverrideRequest {
+    pub baud: u32,
+    pub ttl_secs: u64,
+    pub holder: Option<String>,
+    pub reason: Option<String>,
+    /// Explicit multi-step control lease binding (`(lease_id, generation)`).
+    /// Never populated from ephemeral single-step auto-leases.
+    pub bound_lease: Option<(String, u64)>,
+}
+
 /// The host bridges tool calls to device services or a persisted snapshot.
 pub trait McpState: Send + Sync + 'static {
     fn media_streams(&self, _dut_id: &str) -> std::collections::BTreeMap<String, String> {
@@ -464,6 +476,39 @@ pub trait McpState: Send + Sync + 'static {
     /// Persist the per-DUT Agent command tagging switch (`highlightAgentCommands`).
     fn set_highlight_agent_commands(&self, _dut_id: &str, _enabled: bool) -> Result<bool, String> {
         Err("commandTag toggle is unavailable on this state source".into())
+    }
+
+    /// Apply a temporary TTL-leased baud-rate override without modifying `duts.json`.
+    fn serial_override_baud(
+        &self,
+        _dut_id: &str,
+        _req: BaudOverrideRequest,
+    ) -> Result<duthub_core::BaudSwitchOutcome, String> {
+        Err("temporary baud override is unavailable on this state source".into())
+    }
+
+    /// Revert any active temporary baud override back to the human-configured baseline.
+    fn serial_revert_baud(
+        &self,
+        _dut_id: &str,
+        _reason: &str,
+    ) -> Result<duthub_core::BaudSwitchOutcome, String> {
+        Err("temporary baud override is unavailable on this state source".into())
+    }
+
+    /// Live active baud rate of an open serial session, if known.
+    fn serial_active_baud(&self, _dut_id: &str) -> Option<u32> {
+        None
+    }
+
+    /// Latest raw-byte garble statistics for an open serial session, if known.
+    fn serial_garble_stats(&self, _dut_id: &str) -> Option<duthub_core::ipc::GarbledStats> {
+        None
+    }
+
+    /// Active temporary MCP Agent baud override metadata, if any.
+    fn serial_baud_override(&self, _dut_id: &str) -> Option<duthub_core::ipc::BaudOverrideInfo> {
+        None
     }
 
     fn adb_list(&self) -> Vec<AdbDeviceDto>;

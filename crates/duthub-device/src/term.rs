@@ -645,6 +645,7 @@ fn extract_snapshot(
         // Filled by `SessionCtx::emit_screen` from the raw-byte meter; the
         // snapshot builder itself knows nothing about garbled detection.
         garbled: duthub_core::ipc::GarbledStats::default(),
+        baud_override: None,
     }
 }
 

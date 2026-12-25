@@ -51,6 +51,7 @@ use crate::state::{ApprovalErr, DutInfo, HeartbeatUpdate, McpState, RelayBrief};
 pub const NOTIFY_TOOL_NAME: &str = "notify_user";
 pub const DUT_CONTROL_TOOL_NAME: &str = "dut_control";
 pub const SERIAL_EXEC_TOOL_NAME: &str = "serial_exec";
+pub const SERIAL_SET_BAUD_TOOL_NAME: &str = "serial_set_baud";
 pub const ADB_EXEC_TOOL_NAME: &str = "adb_exec";
 pub const AGENT_FEEDBACK_TOOL_NAME: &str = "agent_feedback";
 pub const DUT_NODE_TOOL_NAME: &str = "dut_node";
@@ -60,6 +61,7 @@ pub const USER_EXTRA_TOOL_NAMES: &[&str] = &[
     NOTIFY_TOOL_NAME,
     DUT_CONTROL_TOOL_NAME,
     SERIAL_EXEC_TOOL_NAME,
+    SERIAL_SET_BAUD_TOOL_NAME,
     ADB_EXEC_TOOL_NAME,
     AGENT_FEEDBACK_TOOL_NAME,
     DUT_NODE_TOOL_NAME,
@@ -384,6 +386,43 @@ pub struct SerialExecArgs {
 
 fn default_limit() -> usize {
     80
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SerialSetBaudArgs {
+    pub dut_id: String,
+    /// Temporary target baud rate (`1..=10000000`, e.g. `1500000` or `115200`). Never modifies `duts.json`.
+    #[serde(default)]
+    pub baud: Option<u32>,
+    /// Revert any active temporary baud override back to the human-configured baseline.
+    #[serde(default)]
+    pub revert: bool,
+    /// Override lease TTL in seconds (`15..=600`, default `180`). Auto-reverts on expiry.
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+    /// Passive zero-TX RX verification window after switching in ms (`0..=3000`, default `300`).
+    #[serde(default)]
+    pub verify_ms: Option<u64>,
+    /// Automatically revert when passive verification detects garbled RX (default `true`).
+    #[serde(default)]
+    pub revert_on_garble: Option<bool>,
+    /// Optional short reason shown in the desktop override banner (max 80 chars).
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Optional explicit multi-step lease handle from `dut_control(action="acquire_lease")`.
+    /// When supplied, the override also auto-reverts when that lease ends.
+    #[serde(default)]
+    pub lease_id: Option<String>,
+    /// Optional session name registered when acquiring a temporary serial lease.
+    #[serde(default)]
+    pub session_name: Option<String>,
+    /// Optional FIFO wait budget in ms when another Agent holds this DUT.
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
+    /// Whether to automatically notify the desktop user for human intervention when blocked.
+    #[serde(default)]
+    pub notify_on_blocked: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -793,6 +832,41 @@ fn approval_error(err: &ApprovalErr) -> rmcp::ErrorData {
         format!("ApprovalRequired/{}: {}", err.code(), err.message()),
         Some(serde_json::json!({ "kind": "approval", "code": err.code().to_ascii_uppercase() })),
     )
+}
+
+fn map_baud_override_err(message: &str) -> rmcp::ErrorData {
+    if message.starts_with("LeaseRequired/") {
+        return state_err(message);
+    }
+    if message.starts_with("SESSION_NOT_OPEN:") {
+        return rmcp::ErrorData::new(
+            rmcp::model::ErrorCode(-32000),
+            message.to_owned(),
+            Some(serde_json::json!({ "kind": "session", "code": "SESSION_NOT_OPEN" })),
+        );
+    }
+    if message.starts_with("INVALID_BAUD:") {
+        return rmcp::ErrorData::invalid_params(
+            message.to_owned(),
+            Some(serde_json::json!({ "code": "INVALID_BAUD" })),
+        );
+    }
+    if message.starts_with("BAUD_SWITCH_FAILED:") {
+        return rmcp::ErrorData::new(
+            rmcp::model::ErrorCode(-32000),
+            message.to_owned(),
+            Some(serde_json::json!({ "kind": "baud", "code": "BAUD_SWITCH_FAILED" })),
+        );
+    }
+    state_err(message)
+}
+
+fn suggest_baud_alternative(current_baud: u32) -> u32 {
+    if current_baud == 1_500_000 {
+        115_200
+    } else {
+        1_500_000
+    }
 }
 
 fn state_err(message: &str) -> rmcp::ErrorData {
@@ -1541,6 +1615,69 @@ impl McpServerCore {
             limit.min(MAX_BINARY_RESOURCE_BYTES_CAP)
         };
         self
+    }
+
+    fn attach_dut_status_serial_telemetry(
+        &self,
+        payload: &mut serde_json::Value,
+        dut_id: &str,
+        configured_baud: u32,
+    ) {
+        let Some(serial) = payload
+            .get_mut("serial")
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            return;
+        };
+        serial.insert(
+            "configuredBaud".to_owned(),
+            serde_json::json!(configured_baud),
+        );
+        if let Some(active_baud) = self.state.serial_active_baud(dut_id) {
+            serial.insert("activeBaud".to_owned(), serde_json::json!(active_baud));
+            if let Some(garbled) = self.state.serial_garble_stats(dut_id) {
+                if garbled.level == duthub_core::ipc::GarbleLevel::Garbled {
+                    let alt = suggest_baud_alternative(active_baud);
+                    serial.insert(
+                        "baudHint".to_owned(),
+                        serde_json::json!(format!(
+                            "Garbled serial output detected at {active_baud} baud (disk logging paused to protect storage). Try temporary leased override serial_set_baud(dutId=\"{dut_id}\", baud={alt})."
+                        )),
+                    );
+                }
+                serial.insert("garbled".to_owned(), serde_json::json!(garbled));
+            }
+        }
+        if let Some(override_info) = self.state.serial_baud_override(dut_id) {
+            serial.insert("baudOverride".to_owned(), serde_json::json!(override_info));
+        }
+    }
+
+    fn attach_serial_read_telemetry(&self, payload: &mut serde_json::Value, dut_id: &str) {
+        let garbled = self.state.serial_garble_stats(dut_id);
+        let override_info = self.state.serial_baud_override(dut_id);
+        let has_garble_signal = garbled
+            .as_ref()
+            .is_some_and(|g| g.level != duthub_core::ipc::GarbleLevel::Clean || g.log_guard_paused);
+        if has_garble_signal || override_info.is_some() {
+            let active_baud = self.state.serial_active_baud(dut_id);
+            if let Some(baud) = active_baud {
+                payload["activeBaud"] = serde_json::json!(baud);
+            }
+            if let Some(ov) = override_info {
+                payload["baudOverride"] = serde_json::json!(ov);
+            }
+            if let Some(g) = garbled {
+                if g.level == duthub_core::ipc::GarbleLevel::Garbled {
+                    let current = active_baud.unwrap_or(115_200);
+                    let alt = suggest_baud_alternative(current);
+                    payload["hint"] = serde_json::json!(format!(
+                        "Garbled serial output detected at {current} baud; disk logging is paused by the garble guard. Try serial_set_baud(dutId=\"{dut_id}\", baud={alt}) to apply a temporary TTL-leased override without modifying duts.json."
+                    ));
+                }
+                payload["garbled"] = serde_json::json!(g);
+            }
+        }
     }
 
     /// Resolve the authenticated principal from `RequestContext` for Resource /
@@ -2789,6 +2926,7 @@ impl McpServerCore {
         });
         let active_flash_file = control_dto.as_ref().and_then(|c| c.protected_file.clone());
         let mut payload = serde_json::to_value(&info).unwrap_or(serde_json::Value::Null);
+        self.attach_dut_status_serial_telemetry(&mut payload, &args.dut_id, info.serial.baud);
         payload["dutState"] = serde_json::json!(dut_state);
         payload["nextActionHint"] = serde_json::json!(next_action_hint);
         payload["session_id"] = serde_json::json!(session_id);
@@ -2973,6 +3111,7 @@ impl McpServerCore {
                         .unwrap_or_default()
                 );
             }
+            self.attach_serial_read_telemetry(&mut payload, &args.dut_id);
             return Ok(Json(payload));
         }
 
@@ -2988,6 +3127,7 @@ impl McpServerCore {
                     payload["sessionEpoch"] =
                         serde_json::json!(self.state.session_epoch(&args.dut_id));
                     payload["cursorReset"] = serde_json::json!(false);
+                    self.attach_serial_read_telemetry(&mut payload, &args.dut_id);
                     Ok(Json(payload))
                 }
                 None => Err(rmcp::ErrorData::new(
@@ -3004,6 +3144,7 @@ impl McpServerCore {
                 let mut payload = serde_json::to_value(&result).unwrap_or(serde_json::Value::Null);
                 payload["sessionEpoch"] = serde_json::json!(self.state.session_epoch(&args.dut_id));
                 payload["cursorReset"] = serde_json::json!(result.last_seq < args.since_seq);
+                self.attach_serial_read_telemetry(&mut payload, &args.dut_id);
                 Ok(Json(payload))
             }
             None => Err(rmcp::ErrorData::new(
@@ -6146,6 +6287,263 @@ impl McpServerCore {
         Ok(Json(response))
     }
 
+    #[tool(
+        description = "Temporarily override a DUT's live serial baud rate with a TTL lease (never modifies human-configured `duts.json`). Sends zero TX bytes so U-Boot autoboot is not interrupted. Auto-reverts on TTL expiry, `revert: true`, bound explicit `leaseId` release/expiry, Manual Takeover, human baud edits, or session close. Pass `verifyMs` (default 300, max 3000) to passively confirm readability; auto-reverts if garbled when `revertOnGarble` is true."
+    )]
+    async fn serial_set_baud(
+        &self,
+        Parameters(args): Parameters<SerialSetBaudArgs>,
+        principal: CurrentPrincipal,
+    ) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+        if args.revert && args.baud.is_some() {
+            return Err(rmcp::ErrorData::invalid_params(
+                "specify either baud or revert: true, not both",
+                Some(serde_json::json!({ "code": "INVALID_BAUD" })),
+            ));
+        }
+        if !args.revert && args.baud.is_none() {
+            return Err(rmcp::ErrorData::invalid_params(
+                "provide baud or set revert: true",
+                Some(serde_json::json!({ "code": "INVALID_BAUD" })),
+            ));
+        }
+        if let Some(baud) = args.baud
+            && !duthub_core::model::is_valid_serial_baud(baud)
+        {
+            return Err(rmcp::ErrorData::invalid_params(
+                format!(
+                    "baud {baud} is outside supported range {}..={}",
+                    duthub_core::model::MIN_SERIAL_BAUD,
+                    duthub_core::model::MAX_SERIAL_BAUD
+                ),
+                Some(serde_json::json!({ "code": "INVALID_BAUD" })),
+            ));
+        }
+
+        self.authorize(&principal.0, &args.dut_id, DutAction::SerialWrite)
+            .map_err(|err| {
+                self.attach_blocked_notice(
+                    err,
+                    &principal.0,
+                    &args.dut_id,
+                    SERIAL_SET_BAUD_TOOL_NAME,
+                    0,
+                    args.notify_on_blocked,
+                )
+            })?;
+
+        let (_identity, _lease_guard, waited_ms) = self
+            .acquire_or_use_lease(
+                &principal.0,
+                &args.dut_id,
+                SERIAL_SET_BAUD_TOOL_NAME,
+                args.lease_id.as_deref(),
+                args.session_name.as_deref(),
+                args.wait_ms,
+                args.notify_on_blocked,
+            )
+            .await?;
+
+        if args.revert {
+            let state = self.state.clone();
+            let dut_id = args.dut_id.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                state.serial_revert_baud(&dut_id, "agent_revert")
+            })
+            .await
+            .map_err(|e| state_err(&format!("baud revert task failed: {e}")))?
+            .map_err(|e| map_baud_override_err(&e))?;
+            return Ok(Json(serde_json::json!({
+                "ok": true,
+                "dutId": args.dut_id,
+                "previousBaud": outcome.previous_baud,
+                "baud": outcome.baud,
+                "configuredBaud": outcome.configured_baud,
+                "reverted": true,
+                "temporary": false,
+                "appliedLive": outcome.applied_live,
+                "persisted": false,
+                "waitedMs": waited_ms,
+            })));
+        }
+
+        let target_baud = args.baud.expect("validated non-none baud");
+        let ttl_secs = args
+            .ttl_secs
+            .unwrap_or(duthub_core::model::DEFAULT_BAUD_OVERRIDE_TTL_SECS)
+            .clamp(
+                duthub_core::model::MIN_BAUD_OVERRIDE_TTL_SECS,
+                duthub_core::model::MAX_BAUD_OVERRIDE_TTL_SECS,
+            );
+        let verify_ms = args
+            .verify_ms
+            .unwrap_or(duthub_core::model::DEFAULT_BAUD_VERIFY_MS)
+            .min(duthub_core::model::MAX_BAUD_VERIFY_MS);
+        let revert_on_garble = args.revert_on_garble.unwrap_or(true);
+        let reason = args.reason.as_deref().and_then(|raw| {
+            let cleaned: String = raw
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect::<String>()
+                .trim()
+                .to_owned();
+            (!cleaned.is_empty()).then_some(cleaned)
+        });
+        let holder = match &principal.0 {
+            Principal::Agent { credential_id, .. } => Some(format!("agent:{credential_id}")),
+            Principal::LocalAdmin => Some("local-admin".into()),
+        };
+        // Only bind auto-revert to an explicit caller-owned multi-step lease.
+        let bound_lease = if let Some(explicit_id) = args.lease_id.as_deref() {
+            let generation = self
+                .state
+                .dut_control_status(&args.dut_id)
+                .map_or(0, |s| s.generation);
+            Some((explicit_id.to_owned(), generation))
+        } else {
+            None
+        };
+
+        let prev_override = self.state.serial_baud_override(&args.dut_id);
+        let cursor_before = self
+            .state
+            .serial_read(&args.dut_id, 0, usize::MAX)
+            .map_or(0, |res| res.last_seq);
+
+        let outcome = {
+            let state = self.state.clone();
+            let dut_id = args.dut_id.clone();
+            let req = crate::state::BaudOverrideRequest {
+                baud: target_baud,
+                ttl_secs,
+                holder,
+                reason,
+                bound_lease,
+            };
+            tokio::task::spawn_blocking(move || state.serial_override_baud(&dut_id, req))
+                .await
+                .map_err(|e| state_err(&format!("baud override task failed: {e}")))?
+                .map_err(|e| map_baud_override_err(&e))?
+        };
+
+        let mut cursor = cursor_before;
+        let mut observed = String::new();
+        let mut bytes_observed = 0usize;
+        if verify_ms > 0 {
+            let deadline = Instant::now() + Duration::from_millis(verify_ms);
+            loop {
+                if let Some(page) = self.state.serial_read(&args.dut_id, cursor, 200) {
+                    cursor = page.last_seq;
+                    for line in page.lines {
+                        if line.is_tx {
+                            continue;
+                        }
+                        bytes_observed = bytes_observed.saturating_add(line.text.len());
+                        if observed.len() < 4096 {
+                            let remain = 4096 - observed.len();
+                            let take = line.text.len().min(remain);
+                            let mut cut = take;
+                            while cut > 0 && !line.text.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            observed.push_str(&line.text[..cut]);
+                        }
+                    }
+                }
+                if self
+                    .state
+                    .serial_garble_stats(&args.dut_id)
+                    .is_some_and(|g| g.level == duthub_core::ipc::GarbleLevel::Garbled)
+                    || Instant::now() >= deadline
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+
+        let garbled = self.state.serial_garble_stats(&args.dut_id);
+        if verify_ms > 0
+            && revert_on_garble
+            && garbled
+                .as_ref()
+                .is_some_and(|g| g.level == duthub_core::ipc::GarbleLevel::Garbled)
+        {
+            let reverted_to = if let Some(prev) = prev_override {
+                let now_ms = duthub_core::audit::unix_ms();
+                let remain_secs = prev
+                    .expires_at_unix_ms
+                    .saturating_sub(now_ms)
+                    .saturating_div(1000)
+                    .max(duthub_core::model::MIN_BAUD_OVERRIDE_TTL_SECS);
+                let state = self.state.clone();
+                let dut_id = args.dut_id.clone();
+                let prev_baud = prev.baud;
+                let req = crate::state::BaudOverrideRequest {
+                    baud: prev.baud,
+                    ttl_secs: remain_secs,
+                    holder: prev.holder,
+                    reason: prev.reason,
+                    bound_lease: None,
+                };
+                let _ =
+                    tokio::task::spawn_blocking(move || state.serial_override_baud(&dut_id, req))
+                        .await;
+                prev_baud
+            } else {
+                let state = self.state.clone();
+                let dut_id = args.dut_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    state.serial_revert_baud(&dut_id, "verify_garbled")
+                })
+                .await;
+                outcome.configured_baud
+            };
+            return Err(rmcp::ErrorData::new(
+                rmcp::model::ErrorCode(-32000),
+                format!(
+                    "BAUD_VERIFY_GARBLED: garbled serial output detected at {target_baud} baud; automatically reverted to {reverted_to}"
+                ),
+                Some(serde_json::json!({
+                    "kind": "baud",
+                    "code": "BAUD_VERIFY_GARBLED",
+                    "dutId": args.dut_id,
+                    "attemptedBaud": target_baud,
+                    "revertedTo": reverted_to,
+                    "bytesObserved": bytes_observed,
+                    "garbled": garbled,
+                    "hint": "Try another common baud rate (for example 115200, 921600, or 1500000) or confirm hardware wiring.",
+                })),
+            ));
+        }
+
+        let sample = (!observed.trim().is_empty()).then(|| {
+            crate::keys::strip_ansi_escapes(&observed)
+                .trim()
+                .chars()
+                .take(240)
+                .collect::<String>()
+        });
+        let temporary = outcome.baud != outcome.configured_baud;
+        Ok(Json(serde_json::json!({
+            "ok": true,
+            "dutId": args.dut_id,
+            "previousBaud": outcome.previous_baud,
+            "baud": outcome.baud,
+            "configuredBaud": outcome.configured_baud,
+            "temporary": temporary,
+            "persisted": false,
+            "ttlSecs": temporary.then_some(ttl_secs),
+            "expiresAtUnixMs": outcome.baud_override.as_ref().map(|ov| ov.expires_at_unix_ms),
+            "verifiedMs": verify_ms,
+            "bytesObserved": bytes_observed,
+            "sample": sample,
+            "garbled": garbled,
+            "waitedMs": waited_ms,
+        })))
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "prompt polling helper tracks DUT target, lease identity, cursor, regex, paging, deadline, and byte cap"
@@ -6797,6 +7195,9 @@ fn summarize_tool_result(result: &rmcp::model::CallToolResult) -> String {
                 serde_json::Value::String(text) => {
                     parts.push(format!("{key}.len={}", text.chars().count()));
                 }
+                serde_json::Value::Bool(flag) if key == "commandTag" => {
+                    parts.push(format!("{key}={flag}"));
+                }
                 _ => {}
             }
         }
@@ -6852,8 +7253,8 @@ static PLAN_ROUTER: LazyLock<ToolRouter<McpServerCore>> = LazyLock::new(|| {
     router
 });
 
-/// User-configured listener surface: the 14 Plan tools plus the 8
-/// `USER_EXTRA_TOOL_NAMES` interactive/control tools (22 total). Desktop-issued
+/// User-configured listener surface: the 14 Plan tools plus the 9
+/// `USER_EXTRA_TOOL_NAMES` interactive/control tools (23 total). Desktop-issued
 /// Agent sessions, stdio snapshots and A2A endpoints never attach a notifier
 /// and therefore only see the 14 read-only Plan tools (or 5 evidence tools for A2A).
 static PLAN_ROUTER_WITH_NOTIFY: LazyLock<ToolRouter<McpServerCore>> = LazyLock::new(|| {

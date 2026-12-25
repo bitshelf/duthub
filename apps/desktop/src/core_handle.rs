@@ -23,10 +23,11 @@ use duthub_ipc::{
     read_daemon_record, remove_daemon_record, sibling_daemon_executable,
 };
 use duthub_proto::dto::{
-    AgentSessionSummaryDto, DaemonStatusDto, ExportedClientConfigDto, HeartbeatStatusDto,
-    HostRuntimeInfoDto, LeaseStatusDto, McpStatusDto, MediaDeviceChoicesDto, MediaFrameDto,
-    MediaStreamStatusDto, PortInfoDto, ProcessResultDto, SandboxStatusDto, SerialChunkDto,
-    SessionSummaryDto, ToolStatusDto, TranscriptEntryDto, UsbDeviceDto, VideoModesDto,
+    AgentSessionSummaryDto, BaudSwitchOutcomeDto, DaemonStatusDto, ExportedClientConfigDto,
+    HeartbeatStatusDto, HostRuntimeInfoDto, LeaseStatusDto, McpStatusDto, MediaDeviceChoicesDto,
+    MediaFrameDto, MediaStreamStatusDto, PortInfoDto, ProcessResultDto, SandboxStatusDto,
+    SerialChunkDto, SessionSummaryDto, ToolStatusDto, TranscriptEntryDto, UsbDeviceDto,
+    VideoModesDto,
 };
 use duthub_proto::{Method, ServerEvent};
 use duthub_remote::{ConnectionState, RemoteConnectOptions, RemoteSession, connect_remote};
@@ -957,13 +958,22 @@ impl CoreHandle {
         })
     }
 
-    /// Change the active serial session baud rate on the target daemon.
-    pub fn session_set_baud(&self, dut_id: &str, baud: u32) -> Result<()> {
-        self.call(
+    /// Change and persist the serial baud rate for `dut_id` (reopens live if connected).
+    pub fn session_set_baud(&self, dut_id: &str, baud: u32) -> Result<BaudSwitchOutcomeDto> {
+        let val = self.call(
             Method::SessionSetBaud,
-            json!({ "dutId": dut_id, "baud": baud }),
+            json!({ "dutId": dut_id, "baud": baud, "persist": true }),
         )?;
-        Ok(())
+        serde_json::from_value(val).context("parse BaudSwitchOutcomeDto")
+    }
+
+    /// Revert any active temporary Agent baud override back to the human baseline.
+    pub fn session_revert_baud(&self, dut_id: &str) -> Result<BaudSwitchOutcomeDto> {
+        let val = self.call(
+            Method::SessionSetBaud,
+            json!({ "dutId": dut_id, "revert": true }),
+        )?;
+        serde_json::from_value(val).context("parse BaudSwitchOutcomeDto")
     }
 
     /// Change the active serial session line ending (`off`, `lf`, `crlf`).

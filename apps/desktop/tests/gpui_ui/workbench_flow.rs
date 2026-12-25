@@ -111,6 +111,7 @@ fn new_connection_split_logs_toggle_reveals_boot_reference_fields(cx: &mut TestA
     cx.update_window(harness.window.into(), |_, window, cx| {
         window.click("tb-plus", cx);
         assert!(window.find("dut-name").visible());
+        assert!(window.try_find("opt-serial-garble-guard").is_none());
         assert!(window.find("opt-disable-serial-log-disk").visible());
         assert!(window.find("opt-split-serial-logs").visible());
         assert!(window.try_find("boot-reference").is_none());

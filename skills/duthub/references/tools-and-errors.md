@@ -54,6 +54,18 @@ Returns `{ count, ports: [{ portName, kind, status, description?, manufacturer?,
 
 Response diagnostics: `rebootTriggered` (`"soft" | "reset" | "powerCycle" | "download"`), `matchedBy` (`"prompt" | "subPrompt" | "expect" | "expectRegex" | "settled" | "immediate" | "timeout"`), `bytesObserved` (device bytes only), `stalled`, `keysSent` (when `keys` used), `keysRepeated` (when keys were repeated), `screenTail` (last 30 rendered lines whenever `matchedBy == "timeout"` or `stalled == true`), `commandTag` (when toggled), plus `output` and `lastSeq`.
 
+### `serial_set_baud` (`serialWrite`, interactive HTTP listeners only)
+| Field | Type | Notes |
+|---|---|---|
+| `dutId` | `string` (required) | Target DUT ID. |
+| `baud` | `number` | Temporary baud rate (`1..=10000000`, e.g. `1500000`). Never modifies `duts.json`. Mutually exclusive with `revert`. |
+| `revert` | `boolean` | Revert active temporary override back to human-configured baseline. |
+| `ttlSecs` | `number` | Lease TTL (`15..=600`, default `180`). Auto-reverts on expiry. |
+| `verifyMs` | `number` | Passive zero-TX RX verification window (`0..=3000`, default `300`). |
+| `revertOnGarble` | `boolean` | Auto-revert when verification sees `garbled` RX (default `true`; returns `BAUD_VERIFY_GARBLED`). |
+| `reason` | `string` | Optional short banner note (≤80 chars). |
+| `leaseId` / `sessionName` / `waitMs` / `notifyOnBlocked` | lease controls | When explicit `leaseId` is provided, override also auto-reverts when that lease ends. |
+
 ### `log_export` (Read-Only, Plan-Allowed)
 | Field | Type | Notes |
 |---|---|---|

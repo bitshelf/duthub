@@ -81,6 +81,8 @@ pub struct SessionHandle {
     pub join: Option<tokio::task::JoinHandle<()>>,
     /// Set after a successful open. If the actor exits before then, reclaim its registry entry.
     pub opened_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Live active baud rate of the session (kept in sync on confirmed `SetBaud`).
+    pub active_baud: std::sync::Arc<std::sync::atomic::AtomicU32>,
     /// A manual reconnect wakes the backoff so the actor can retry immediately.
     /// The notifier retains one permit without a waiting actor.
     /// A request during an active connection can therefore wake the next backoff once.
@@ -208,6 +210,10 @@ pub struct SessionSpec<'a> {
     pub audit: Option<Arc<AuditSink>>,
     /// Shared per-DUT garbled-output detection settings.
     pub garble_enabled: Arc<Mutex<HashMap<String, bool>>>,
+    /// Shared per-DUT temporary baud override metadata.
+    pub baud_overrides: Arc<Mutex<HashMap<String, duthub_core::ipc::BaudOverrideInfo>>>,
+    /// Shared per-DUT boot-learning garble abort flags.
+    pub boot_garble_aborts: Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
 }
 
 impl std::fmt::Debug for SessionSpec<'_> {
@@ -229,12 +235,16 @@ pub fn spawn_session(
 ) -> DeviceResult<(SessionHandle, mpsc::Sender<SessionCommand>)> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(32);
     let reconnect_notify = Arc::new(Notify::new());
+    let active_baud = Arc::new(std::sync::atomic::AtomicU32::new(spec.baud));
     let ctx = SessionCtx::new(spec.dut_id, spec.session_id, bus)
         .with_logs(spec.logs.clone())
         .with_reconnect_notify(reconnect_notify.clone())
         .with_lease_authority(spec.lease_authority.clone())
         .with_audit(spec.audit.clone())
-        .with_garble(spec.garble_enabled.clone());
+        .with_garble(spec.garble_enabled.clone())
+        .with_baud_overrides(spec.baud_overrides.clone())
+        .with_active_baud(Arc::clone(&active_baud))
+        .with_boot_garble_abort(spec.boot_garble_aborts.clone());
     let log_tx = ctx.log_sender();
     let task = match spec.kind {
         SessionKind::Demo => tokio::spawn(async move {
@@ -250,12 +260,14 @@ pub fn spawn_session(
                 let flag = spec.opened_flag.clone().unwrap_or_else(|| {
                     std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
                 });
+                let active_baud_for_actor = Arc::clone(&active_baud);
                 tokio::spawn(crate::real::run_real_session(
                     ctx,
                     cmd_rx,
                     port,
                     baud,
                     flag,
+                    active_baud_for_actor,
                     scrollback_rows,
                     snapshot_max_rows,
                 ))
@@ -283,6 +295,7 @@ pub fn spawn_session(
             .opened_flag
             .clone()
             .unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))),
+        active_baud,
         reconnect_notify,
     };
     Ok((handle, cmd_tx))
@@ -394,6 +407,8 @@ mod tests {
             lease_authority: None,
             audit: None,
             garble_enabled: Arc::new(Mutex::new(HashMap::new())),
+            baud_overrides: Arc::new(Mutex::new(HashMap::new())),
+            boot_garble_aborts: Arc::new(Mutex::new(HashMap::new())),
         };
         let (mut handle, cmd_tx) = spawn_session(bus.clone(), spec).unwrap();
 

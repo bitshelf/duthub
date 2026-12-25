@@ -53,6 +53,13 @@ struct MockComAndConsoleState {
     command_tag_enabled: Mutex<bool>,
     /// Optional RX payload injected on the first `serial_read` poll with `since_seq > 0`.
     on_poll_rx: Mutex<Option<String>>,
+    /// Mocked live active baud rate, garble stats, and temporary override state.
+    active_baud: Mutex<u32>,
+    configured_baud: u32,
+    garble_stats: Mutex<duthub_core::ipc::GarbledStats>,
+    baud_override: Mutex<Option<duthub_core::ipc::BaudOverrideInfo>>,
+    /// When set, switches to this baud trigger garbled stats so `verifyMs` rolls back.
+    garble_on_baud: Mutex<Option<u32>>,
 }
 
 impl MockComAndConsoleState {
@@ -107,6 +114,11 @@ impl MockComAndConsoleState {
             command_marker: Mutex::new(None),
             command_tag_enabled: Mutex::new(true),
             on_poll_rx: Mutex::new(None),
+            active_baud: Mutex::new(115_200),
+            configured_baud: 115_200,
+            garble_stats: Mutex::new(duthub_core::ipc::GarbledStats::default()),
+            baud_override: Mutex::new(None),
+            garble_on_baud: Mutex::new(None),
         }
     }
 
@@ -293,6 +305,86 @@ impl McpState for MockComAndConsoleState {
         }
         *self.command_tag_enabled.lock().unwrap() = enabled;
         Ok(enabled)
+    }
+
+    fn serial_override_baud(
+        &self,
+        dut_id: &str,
+        req: duthub_mcp::state::BaudOverrideRequest,
+    ) -> Result<duthub_core::BaudSwitchOutcome, String> {
+        if dut_id != "dut-a" {
+            return Err(format!("SESSION_NOT_OPEN: {dut_id}"));
+        }
+        if self.leases.manual_control() {
+            return Err("LeaseRequired/MANUAL_CONTROL: manual takeover active".into());
+        }
+        let mut active = self.active_baud.lock().unwrap();
+        let prev = *active;
+        *active = req.baud;
+        drop(active);
+        let ov = (req.baud != self.configured_baud).then(|| duthub_core::ipc::BaudOverrideInfo {
+            baud: req.baud,
+            configured_baud: self.configured_baud,
+            expires_at_unix_ms: duthub_core::audit::unix_ms() + req.ttl_secs * 1000,
+            holder: req.holder,
+            reason: req.reason,
+        });
+        self.baud_override.lock().unwrap().clone_from(&ov);
+        if *self.garble_on_baud.lock().unwrap() == Some(req.baud) {
+            *self.garble_stats.lock().unwrap() = duthub_core::ipc::GarbledStats {
+                level: duthub_core::ipc::GarbleLevel::Garbled,
+                control_permille: 850,
+                window_bytes: 512,
+                log_guard_paused: true,
+                suppressed_log_bytes: 512,
+            };
+        } else {
+            *self.garble_stats.lock().unwrap() = duthub_core::ipc::GarbledStats::default();
+        }
+        Ok(duthub_core::BaudSwitchOutcome {
+            previous_baud: prev,
+            baud: req.baud,
+            configured_baud: self.configured_baud,
+            applied_live: true,
+            persisted: false,
+            baud_override: ov,
+        })
+    }
+
+    fn serial_revert_baud(
+        &self,
+        dut_id: &str,
+        _reason: &str,
+    ) -> Result<duthub_core::BaudSwitchOutcome, String> {
+        if dut_id != "dut-a" {
+            return Err(format!("SESSION_NOT_OPEN: {dut_id}"));
+        }
+        let mut active = self.active_baud.lock().unwrap();
+        let prev = *active;
+        *active = self.configured_baud;
+        drop(active);
+        *self.baud_override.lock().unwrap() = None;
+        *self.garble_stats.lock().unwrap() = duthub_core::ipc::GarbledStats::default();
+        Ok(duthub_core::BaudSwitchOutcome {
+            previous_baud: prev,
+            baud: self.configured_baud,
+            configured_baud: self.configured_baud,
+            applied_live: prev != self.configured_baud,
+            persisted: false,
+            baud_override: None,
+        })
+    }
+
+    fn serial_active_baud(&self, dut_id: &str) -> Option<u32> {
+        (dut_id == "dut-a").then(|| *self.active_baud.lock().unwrap())
+    }
+
+    fn serial_garble_stats(&self, dut_id: &str) -> Option<duthub_core::ipc::GarbledStats> {
+        (dut_id == "dut-a").then(|| self.garble_stats.lock().unwrap().clone())
+    }
+
+    fn serial_baud_override(&self, dut_id: &str) -> Option<duthub_core::ipc::BaudOverrideInfo> {
+        (dut_id == "dut-a").then(|| self.baud_override.lock().unwrap().clone())?
     }
 
     fn adb_list(&self) -> Vec<AdbDeviceDto> {
@@ -1086,4 +1178,138 @@ fn sdv_mcp_serial_write_tool_tags_and_replays_on_untagged_digest() {
         conflict.data.expect("conflict data")["code"],
         "REQUEST_ID_CONFLICT"
     );
+}
+
+#[tokio::test]
+async fn serial_set_baud_temporary_override_verify_rollback_and_telemetry() {
+    let leases = Arc::new(ControlLeaseManager::new(None));
+    let state = Arc::new(MockComAndConsoleState::new(Arc::clone(&leases)));
+    *state.garble_stats.lock().unwrap() = duthub_core::ipc::GarbledStats {
+        level: duthub_core::ipc::GarbleLevel::Garbled,
+        control_permille: 780,
+        window_bytes: 512,
+        log_guard_paused: true,
+        suppressed_log_bytes: 1024,
+    };
+    *state.garble_on_baud.lock().unwrap() = Some(9_600);
+
+    let token = duthub_core::agent_access::generate_token();
+    let access = Arc::new(AccessContext::new(
+        AgentAccessRuntime::from_settings(AgentAccessSettings {
+            enabled: true,
+            agents: vec![AgentCredential {
+                id: "cred-baud".into(),
+                listener_id: None,
+                agent_name: "agent-baud".into(),
+                token: token.clone(),
+                enabled: true,
+                grants: vec![DutGrant {
+                    dut_id: "dut-a".into(),
+                    actions: vec![DutAction::Read, DutAction::SerialWrite],
+                }],
+            }],
+            ..AgentAccessSettings::default()
+        }),
+        leases,
+        AuditSink::memory(),
+    ));
+    let router = http_router_on_dut_with_notifier(
+        state.clone(),
+        Some(access),
+        None,
+        None,
+        Some(Arc::new(NoopNotifier)),
+    );
+    let (client, task) = connect_router(router, &token).await;
+
+    // 1. dut_status and serial_read surface garbled status, activeBaud, and hint.
+    let status = call_json(&client, "dut_status", json!({ "dutId": "dut-a" }))
+        .await
+        .expect("dut_status");
+    assert_eq!(status["serial"]["activeBaud"], 115_200);
+    assert_eq!(status["serial"]["configuredBaud"], 115_200);
+    assert_eq!(status["serial"]["garbled"]["logGuardPaused"], true);
+    assert!(
+        status["serial"]["baudHint"]
+            .as_str()
+            .unwrap()
+            .contains("1500000")
+    );
+
+    let read = call_json(
+        &client,
+        "serial_read",
+        json!({ "dutId": "dut-a", "tail": 5 }),
+    )
+    .await
+    .expect("serial_read");
+    assert_eq!(read["garbled"]["logGuardPaused"], true);
+    assert!(read["hint"].as_str().unwrap().contains("serial_set_baud"));
+
+    // 2. Temporary override sends ZERO TX bytes and does not persist.
+    let applied = call_json(
+        &client,
+        "serial_set_baud",
+        json!({ "dutId": "dut-a", "baud": 1_500_000, "ttlSecs": 60, "verifyMs": 100, "reason": "uboot 1.5M" }),
+    )
+    .await
+    .expect("serial_set_baud 1500000");
+    assert_eq!(applied["baud"], 1_500_000);
+    assert_eq!(applied["configuredBaud"], 115_200);
+    assert_eq!(applied["temporary"], true);
+    assert_eq!(applied["persisted"], false);
+    assert!(state.tx_log.lock().unwrap().is_empty());
+    assert!(state.raw_writes.lock().unwrap().is_empty());
+    assert_eq!(state.serial_active_baud("dut-a"), Some(1_500_000));
+
+    // 3. Switching to a garbled baud with verifyMs auto-reverts back to previous override (1.5M).
+    let garbled_err = call_json(
+        &client,
+        "serial_set_baud",
+        json!({ "dutId": "dut-a", "baud": 9_600, "verifyMs": 100, "revertOnGarble": true }),
+    )
+    .await
+    .expect_err("garbled verify must fail and roll back");
+    assert!(garbled_err.contains("BAUD_VERIFY_GARBLED"), "{garbled_err}");
+    assert_eq!(state.serial_active_baud("dut-a"), Some(1_500_000));
+
+    // 4. Explicit revert restores human baseline (115200).
+    let reverted = call_json(
+        &client,
+        "serial_set_baud",
+        json!({ "dutId": "dut-a", "revert": true }),
+    )
+    .await
+    .expect("serial_set_baud revert");
+    assert_eq!(reverted["reverted"], true);
+    assert_eq!(reverted["baud"], 115_200);
+    assert_eq!(state.serial_active_baud("dut-a"), Some(115_200));
+
+    // 5. Validation errors: both baud & revert, neither, out of range.
+    assert!(
+        call_json(&client, "serial_set_baud", json!({ "dutId": "dut-a" }))
+            .await
+            .is_err()
+    );
+    assert!(
+        call_json(
+            &client,
+            "serial_set_baud",
+            json!({ "dutId": "dut-a", "baud": 115_200, "revert": true })
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        call_json(
+            &client,
+            "serial_set_baud",
+            json!({ "dutId": "dut-a", "baud": 0 })
+        )
+        .await
+        .is_err()
+    );
+
+    client.cancel().await.ok();
+    task.abort();
 }

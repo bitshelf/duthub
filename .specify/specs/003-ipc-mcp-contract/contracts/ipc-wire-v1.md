@@ -35,7 +35,7 @@ Serialized as `SCREAMING_SNAKE_CASE` (`#[non_exhaustive]`):
 
 ## RPC `Method` Families (`crates/duthub-proto/src/lib.rs:121-345`)
 
-- **Sessions, Ports & Heartbeat**: `session.list`, `session.open`, `session.close`, `session.write`, `session.resize`, `session.set_baud`, `session.set_ending`, `session.reconnect`, `session.reset`, `session.history`, `session.screen`, `session.log_read`, `ports.list`, `heartbeat.status`, `heartbeat.probe`, `boot.learn_start`.
+- **Sessions, Ports & Heartbeat**: `session.list`, `session.open`, `session.close`, `session.write`, `session.resize`, `session.set_baud` (confirmed reopen + rollback; supports `{ dutId, baud, persist? }` and `{ dutId, revert: true }`), `session.set_ending`, `session.reconnect`, `session.reset`, `session.history`, `session.screen`, `session.log_read`, `ports.list`, `heartbeat.status`, `heartbeat.probe`, `boot.learn_start`.
 - **Configuration (single-writer `baseRevision`)**: `config.get`, `config.save_settings`, `config.save_duts`, `config.upsert_dut`, `config.remove_dut`, `config.set_dut_alerts`, `config.save_agents`, `config.save_bindings`, `config.export`, `config.import`.
 - **Hardware Control & Relay Hold**: `control.power`, `control.reset`, `control.power_key`, `control.power_cycle`, `control.enter_download`, `relay.status`, `relay.test`, `relay.probe_board`, `relay.hold_start`, `relay.hold_stop`.
 - **Flash Tools**: `flash.test_preset`, `flash.list`, `flash.update`, `flash.reboot`.
@@ -46,4 +46,6 @@ Serialized as `SCREAMING_SNAKE_CASE` (`#[non_exhaustive]`):
 - **DUT Artifact Folder & Daemon Lifecycle**: `dut.takeover_dir`, `daemon.ping`, `daemon.status`, `daemon.shutdown`.
 - **CLI Recovery Escape Hatch**: `duthubd --resolve-inspection <dut-id>` (forwarded by `duthub`) connects via `daemon.json` IPC and calls `lease.resolve_inspection { dutId, safe: true }`.
 - **`LeaseStatusDto` Optional Fields**: `protectedOp` and `inspectionOp` (`skip_serializing_if = "Option::is_none"`). `lease.resolve_inspection` returns `{ ok: true, lease }`.
-- **`ScreenSnapshot` Optional Fields**: `cursorStyle` (`skip_serializing_if = "Option::is_none"`, camelCase `block` \| `underline` \| `bar` \| `hollow`) carries non-default cursor shapes requested by the device via DECSCUSR; default block cursors omit the field.
+- **`ScreenSnapshot` Optional Fields**: `cursorStyle` (`skip_serializing_if = "Option::is_none"`, camelCase `block` \| `underline` \| `bar` \| `hollow`) carries non-default cursor shapes requested by the device via DECSCUSR; `baudOverride` (`skip_serializing_if = "Option::is_none"`) carries active temporary MCP Agent baud override metadata (`baud`, `configuredBaud`, `expiresAtUnixMs`, optional `holder`/`reason`).
+- **`GarbledStats` Optional Fields**: `logGuardPaused` (omitted when `false`) and `suppressedLogBytes` (omitted when `0`) report active zero-pollution log-guard state.
+- **`ScreenRow` Optional Fields**: `wrapped` (`#[serde(default, skip_serializing_if = "is_false")]`, camelCase boolean) is `true` when the physical row soft-wraps into the following row (preserving boundary spaces for logical-line highlight matching); omitted when `false` and defaults to `false` on legacy payloads.

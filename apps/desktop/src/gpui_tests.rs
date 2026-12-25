@@ -46,6 +46,7 @@ fn sample_dut(id: &str, name: &str) -> DutConfig {
             reference_similarity: None,
             split_logs: false,
             highlight_agent_commands: true,
+            garble_guard: true,
         },
         adb: AdbConfig::default(),
         relay: RelayConfig::Disabled,
@@ -178,6 +179,7 @@ fn closing_and_reopening_dut_tab_resets_terminal_buffer_and_scroll(cx: &mut Test
                 application_cursor: false,
                 bracketed_paste: false,
                 garbled: GarbledStats::default(),
+                baud_override: None,
             },
         );
         wb.terminals.insert("dut-a".to_owned(), buf);
@@ -293,6 +295,7 @@ fn terminal_find_bar_searches_snapshot_and_restores_focus(cx: &mut TestAppContex
             application_cursor: false,
             bracketed_paste: false,
             garbled: GarbledStats::default(),
+            baud_override: None,
         }));
         wb.terminals.insert("dut-a".to_owned(), buf);
         wb.open_dut_tab("dut-a", false);
@@ -646,6 +649,7 @@ fn connection_boot_learning_panel_reflects_pending_state_and_never_blocks_ui(
         window.render_frame(cx);
         // Header exposes editable DUT name outside the serial panel.
         assert!(window.find("dut-name").visible());
+        assert!(window.try_find("opt-serial-garble-guard").is_none());
         assert!(window.find("opt-disable-serial-log-disk").visible());
         if !window.find("boot-learning-start").visible() {
             window.scroll(
@@ -1013,6 +1017,42 @@ fn serial_settings_panels_render_and_wire_cursor_hide_and_copy_flash(cx: &mut Te
         assert!(wb.copy_terminal_selection("dut-a", true, cx));
         assert!(wb.terminals["dut-a"].copy_flash.is_none());
     });
+}
+
+#[gpui_kit::test]
+fn baud_override_banner_renders_revert_button(cx: &mut TestAppContext) {
+    let harness = open_test_workbench(cx);
+    harness.workbench.update(cx, |wb, cx| {
+        wb.duts = vec![sample_dut("dut-a", "Board Alpha")];
+        wb.selected_dut_id = Some("dut-a".to_owned());
+        let buf = wb.terminals.entry("dut-a".to_owned()).or_default();
+        buf.update_snapshot(
+            1,
+            ScreenSnapshot {
+                rows: vec![ScreenRow {
+                    text: "U-Boot 2026".to_owned(),
+                    fg: None,
+                    bg: None,
+                    wrapped: false,
+                }],
+                baud_override: Some(duthub_core::ipc::BaudOverrideInfo {
+                    baud: 1_500_000,
+                    configured_baud: 115_200,
+                    expires_at_unix_ms: duthub_core::audit::unix_ms() + 120_000,
+                    holder: Some("agent-1".into()),
+                    reason: Some("uboot 1.5M".into()),
+                }),
+                ..ScreenSnapshot::default()
+            },
+        );
+        wb.open_dut_tab("dut-a", false);
+        cx.notify();
+    });
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("baud-override-revert").visible());
+    })
+    .expect("baud override banner visible");
 }
 
 #[gpui_kit::test]
