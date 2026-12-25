@@ -25,6 +25,102 @@ pub enum RowHit {
     Below,
 }
 
+/// Pointer vertical position relative to a scrollable terminal text viewport.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DragEdge {
+    /// Pointer is above the viewport top edge by `overshoot_px` (`> 0.0`).
+    Above(f32),
+    /// Pointer is vertically inside the viewport.
+    Inside,
+    /// Pointer is below the viewport bottom edge by `overshoot_px` (`> 0.0`).
+    Below(f32),
+}
+
+const DRAG_AUTOSCROLL_MIN_PX_PER_60HZ: f32 = 8.0;
+const DRAG_AUTOSCROLL_MAX_PX_PER_60HZ: f32 = 96.0;
+const DRAG_AUTOSCROLL_RAMP_PX: f32 = 120.0;
+
+/// Classify `pointer_y` against `[viewport_top, viewport_bottom]`.
+#[must_use]
+pub fn classify_drag_edge(pointer_y: f32, viewport_top: f32, viewport_bottom: f32) -> DragEdge {
+    if !pointer_y.is_finite()
+        || !viewport_top.is_finite()
+        || !viewport_bottom.is_finite()
+        || viewport_bottom <= viewport_top
+    {
+        return DragEdge::Inside;
+    }
+    if pointer_y < viewport_top {
+        DragEdge::Above(viewport_top - pointer_y)
+    } else if pointer_y > viewport_bottom {
+        DragEdge::Below(pointer_y - viewport_bottom)
+    } else {
+        DragEdge::Inside
+    }
+}
+
+/// Compute signed scroll offset delta in pixels for one frame tick.
+///
+/// Positive deltas scroll upward toward row 0; negative deltas scroll downward
+/// toward the tail.
+#[must_use]
+pub fn drag_autoscroll_step(edge: DragEdge, dt_secs: f32, speed_multiplier: f32) -> Option<f32> {
+    let (overshoot, sign) = match edge {
+        DragEdge::Above(overshoot) => (overshoot, 1.0_f32),
+        DragEdge::Below(overshoot) => (overshoot, -1.0_f32),
+        DragEdge::Inside => return None,
+    };
+    let clean_overshoot = if overshoot.is_finite() {
+        overshoot.max(0.0)
+    } else {
+        0.0
+    };
+    let t = (clean_overshoot / DRAG_AUTOSCROLL_RAMP_PX).clamp(0.0, 1.0);
+    let eased = 0.4 * t + 0.6 * t * t;
+    let base = DRAG_AUTOSCROLL_MIN_PX_PER_60HZ
+        + (DRAG_AUTOSCROLL_MAX_PX_PER_60HZ - DRAG_AUTOSCROLL_MIN_PX_PER_60HZ) * eased;
+    let dt_scale = if dt_secs.is_finite() && dt_secs > 0.0 {
+        (dt_secs * 60.0).clamp(0.25, 3.0)
+    } else {
+        1.0
+    };
+    let mult = if speed_multiplier.is_finite() {
+        speed_multiplier.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    Some(sign * base * dt_scale * mult)
+}
+
+/// Resolve the visible boundary row index when dragging above or below the viewport.
+#[must_use]
+pub fn edge_clamped_row(
+    edge: DragEdge,
+    offset_y: f32,
+    viewport_height: f32,
+    row_height: f32,
+    item_count: usize,
+) -> Option<usize> {
+    if item_count == 0
+        || row_height <= 0.0
+        || !offset_y.is_finite()
+        || !viewport_height.is_finite()
+        || viewport_height <= 0.0
+    {
+        return None;
+    }
+    let rel_y = match edge {
+        DragEdge::Above(_) => (-offset_y).max(0.0),
+        DragEdge::Below(_) => ((viewport_height - 1.0).max(0.0) - offset_y).max(0.0),
+        DragEdge::Inside => return None,
+    };
+    match hit_test_row(rel_y, row_height, item_count)? {
+        RowHit::Above => Some(0),
+        RowHit::Row(row) => Some(row),
+        RowHit::Below => Some(item_count - 1),
+    }
+}
+
 /// Active or dragging text selection in a terminal viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalSelection {
@@ -450,6 +546,121 @@ mod tests {
         assert_eq!(
             hit_test_row(rel_y, snapped_row_height, item_count),
             Some(RowHit::Row(target_row))
+        );
+    }
+
+    #[test]
+    fn classify_drag_edge_handles_bounds_and_degenerate_inputs() {
+        assert_eq!(
+            classify_drag_edge(90.0, 100.0, 400.0),
+            DragEdge::Above(10.0)
+        );
+        assert_eq!(classify_drag_edge(100.0, 100.0, 400.0), DragEdge::Inside);
+        assert_eq!(classify_drag_edge(250.0, 100.0, 400.0), DragEdge::Inside);
+        assert_eq!(classify_drag_edge(400.0, 100.0, 400.0), DragEdge::Inside);
+        assert_eq!(
+            classify_drag_edge(425.0, 100.0, 400.0),
+            DragEdge::Below(25.0)
+        );
+
+        // Non-finite or inverted bounds degrade safely to Inside.
+        assert_eq!(classify_drag_edge(f32::NAN, 100.0, 400.0), DragEdge::Inside);
+        assert_eq!(
+            classify_drag_edge(50.0, f32::INFINITY, 400.0),
+            DragEdge::Inside
+        );
+        assert_eq!(classify_drag_edge(50.0, 400.0, 100.0), DragEdge::Inside);
+        assert_eq!(classify_drag_edge(50.0, 200.0, 200.0), DragEdge::Inside);
+    }
+
+    #[test]
+    fn drag_autoscroll_step_ramps_with_overshoot_dt_and_speed_multiplier() {
+        assert_eq!(
+            drag_autoscroll_step(DragEdge::Inside, 1.0 / 60.0, 1.0),
+            None
+        );
+
+        let up_small = drag_autoscroll_step(DragEdge::Above(10.0), 1.0 / 60.0, 1.0).unwrap();
+        let up_mid = drag_autoscroll_step(DragEdge::Above(60.0), 1.0 / 60.0, 1.0).unwrap();
+        let up_max = drag_autoscroll_step(DragEdge::Above(140.0), 1.0 / 60.0, 1.0).unwrap();
+        let up_over = drag_autoscroll_step(DragEdge::Above(999.0), 1.0 / 60.0, 1.0).unwrap();
+        assert!(up_small > 0.0);
+        assert!(up_mid > up_small);
+        assert!(up_max > up_mid);
+        assert!((up_max - up_over).abs() < 1e-4);
+
+        let down_mid = drag_autoscroll_step(DragEdge::Below(60.0), 1.0 / 60.0, 1.0).unwrap();
+        assert!((up_mid + down_mid).abs() < 1e-4);
+
+        // Higher refresh rates scale steps down proportionally (clamped at 0.25x..=3.0x).
+        let at_120hz = drag_autoscroll_step(DragEdge::Above(60.0), 1.0 / 120.0, 1.0).unwrap();
+        assert!((at_120hz * 2.0 - up_mid).abs() < 1e-3);
+        let at_240hz = drag_autoscroll_step(DragEdge::Above(60.0), 1.0 / 240.0, 1.0).unwrap();
+        assert!((at_240hz * 4.0 - up_mid).abs() < 1e-3);
+        let tiny_dt = drag_autoscroll_step(DragEdge::Above(60.0), 1e-5, 1.0).unwrap();
+        assert!((tiny_dt - at_240hz).abs() < 1e-4);
+        let stalled_dt = drag_autoscroll_step(DragEdge::Above(60.0), 2.0, 1.0).unwrap();
+        assert!((stalled_dt - up_mid * 3.0).abs() < 1e-3);
+
+        // Speed multiplier is clamped to 0.25..=4.0 and NaN falls back to 1.0.
+        let slow = drag_autoscroll_step(DragEdge::Above(60.0), 1.0 / 60.0, 0.01).unwrap();
+        let fast = drag_autoscroll_step(DragEdge::Above(60.0), 1.0 / 60.0, 100.0).unwrap();
+        let nan_mult = drag_autoscroll_step(DragEdge::Above(60.0), 1.0 / 60.0, f32::NAN).unwrap();
+        assert!((slow - up_mid * 0.25).abs() < 1e-3);
+        assert!((fast - up_mid * 4.0).abs() < 1e-3);
+        assert!((nan_mult - up_mid).abs() < 1e-4);
+    }
+
+    #[test]
+    fn edge_clamped_row_tracks_visible_boundaries_across_deep_scrollback() {
+        let row_h = 20.0_f32;
+        let vp_h = 200.0_f32;
+        let count = 4000_usize;
+
+        // At top (offset_y = 0.0): visible rows 0..10.
+        assert_eq!(
+            edge_clamped_row(DragEdge::Above(5.0), 0.0, vp_h, row_h, count),
+            Some(0)
+        );
+        assert_eq!(
+            edge_clamped_row(DragEdge::Below(5.0), 0.0, vp_h, row_h, count),
+            Some(9)
+        );
+        assert_eq!(
+            edge_clamped_row(DragEdge::Inside, 0.0, vp_h, row_h, count),
+            None
+        );
+
+        // Scrolled deep in scrollback to row 3950..3960.
+        let offset_y = -(3950.0 * row_h);
+        assert_eq!(
+            edge_clamped_row(DragEdge::Above(20.0), offset_y, vp_h, row_h, count),
+            Some(3950)
+        );
+        assert_eq!(
+            edge_clamped_row(DragEdge::Below(20.0), offset_y, vp_h, row_h, count),
+            Some(3959)
+        );
+
+        // Bottom edge clamps to last valid item index (count = 4000, visible = 10 rows).
+        let bottom_offset = -(3990.0_f32 * row_h);
+        assert_eq!(
+            edge_clamped_row(DragEdge::Below(10.0), bottom_offset, vp_h, row_h, count),
+            Some(count - 1)
+        );
+
+        // Degenerate geometry returns None safely.
+        assert_eq!(
+            edge_clamped_row(DragEdge::Above(10.0), 0.0, vp_h, row_h, 0),
+            None
+        );
+        assert_eq!(
+            edge_clamped_row(DragEdge::Above(10.0), f32::NAN, vp_h, row_h, count),
+            None
+        );
+        assert_eq!(
+            edge_clamped_row(DragEdge::Below(10.0), 0.0, 0.0, row_h, count),
+            None
         );
     }
 }

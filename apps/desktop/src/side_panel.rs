@@ -28,9 +28,10 @@ use crate::highlight::RowMatches;
 use crate::i18n;
 use crate::monitor_window::{MonitorNotice, MonitorNoticeKind, decode_render_image};
 use crate::pages::agent_panel::format_sandbox_status;
-use crate::terminal_panel::WheelScrollTarget;
+use crate::terminal_panel::{SIDE_SHELL_PADDING_PX, WheelScrollTarget};
 use crate::terminal_selection::{
-    RowHit, SelectionGranularity, TerminalSelection, TextPoint, hit_test_row,
+    DragEdge, RowHit, SelectionGranularity, TerminalSelection, TextPoint, classify_drag_edge,
+    edge_clamped_row, hit_test_row,
 };
 use crate::terminal_view::{
     COPY_FLASH_DURATION, CopyFlash, CopyFlashVisual, SelectionVisual, arrow_escape_prefix,
@@ -69,6 +70,7 @@ pub struct SidePanelState {
     pub shell_scroll: ScrollHandle,
     pub shell_grid: Option<(u16, u16)>,
     pub shell_selection: Option<TerminalSelection>,
+    pub shell_selection_anchor: Option<TextPoint>,
     pub shell_copy_flash: Option<CopyFlash>,
     pub shell_follow_tail: bool,
     pub last_shell_poll: Option<Instant>,
@@ -112,6 +114,7 @@ impl Default for SidePanelState {
             shell_scroll: ScrollHandle::new(),
             shell_grid: None,
             shell_selection: None,
+            shell_selection_anchor: None,
             shell_copy_flash: None,
             shell_follow_tail: true,
             last_shell_poll: None,
@@ -186,6 +189,7 @@ impl SidePanelState {
         self.shell_error = None;
         self.shell_grid = None;
         self.shell_selection = None;
+        self.shell_selection_anchor = None;
         self.shell_copy_flash = None;
         self.shell_follow_tail = true;
         self.last_shell_poll = None;
@@ -324,6 +328,7 @@ impl Workbench {
         self.side_panel.shell_error = None;
         self.side_panel.shell_grid = None;
         self.side_panel.shell_selection = None;
+        self.side_panel.shell_selection_anchor = None;
         self.side_panel.shell_copy_flash = None;
         self.side_panel.shell_follow_tail = true;
         self.side_panel.last_shell_poll = None;
@@ -361,6 +366,7 @@ impl Workbench {
         self.side_panel.shell_error = None;
         self.side_panel.shell_stopped = false;
         self.side_panel.shell_selection = None;
+        self.side_panel.shell_selection_anchor = None;
         self.side_panel.shell_copy_flash = None;
         self.side_panel.shell_follow_tail = true;
         self.side_panel.shell_grid = None;
@@ -390,11 +396,11 @@ impl Workbench {
             let off_y = self.side_panel.shell_scroll.offset().y;
             max_y <= px(0.) || max_y + off_y <= px(1.)
         };
-        let dragging = self
+        let has_selection = self
             .side_panel
             .shell_selection
-            .is_some_and(|sel| sel.dragging);
-        let follow = !dragging
+            .is_some_and(|sel| sel.dragging || !sel.is_empty());
+        let follow = !has_selection
             && (self.side_panel.shell_follow_tail
                 || (near_bottom && self.settings.terminal.scroll_on_output));
         self.side_panel.shell_screen = Some(screen);
@@ -1140,7 +1146,9 @@ impl Workbench {
                     }
                     win.focus(&focus_right, cx);
                     if this.settings.serial.paste_on_right_click {
+                        this.stop_selection_drag_scroll(WheelScrollTarget::SideShell);
                         this.side_panel.shell_selection = None;
+                        this.side_panel.shell_selection_anchor = None;
                         this.paste_shell(&dut_right, cx);
                         cx.stop_propagation();
                         cx.notify();
@@ -1197,7 +1205,9 @@ impl Workbench {
                     || (k.modifiers.platform && !ctrl && !alt && key.eq_ignore_ascii_case("v"))
                     || (shift && !ctrl && !alt && key == "insert");
                 if paste_shortcut {
+                    this.stop_selection_drag_scroll(WheelScrollTarget::SideShell);
                     this.side_panel.shell_selection = None;
+                    this.side_panel.shell_selection_anchor = None;
                     this.paste_shell(&dut_key, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -1675,9 +1685,10 @@ impl Workbench {
         &screen.rows[start..]
     }
 
-    fn hit_test_shell_point(
+    fn hit_test_shell_point_with_edge(
         &self,
         position: Point<Pixels>,
+        edge: DragEdge,
         closest: bool,
         window: &Window,
     ) -> Option<TextPoint> {
@@ -1692,47 +1703,110 @@ impl Workbench {
         let offset = self.side_panel.shell_scroll.offset();
         let (font_family, font_size, _) = self.terminal_font_metrics(window);
         let row_height = terminal_row_height(font_size, window);
-        let padding = px(12.);
-        let rel_y = f32::from(position.y - bounds.origin.y - padding) - f32::from(offset.y);
-        match hit_test_row(rel_y, f32::from(row_height), rows.len())? {
-            RowHit::Above => Some(TextPoint { row: 0, col: 0 }),
-            RowHit::Below => {
-                let last_row = rows.len() - 1;
-                Some(TextPoint {
-                    row: last_row,
-                    col: rows[last_row].text.chars().count(),
-                })
+        let padding = px(SIDE_SHELL_PADDING_PX);
+        let inner_height = (f32::from(bounds.size.height) - SIDE_SHELL_PADDING_PX * 2.0).max(0.0);
+        // Match Rex out-of-bounds alignment: clamp row vertically to the visible edge
+        // while keeping the pointer's live horizontal X coordinate mapped to a column.
+        let row = match edge {
+            DragEdge::Above(_) | DragEdge::Below(_) => edge_clamped_row(
+                edge,
+                f32::from(offset.y),
+                inner_height,
+                f32::from(row_height),
+                rows.len(),
+            )?,
+            DragEdge::Inside => {
+                let rel_y = f32::from(position.y - bounds.origin.y - padding) - f32::from(offset.y);
+                match hit_test_row(rel_y, f32::from(row_height), rows.len())? {
+                    RowHit::Above => 0,
+                    RowHit::Below => rows.len() - 1,
+                    RowHit::Row(row) => row,
+                }
             }
-            RowHit::Row(row) => {
-                let rel_x = position.x - bounds.origin.x - padding - offset.x;
-                let col = terminal_col_for_x(
-                    &rows[row].text,
-                    rel_x,
-                    &font_family,
-                    font_size,
-                    closest,
-                    window,
-                );
-                Some(TextPoint { row, col })
-            }
-        }
+        };
+        let rel_x = position.x - bounds.origin.x - padding - offset.x;
+        let col = terminal_col_for_x(
+            &rows[row].text,
+            rel_x,
+            &font_family,
+            font_size,
+            closest,
+            window,
+        );
+        Some(TextPoint { row, col })
+    }
+
+    fn hit_test_shell_point(
+        &self,
+        position: Point<Pixels>,
+        closest: bool,
+        window: &Window,
+    ) -> Option<TextPoint> {
+        self.hit_test_shell_point_with_edge(position, DragEdge::Inside, closest, window)
+    }
+
+    pub(crate) fn apply_shell_selection_drag_point(
+        &mut self,
+        position: Point<Pixels>,
+        edge: DragEdge,
+        window: &Window,
+    ) -> bool {
+        let Some(granularity) = self
+            .side_panel
+            .shell_selection
+            .filter(|selection| selection.dragging)
+            .map(|selection| selection.granularity)
+        else {
+            return false;
+        };
+        let closest = granularity == SelectionGranularity::Char;
+        let Some(point) = self.hit_test_shell_point_with_edge(position, edge, closest, window)
+        else {
+            return false;
+        };
+        let row_text = self
+            .shell_visible_rows()
+            .get(point.row)
+            .map_or_default(|row| row.text.clone());
+        self.side_panel
+            .shell_selection
+            .as_mut()
+            .is_some_and(|selection| selection.update(point, &row_text))
     }
 
     fn begin_shell_selection(&mut self, ev: &MouseDownEvent, window: &Window) {
+        self.stop_selection_drag_scroll(WheelScrollTarget::SideShell);
+        self.smooth_scroll_shell.active = false;
         let closest = ev.click_count <= 1;
         let Some(point) = self.hit_test_shell_point(ev.position, closest, window) else {
             self.side_panel.shell_selection = None;
+            self.side_panel.shell_selection_anchor = None;
             return;
         };
         let row_text = self
             .shell_visible_rows()
             .get(point.row)
             .map_or_default(|row| row.text.clone());
-        self.side_panel.shell_selection = Some(match ev.click_count {
-            0 | 1 => TerminalSelection::start_char(point),
-            2 => TerminalSelection::start_word(point.row, point.col, &row_text),
-            _ => TerminalSelection::start_line(point.row, &row_text),
-        });
+        if ev.modifiers.shift && ev.click_count <= 1 {
+            if let Some(sel) = self.side_panel.shell_selection.as_mut() {
+                sel.dragging = true;
+                let _ = sel.update(point, &row_text);
+            } else if let Some(anchor) = self.side_panel.shell_selection_anchor {
+                let mut sel = TerminalSelection::start_char(anchor);
+                let _ = sel.update(point, &row_text);
+                self.side_panel.shell_selection = Some(sel);
+            } else {
+                self.side_panel.shell_selection = Some(TerminalSelection::start_char(point));
+                self.side_panel.shell_selection_anchor = Some(point);
+            }
+        } else {
+            self.side_panel.shell_selection = Some(match ev.click_count {
+                0 | 1 => TerminalSelection::start_char(point),
+                2 => TerminalSelection::start_word(point.row, point.col, &row_text),
+                _ => TerminalSelection::start_line(point.row, &row_text),
+            });
+            self.side_panel.shell_selection_anchor = Some(point);
+        }
         self.side_panel.shell_copy_flash = None;
     }
 
@@ -1743,34 +1817,40 @@ impl Workbench {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(granularity) = self
+        if !self
             .side_panel
             .shell_selection
-            .filter(|selection| selection.dragging)
-            .map(|selection| selection.granularity)
-        else {
+            .is_some_and(|selection| selection.dragging)
+        {
             return;
-        };
+        }
         if !left_pressed {
             self.finish_shell_selection(cx);
             return;
         }
-        let closest = granularity == SelectionGranularity::Char;
-        let Some(point) = self.hit_test_shell_point(position, closest, window) else {
+        let Some(dut_id) = self.active_tab_dut.clone() else {
             return;
         };
-        let row_text = self
-            .shell_visible_rows()
-            .get(point.row)
-            .map_or_default(|row| row.text.clone());
-        if let Some(selection) = self.side_panel.shell_selection.as_mut()
-            && selection.update(point, &row_text)
-        {
+        let edge = self
+            .selection_viewport_y_bounds(WheelScrollTarget::SideShell)
+            .map_or(DragEdge::Inside, |(top, bottom)| {
+                classify_drag_edge(f32::from(position.y), f32::from(top), f32::from(bottom))
+            });
+        if self.apply_shell_selection_drag_point(position, edge, window) {
             cx.notify();
         }
+        self.sync_selection_drag_scroll(
+            WheelScrollTarget::SideShell,
+            &dut_id,
+            position,
+            edge,
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn finish_shell_selection(&mut self, cx: &mut Context<Self>) {
+        self.stop_selection_drag_scroll(WheelScrollTarget::SideShell);
         let mut finished_non_empty = false;
         if let Some(selection) = self.side_panel.shell_selection.as_mut()
             && selection.dragging
@@ -1862,7 +1942,9 @@ impl Workbench {
     }
     fn send_usb_shell_bytes(&mut self, dut_id: &str, bytes: &[u8], cx: &mut Context<Self>) {
         self.note_terminal_key_input(cx);
+        self.stop_selection_drag_scroll(WheelScrollTarget::SideShell);
         self.side_panel.shell_selection = None;
+        self.side_panel.shell_selection_anchor = None;
         self.side_panel.shell_copy_flash = None;
         if self.settings.terminal.jump_to_latest {
             self.smooth_scroll_shell.active = false;
