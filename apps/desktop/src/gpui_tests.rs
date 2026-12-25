@@ -96,6 +96,53 @@ fn open_test_workbench(cx: &mut TestAppContext) -> WhiteboxHarness {
 }
 
 #[gpui_kit::test]
+fn titlebar_plus_navigates_to_home_preserving_open_tabs(cx: &mut TestAppContext) {
+    let harness = open_test_workbench(cx);
+
+    harness.workbench.update(cx, |wb, cx| {
+        wb.duts = vec![sample_dut("dut-home-nav", "Nav Board")];
+        cx.notify();
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("home-card-dut-home-nav", cx);
+        assert!(window.find("tab-dut-home-nav").visible());
+        assert!(window.find("terminal-viewport").visible());
+        assert!(window.try_find("home-create-conn").is_none());
+
+        // Clicking '+' returns to Home while keeping the open DUT tab alive.
+        window.click("tb-plus", cx);
+        assert!(window.find("home-create-conn").visible());
+        assert!(window.try_find("conn-close-create").is_none());
+        assert!(window.find("tab-dut-home-nav").visible());
+
+        // Repeated clicks on '+' keep Home visible and allow creating connections repeatedly.
+        window.click("tb-plus", cx);
+        assert!(window.find("tb-plus").visible());
+        assert!(window.find("home-create-conn").visible());
+
+        window.click("home-create-conn", cx);
+        assert!(window.find("conn-close-create").visible());
+
+        window.click("tb-plus", cx);
+        assert!(window.try_find("conn-close-create").is_none());
+        assert!(window.find("home-create-conn").visible());
+
+        window.click("home-create-conn", cx);
+        assert!(window.find("conn-close-create").visible());
+    })
+    .expect("navigate to home repeatedly via titlebar plus while preserving tabs");
+
+    assert_eq!(
+        harness
+            .workbench
+            .read_with(cx, |wb, _| wb.open_tabs.clone()),
+        vec!["dut-home-nav".to_owned()]
+    );
+}
+
+#[gpui_kit::test]
 fn dut_tabs_open_switch_and_close_via_ui(cx: &mut TestAppContext) {
     let harness = open_test_workbench(cx);
 
@@ -434,7 +481,7 @@ fn randomized_workbench_navigation_preserves_invariants(cx: &mut TestAppContext,
                 cx.update_window(harness.window.into(), |_, window, cx| {
                     window.click("tb-plus", cx);
                 })
-                .expect("open new connection view");
+                .expect("navigate to home via titlebar plus");
             }
         }
 
@@ -650,7 +697,7 @@ fn connection_boot_learning_panel_reflects_pending_state_and_never_blocks_ui(
         // Header exposes editable DUT name outside the serial panel.
         assert!(window.find("dut-name").visible());
         assert!(window.try_find("opt-serial-garble-guard").is_none());
-        assert!(window.find("opt-disable-serial-log-disk").visible());
+        assert!(window.find("opt-save-serial-logs").visible());
         if !window.find("boot-learning-start").visible() {
             window.scroll(
                 "serialBinding",

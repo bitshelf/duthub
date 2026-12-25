@@ -1175,8 +1175,8 @@ fn serial_panel(
             p,
         ));
 
-    let disable_disk = dut.serial.disable_log_persistence;
-    let split_enabled = !disable_disk && dut.serial.split_logs;
+    let save_logs = !dut.serial.disable_log_persistence;
+    let split_enabled = save_logs && dut.serial.split_logs;
     let mut log_section = div()
         .mt(px(10.))
         .pt(px(10.))
@@ -1186,13 +1186,13 @@ fn serial_panel(
         .flex_col()
         .gap(px(6.))
         .child(setting_row(
-            i18n::label("disableSerialLogDisk"),
-            i18n::label("disableSerialLogDiskHint"),
-            toggle("opt-disable-serial-log-disk", disable_disk, p).on_click(cx.listener(
+            i18n::label("saveSerialLogs"),
+            "",
+            toggle("opt-save-serial-logs", save_logs, p).on_click(cx.listener(
                 |this, checked: &bool, _, cx| {
                     if let Some(d) = this.selected_dut_mut() {
-                        d.serial.disable_log_persistence = *checked;
-                        if *checked {
+                        d.serial.disable_log_persistence = !*checked;
+                        if !*checked {
                             d.serial.split_logs = false;
                         }
                         this.conn.dirty = true;
@@ -1202,26 +1202,24 @@ fn serial_panel(
             )),
             p,
         ))
-        .child(setting_row(
-            i18n::label("splitSerialLogs"),
-            if disable_disk {
-                i18n::label("bootLearningDisabledByNoDisk")
-            } else {
-                ""
-            },
-            toggle("opt-split-serial-logs", split_enabled, p)
-                .disabled(disable_disk)
-                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                    if let Some(d) = this.selected_dut_mut()
-                        && !d.serial.disable_log_persistence
-                    {
-                        d.serial.split_logs = *checked;
-                        this.conn.dirty = true;
-                    }
-                    cx.notify();
-                })),
-            p,
-        ))
+        .when(save_logs, |el| {
+            el.child(setting_row(
+                i18n::label("splitSerialLogs"),
+                "",
+                toggle("opt-split-serial-logs", split_enabled, p).on_click(cx.listener(
+                    |this, checked: &bool, _, cx| {
+                        if let Some(d) = this.selected_dut_mut()
+                            && !d.serial.disable_log_persistence
+                        {
+                            d.serial.split_logs = *checked;
+                            this.conn.dirty = true;
+                        }
+                        cx.notify();
+                    },
+                )),
+                p,
+            ))
+        })
         .child(setting_row(
             i18n::label("highlightAgentCommands"),
             i18n::label("highlightAgentCommandsHint"),

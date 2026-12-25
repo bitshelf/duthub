@@ -91,17 +91,17 @@ fn settings_search_filters_and_escape_clears_before_closing(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
-fn new_connection_view_opens_from_titlebar_and_closes_on_escape(cx: &mut TestAppContext) {
+fn new_connection_view_opens_from_home_and_closes_on_escape(cx: &mut TestAppContext) {
     let harness = open_workbench(cx, FixtureOptions::default());
 
     cx.update_window(harness.window.into(), |_, window, cx| {
-        window.click("tb-plus", cx);
+        window.click("home-create-conn", cx);
         assert!(window.find("conn-close-create").visible());
 
         window.press("escape", cx);
         assert!(window.try_find("conn-close-create").is_none());
     })
-    .expect("open and dismiss new connection view");
+    .expect("open and dismiss new connection view from home");
 }
 
 #[gpui_kit::test]
@@ -109,10 +109,10 @@ fn new_connection_split_logs_toggle_reveals_boot_reference_fields(cx: &mut TestA
     let harness = open_workbench(cx, FixtureOptions::default());
 
     cx.update_window(harness.window.into(), |_, window, cx| {
-        window.click("tb-plus", cx);
+        window.click("home-create-conn", cx);
         assert!(window.find("dut-name").visible());
         assert!(window.try_find("opt-serial-garble-guard").is_none());
-        assert!(window.find("opt-disable-serial-log-disk").visible());
+        assert!(window.find("opt-save-serial-logs").visible());
         assert!(window.find("opt-split-serial-logs").visible());
         assert!(window.try_find("boot-reference").is_none());
 
@@ -138,15 +138,16 @@ fn new_connection_split_logs_toggle_reveals_boot_reference_fields(cx: &mut TestA
         assert!(window.find("boot-reference").visible());
         assert!(window.find("boot-similarity").visible());
 
-        // Enabling "do not save logs to disk" hides and disables boot log splitting controls.
-        window.click("opt-disable-serial-log-disk", cx);
+        // Turning off "Save logs" hides boot log splitting and its dependent controls.
+        window.click("opt-save-serial-logs", cx);
     })
-    .expect("verify boot reference and similarity inputs appear and disable on no-disk");
+    .expect("verify boot reference and similarity inputs appear and hide when saving logs is off");
 
     cx.update_window(harness.window.into(), |_, window, cx| {
         window.render_frame(cx);
+        assert!(window.try_find("opt-split-serial-logs").is_none());
         assert!(window.try_find("boot-reference").is_none());
         assert!(window.try_find("boot-similarity").is_none());
     })
-    .expect("verify boot reference controls collapse when disk logging is disabled");
+    .expect("verify split log controls hide when saving logs is disabled");
 }
