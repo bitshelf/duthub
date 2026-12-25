@@ -153,6 +153,7 @@ pub struct RuntimeToolsConfig {
 pub struct RuntimeMcpState {
     config: Arc<ConfigStore>,
     device: Arc<DeviceService>,
+    baud_overrides: Arc<crate::core::BaudOverrideManager>,
     snapshot: Arc<std::sync::Mutex<duthub_mcp::snapshot::StateSnapshot>>,
     approval: Arc<ApprovalManager>,
     /// Shared device control entry point: authorization, bindings, capabilities, and driver dispatch.
@@ -210,6 +211,7 @@ impl RuntimeMcpState {
     pub(crate) fn new(
         config: Arc<ConfigStore>,
         device: Arc<DeviceService>,
+        baud_overrides: Arc<crate::core::BaudOverrideManager>,
         snapshot: Arc<std::sync::Mutex<duthub_mcp::snapshot::StateSnapshot>>,
         control: Arc<ControlService>,
         approval: Arc<ApprovalManager>,
@@ -229,6 +231,7 @@ impl RuntimeMcpState {
         Self {
             config,
             device,
+            baud_overrides,
             snapshot,
             approval,
             control,
@@ -811,6 +814,45 @@ impl McpState for RuntimeMcpState {
                 });
         }
         Ok(enabled)
+    }
+
+    fn serial_override_baud(
+        &self,
+        dut_id: &str,
+        req: duthub_mcp::state::BaudOverrideRequest,
+    ) -> Result<duthub_core::BaudSwitchOutcome, String> {
+        let lease = self.device.lease_manager();
+        let _agent_action = Self::begin_agent_action(lease.as_ref())?;
+        self.baud_overrides.apply_agent_override(
+            dut_id,
+            req.baud,
+            req.ttl_secs,
+            req.holder,
+            req.reason,
+            req.bound_lease,
+        )
+    }
+
+    fn serial_revert_baud(
+        &self,
+        dut_id: &str,
+        reason: &str,
+    ) -> Result<duthub_core::BaudSwitchOutcome, String> {
+        let lease = self.device.lease_manager();
+        let _agent_action = Self::begin_agent_action(lease.as_ref())?;
+        self.baud_overrides.revert_agent_override(dut_id, reason)
+    }
+
+    fn serial_active_baud(&self, dut_id: &str) -> Option<u32> {
+        self.device.active_baud(dut_id)
+    }
+
+    fn serial_garble_stats(&self, dut_id: &str) -> Option<duthub_core::ipc::GarbledStats> {
+        self.device.garble_stats(dut_id)
+    }
+
+    fn serial_baud_override(&self, dut_id: &str) -> Option<duthub_core::ipc::BaudOverrideInfo> {
+        self.baud_overrides.active_info(dut_id)
     }
 
     fn adb_list(&self) -> Vec<AdbDeviceDto> {

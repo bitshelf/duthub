@@ -92,8 +92,13 @@ pub enum SessionCommand {
         lease: Option<WriteCtx>,
         annotate: bool,
     },
-    /// Change the baud rate. Hardware sessions reopen the port.
-    SetBaud(u32),
+    /// Change the baud rate. Hardware sessions reopen the port and confirm via `reply`.
+    SetBaud {
+        baud: u32,
+        reply: Option<tokio::sync::oneshot::Sender<DeviceResult<()>>>,
+    },
+    /// Push a fresh screen snapshot immediately (e.g. after baud override metadata changes).
+    RefreshScreen,
     /// Resize the terminal grid after a viewport change.
     Resize { cols: usize, rows: usize },
     /// Reset local terminal emulation.
@@ -138,7 +143,11 @@ impl std::fmt::Debug for SessionCommand {
                 .field("lease", lease)
                 .field("annotate", annotate)
                 .finish(),
-            Self::SetBaud(baud) => f.debug_tuple("SetBaud").field(baud).finish(),
+            Self::SetBaud { baud, .. } => f
+                .debug_struct("SetBaud")
+                .field("baud", baud)
+                .finish_non_exhaustive(),
+            Self::RefreshScreen => f.write_str("RefreshScreen"),
             Self::Resize { cols, rows } => f
                 .debug_struct("Resize")
                 .field("cols", cols)
@@ -331,6 +340,18 @@ fn run_log_writer(
     cvar.notify_all();
 }
 
+/// Result of feeding raw RX bytes (or polling quiet recovery) through [`crate::garbled::RxGarbleGuard`].
+#[derive(Debug, Default)]
+pub struct RawEmitOutcome {
+    /// Bytes approved for the VT100 emulator (`None` when staged or paused).
+    pub vt_bytes: Option<Vec<u8>>,
+    /// True when the caller should push a fresh `ScreenSnapshot` even without VT input.
+    pub force_snapshot: bool,
+}
+
+pub(crate) type BootGarbleAbortMap =
+    Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>;
+
 /// Send byte and text records to the writer and publish events to the session buffer and bus.
 pub struct SessionCtx {
     pub dut_id: String,
@@ -346,11 +367,16 @@ pub struct SessionCtx {
     lease_authority: Option<Arc<dyn LeaseAuthority>>,
     /// Optional audit sink for denied writes.
     audit: Option<Arc<AuditSink>>,
-    /// Per-DUT garbled-detection switches shared with `DeviceService`.
-    /// `None` = the session never enables detection (demo/tests).
+    /// Per-DUT garble-guard switches shared with `DeviceService` (default `true` when attached).
     garble_enabled: Option<Arc<Mutex<HashMap<String, bool>>>>,
-    /// Raw-byte garble meter (baud-rate mismatch heuristic; RX path only).
-    garble: Mutex<crate::garbled::GarbleMeter>,
+    /// Shared per-DUT active temporary baud-override metadata.
+    baud_overrides: Option<Arc<Mutex<HashMap<String, duthub_core::ipc::BaudOverrideInfo>>>>,
+    /// Shared live active baud rate for diagnostic messages.
+    active_baud: Arc<std::sync::atomic::AtomicU32>,
+    /// Optional abort flag set when garble pause trips during boot learning.
+    boot_garble_abort: Option<BootGarbleAbortMap>,
+    /// Raw-byte garble meter & zero-pollution log guard (RX path only).
+    garble: Mutex<crate::garbled::RxGarbleGuard>,
 }
 
 impl std::fmt::Debug for SessionCtx {
@@ -381,11 +407,14 @@ impl SessionCtx {
             lease_authority: None,
             audit: None,
             garble_enabled: None,
-            garble: Mutex::new(crate::garbled::GarbleMeter::default()),
+            baud_overrides: None,
+            active_baud: Arc::new(std::sync::atomic::AtomicU32::new(115_200)),
+            boot_garble_abort: None,
+            garble: Mutex::new(crate::garbled::RxGarbleGuard::default()),
         }
     }
 
-    /// Share per-DUT garbled-output settings with the device service.
+    /// Share per-DUT garble-guard settings with the device service.
     /// Runtime updates affect active sessions.
     #[must_use]
     pub fn with_garble(mut self, map: Arc<Mutex<HashMap<String, bool>>>) -> Self {
@@ -393,44 +422,103 @@ impl SessionCtx {
         self
     }
 
-    /// Reads the per-DUT switch. The map lock is always released before the
-    /// meter lock is taken (single lock order, no nesting).
+    /// Share per-DUT temporary baud override metadata with the device service.
+    #[must_use]
+    pub fn with_baud_overrides(
+        mut self,
+        map: Arc<Mutex<HashMap<String, duthub_core::ipc::BaudOverrideInfo>>>,
+    ) -> Self {
+        self.baud_overrides = Some(map);
+        self
+    }
+
+    /// Attach the shared live active baud counter owned by the session handle.
+    #[must_use]
+    pub fn with_active_baud(mut self, active_baud: Arc<std::sync::atomic::AtomicU32>) -> Self {
+        self.active_baud = active_baud;
+        self
+    }
+
+    /// Attach the shared boot-learning garble abort map.
+    #[must_use]
+    pub fn with_boot_garble_abort(mut self, map: BootGarbleAbortMap) -> Self {
+        self.boot_garble_abort = Some(map);
+        self
+    }
+
+    /// Reads the per-DUT switch. Absent entries default to `true` when a map is attached.
     fn garble_on(&self) -> bool {
         let Some(map) = &self.garble_enabled else {
             return false;
         };
         match map.lock() {
-            Ok(guard) => guard.get(&self.dut_id).copied().unwrap_or(false),
-            // A poisoned switch map means a writer panicked; fail closed.
-            Err(_) => false,
+            Ok(guard) => guard.get(&self.dut_id).copied().unwrap_or(true),
+            // A poisoned switch map means a writer panicked; fail closed to safe logging guard.
+            Err(_) => true,
         }
     }
 
-    fn with_garble_meter<R>(
+    fn baud_override_info(&self) -> Option<duthub_core::ipc::BaudOverrideInfo> {
+        let map = self.baud_overrides.as_ref()?;
+        match map.lock() {
+            Ok(guard) => guard.get(&self.dut_id).cloned(),
+            Err(_) => None,
+        }
+    }
+
+    fn signal_boot_garble_abort(&self) {
+        let Some(map) = &self.boot_garble_abort else {
+            return;
+        };
+        if let Ok(guard) = map.lock()
+            && let Some(flag) = guard.get(&self.dut_id)
+        {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn with_garble_guard<R>(
         &self,
-        update: impl FnOnce(&mut crate::garbled::GarbleMeter) -> R,
+        update: impl FnOnce(&mut crate::garbled::RxGarbleGuard) -> R,
     ) -> R {
         match self.garble.lock() {
-            Ok(mut meter) => update(&mut meter),
-            // A poisoned meter must not break the RX path; recover and keep
-            // counting instead of panicking on every block.
+            Ok(mut guard) => update(&mut guard),
             Err(poisoned) => update(&mut poisoned.into_inner()),
         }
     }
 
     /// Current garble statistics for the next snapshot (also applies a runtime
-    /// switch flip: turning detection off resets the meter to `Clean`).
+    /// switch flip: turning detection off resets the guard to `Clean`).
     pub fn garble_stats(&self) -> duthub_core::ipc::GarbledStats {
         let enabled = self.garble_on();
-        self.with_garble_meter(|meter| {
-            meter.set_enabled(enabled);
-            meter.stats()
+        self.with_garble_guard(|guard| {
+            guard.set_enabled(enabled);
+            guard.stats()
         })
     }
 
-    /// Clears the detection window (terminal reset / baud-rate change).
+    /// Whether the guard is currently buffering or paused and wants quiet-tick polling.
+    #[must_use]
+    pub fn garble_needs_quiet_poll(&self) -> bool {
+        self.with_garble_guard(|guard| guard.needs_quiet_poll())
+    }
+
+    /// Clears the detection window (terminal reset).
     pub fn reset_garble(&self) {
-        self.with_garble_meter(crate::garbled::GarbleMeter::reset);
+        self.with_garble_guard(|guard| {
+            let _ = guard.reset();
+        });
+    }
+
+    /// Clears the detection window after a confirmed baud-rate switch and notes the recovery.
+    pub fn reset_garble_for_baud(&self, old_baud: u32, new_baud: u32) {
+        let suppressed = self.with_garble_guard(crate::garbled::RxGarbleGuard::reset);
+        if suppressed > 0 {
+            let note = format!(
+                "[serial] [garble-guard] reset after baud switch {old_baud} -> {new_baud} (suppressed {suppressed} garbled bytes)"
+            );
+            self.emit_text(&note, ChunkStyle::Dim);
+        }
     }
 
     /// Attach the log writer and start its dedicated thread.
@@ -523,12 +611,11 @@ impl SessionCtx {
         };
         match authority.validate_ctx(&self.dut_id, ctx) {
             Ok(()) => true,
+            Err(duthub_core::lease::LeaseError::Protected { .. }) => {
+                // Drop queued writes silently during normal protected operations (e.g. flashing).
+                false
+            }
             Err(err) => {
-                // Keep active Protected operations (e.g. firmware flashing) silent on the terminal
-                // and skip write.deny audit noise while preserving fault-recovery diagnostics.
-                if matches!(err, duthub_core::lease::LeaseError::Protected { .. }) {
-                    return false;
-                }
                 let note = format!("[lease] stale write intercepted: {}", err.message());
                 self.emit_text(&note, ChunkStyle::Error);
                 if let Some(audit) = &self.audit {
@@ -539,7 +626,7 @@ impl SessionCtx {
                         Some(&self.dut_id),
                         AuditOutcome::Denied,
                         Some(&format!(
-                            "actor recheck rejected lease={} gen={}: {}",
+                            "actor recheck denied lease={} gen={}: {}",
                             ctx.lease_id,
                             ctx.generation,
                             err.message()
@@ -616,28 +703,67 @@ impl SessionCtx {
         });
     }
 
-    /// Log the raw receive bytes and their lossy UTF-8 representation.
-    /// Publish a text chunk for MCP reads, recording, and audit.
-    /// The terminal itself displays the separate grid snapshot.
-    pub fn emit_raw(&self, bytes: &[u8]) {
-        // Garble detection samples the raw bytes before any lossy decoding and
-        // before the terminal emulator (which swallows most control bytes).
-        // Meter state only: no disk I/O and no extra bus event here.
+    fn apply_guard_decision(&self, decision: crate::garbled::GuardDecision) -> RawEmitOutcome {
+        if let Some(transition) = decision.transition {
+            match transition {
+                crate::garbled::GuardTransition::EnteredPause { permille } => {
+                    self.signal_boot_garble_abort();
+                    let baud = self.active_baud.load(std::sync::atomic::Ordering::Acquire);
+                    let pct_whole = permille / 10;
+                    let pct_frac = permille % 10;
+                    let note = format!(
+                        "[serial] [garble-guard] paused disk logging: garbled RX detected at {baud} baud ({pct_whole}.{pct_frac}% bad bytes); fix baud rate to resume"
+                    );
+                    self.emit_text(&note, ChunkStyle::Error);
+                }
+                crate::garbled::GuardTransition::Resumed { suppressed_bytes } => {
+                    let note = format!(
+                        "[serial] [garble-guard] resumed disk logging (suppressed {suppressed_bytes} garbled bytes)"
+                    );
+                    self.emit_text(&note, ChunkStyle::Dim);
+                }
+            }
+        }
+        let vt_bytes = decision.emit_bytes.filter(|b| !b.is_empty());
+        if let Some(clean) = &vt_bytes {
+            let text = String::from_utf8_lossy(clean).to_string();
+            self.bus.publish(
+                &self.session_id,
+                &self.dut_id,
+                crate::bus::chunk(text.clone(), ChunkStyle::Normal),
+            );
+            self.enqueue_log(LogMsg::Raw {
+                bytes: clean.clone(),
+                text,
+            });
+        }
+        RawEmitOutcome {
+            vt_bytes,
+            force_snapshot: decision.stats_dirty,
+        }
+    }
+
+    /// Filter raw RX bytes through [`crate::garbled::RxGarbleGuard`] before
+    /// logging to disk, publishing to `EventBus`, or feeding the VT100 emulator.
+    pub fn emit_raw(&self, bytes: &[u8]) -> RawEmitOutcome {
         let garble_on = self.garble_on();
-        self.with_garble_meter(|meter| {
-            meter.set_enabled(garble_on);
-            meter.observe(bytes);
+        let now = std::time::Instant::now();
+        let decision = self.with_garble_guard(|guard| {
+            guard.set_enabled(garble_on);
+            guard.ingest(bytes, now)
         });
-        let text = String::from_utf8_lossy(bytes).to_string();
-        self.bus.publish(
-            &self.session_id,
-            &self.dut_id,
-            crate::bus::chunk(text.clone(), ChunkStyle::Normal),
-        );
-        self.enqueue_log(LogMsg::Raw {
-            bytes: bytes.to_vec(),
-            text,
+        self.apply_guard_decision(decision)
+    }
+
+    /// Resolve staged glitches or quiet clean prompts after a silence interval.
+    pub fn poll_garble_quiet(&self) -> RawEmitOutcome {
+        let garble_on = self.garble_on();
+        let now = std::time::Instant::now();
+        let decision = self.with_garble_guard(|guard| {
+            guard.set_enabled(garble_on);
+            guard.poll_quiet_recovery(now)
         });
+        self.apply_guard_decision(decision)
     }
 
     /// Track keyboard activity without echoing the keys locally.
@@ -648,10 +774,10 @@ impl SessionCtx {
 
     /// Publish a new hardware terminal snapshot for complete viewport replacement.
     /// Consume the snapshot to avoid a deep copy.
-    /// The garble statistics are stamped here so every snapshot carries the
-    /// latest raw-byte verdict without changing the `term` snapshot builder.
+    /// Garble statistics and temporary baud override metadata are stamped here.
     pub fn emit_screen(&self, mut screen: duthub_core::ipc::ScreenSnapshot) {
         screen.garbled = self.garble_stats();
+        screen.baud_override = self.baud_override_info();
         self.bus.publish(
             &self.session_id,
             &self.dut_id,
@@ -839,8 +965,22 @@ pub async fn run_demo_session(
                 }
                 ctx.emit_text(&batch.end_marker(), ChunkStyle::Normal);
             }
-            SessionCommand::SetBaud(_) => {
-                ctx.emit_text("(demo) 波特率变更已模拟", ChunkStyle::Dim);
+            SessionCommand::SetBaud { baud, reply } => {
+                let prev = ctx
+                    .active_baud
+                    .swap(baud, std::sync::atomic::Ordering::AcqRel);
+                ctx.reset_garble_for_baud(prev, baud);
+                ctx.emit_text(
+                    &format!("(demo) Baud changed: {prev} -> {baud}"),
+                    ChunkStyle::Dim,
+                );
+                ctx.emit_screen(duthub_core::ipc::ScreenSnapshot::default());
+                if let Some(tx) = reply {
+                    let _ = tx.send(Ok(()));
+                }
+            }
+            SessionCommand::RefreshScreen => {
+                ctx.emit_screen(duthub_core::ipc::ScreenSnapshot::default());
             }
             SessionCommand::Mark(label) => {
                 ctx.emit_mark(&label);
@@ -1818,9 +1958,8 @@ mod tests {
         );
     }
 
-    /// Garble detection wiring: enabled via the shared per-DUT map, raw bytes are sampled
-    /// in `emit_raw`, verdicts attach to published snapshots, disabling resets to `Clean`,
-    /// and `SerialChunk` text/order remain unchanged.
+    /// Garble guard wiring: pauses disk/bus emission on heavy garble, emits one
+    /// diagnostic notice, stamps snapshots, and resets cleanly when disabled.
     #[test]
     fn garble_reaches_the_snapshot_only_when_enabled() {
         let bus = Arc::new(EventBus::new(64));
@@ -1832,24 +1971,40 @@ mod tests {
         let ctx =
             SessionCtx::new("dut-garble", "sess-garble", bus.clone()).with_garble(switch.clone());
 
-        // 512 counted NUL bytes (>= MIN_WINDOW_BYTES) force the Garbled level.
-        ctx.emit_raw(&[0x00u8; 512]);
-        ctx.emit_raw(b"ok\r\n");
+        // 512 counted NUL bytes fast-trip the guard and emit zero raw garbage chunks.
+        let outcome = ctx.emit_raw(&[0x00u8; 512]);
+        assert!(outcome.vt_bytes.is_none());
+        assert!(outcome.force_snapshot);
+        let outcome2 = ctx.emit_raw(b"ok\r\n");
+        assert!(outcome2.vt_bytes.is_none());
         ctx.emit_screen(duthub_core::ipc::ScreenSnapshot::default());
 
         let events = bus.read_log("sess-garble", 0, usize::MAX);
-        let chunks: Vec<String> = events
+        let normal_chunks: Vec<String> = events
             .iter()
             .filter_map(|e| match &e.event {
-                UiEvent::SerialChunk { text, .. } => Some(text.clone()),
+                UiEvent::SerialChunk {
+                    text,
+                    style: ChunkStyle::Normal,
+                } => Some(text.clone()),
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            chunks,
-            vec!["\0".repeat(512), "ok\r\n".to_string()],
-            "garble detection must not alter SerialChunk text or order"
+        assert!(
+            normal_chunks.is_empty(),
+            "garbled raw bytes must not flood SerialChunk: {normal_chunks:?}"
         );
+        let notices: Vec<String> = events
+            .iter()
+            .filter_map(|e| match &e.event {
+                UiEvent::SerialChunk {
+                    text,
+                    style: ChunkStyle::Error,
+                } if text.contains("[garble-guard] paused") => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices.len(), 1, "expected exactly one pause notice");
         let screen = events
             .iter()
             .rev()
@@ -1859,10 +2014,10 @@ mod tests {
             })
             .expect("snapshot must be published to bus");
         assert_eq!(screen.garbled.level, duthub_core::ipc::GarbleLevel::Garbled);
-        assert!(screen.garbled.control_permille > 0);
-        assert_eq!(screen.garbled.window_bytes, 516);
+        assert!(screen.garbled.log_guard_paused);
+        assert_eq!(screen.garbled.suppressed_log_bytes, 512);
 
-        // Runtime switch flip: detection off resets the meter, snapshot Clean.
+        // Runtime switch flip: disabling resets the guard and reports Clean.
         switch
             .lock()
             .unwrap()
@@ -1878,7 +2033,54 @@ mod tests {
             })
             .expect("snapshot must be published to bus");
         assert_eq!(screen.garbled.level, duthub_core::ipc::GarbleLevel::Clean);
+        assert!(!screen.garbled.log_guard_paused);
         assert_eq!(screen.garbled.control_permille, 0);
         assert_eq!(screen.garbled.window_bytes, 0);
+    }
+
+    #[test]
+    fn garble_guard_writes_zero_garbled_bytes_to_disk_log() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target/test-tmp/device")
+            .join(format!("garble-zero-disk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = Arc::new(Mutex::new(SessionLogWriter::new(&dir, "sess-g").unwrap()));
+        let bus = Arc::new(EventBus::new(64));
+        let switch = Arc::new(Mutex::new(HashMap::new()));
+        let ctx = SessionCtx::new("dut-g", "sess-g", bus)
+            .with_logs(logs)
+            .with_garble(switch);
+
+        let noise: Vec<u8> = [0x00u8, 0xfe, 0x80, 0xfc, 0xff]
+            .iter()
+            .copied()
+            .cycle()
+            .take(4096)
+            .collect();
+        let first = ctx.emit_raw(&noise);
+        assert!(first.vt_bytes.is_none());
+        let second = ctx.emit_raw(&noise);
+        assert!(second.vt_bytes.is_none());
+        let clean = b"Linux version 6.1.118 (builder@lab) #1 SMP PREEMPT aarch64 GNU/Linux\r\n";
+        let third = ctx.emit_raw(clean);
+        assert_eq!(third.vt_bytes.as_deref(), Some(clean.as_slice()));
+        ctx.flush_logs();
+        drop(ctx);
+
+        let content = std::fs::read(dir.join("sess-g.log")).unwrap();
+        assert!(
+            !content.contains(&0x00),
+            "disk log must contain zero NUL bytes"
+        );
+        let text = String::from_utf8(content).expect("disk log must stay valid UTF-8");
+        assert!(
+            !text.contains('\u{fffd}'),
+            "disk log must not contain U+FFFD replacement chars: {text:?}"
+        );
+        assert!(text.contains("[garble-guard] paused disk logging"));
+        assert!(text.contains("[garble-guard] resumed disk logging"));
+        assert!(text.contains("Linux version 6.1.118"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -18,11 +18,12 @@ use duthub_headless::{
 };
 use duthub_ipc::FrameStream;
 use duthub_proto::dto::{
-    AgentSessionSummaryDto, DaemonStatusDto, ExportedClientConfigDto, HeartbeatStatusDto,
-    HostRuntimeInfoDto, LeaseStatusDto, McpListenerStatusDto, McpStatusDto, MediaDeviceChoicesDto,
-    MediaFrameDto, MediaStreamStatusDto, PortInfoDto, ProcessResultDto, SandboxStatusDto,
-    SerialChunkDto, SessionSummaryDto, ToolStatusDto, TranscriptEntryDto, UsbDeviceDto,
-    VideoModesDto, a2a_client_config, mcp_client_config, mcp_client_url, mcp_server_name,
+    AgentSessionSummaryDto, BaudSwitchOutcomeDto, DaemonStatusDto, ExportedClientConfigDto,
+    HeartbeatStatusDto, HostRuntimeInfoDto, LeaseStatusDto, McpListenerStatusDto, McpStatusDto,
+    MediaDeviceChoicesDto, MediaFrameDto, MediaStreamStatusDto, PortInfoDto, ProcessResultDto,
+    SandboxStatusDto, SerialChunkDto, SessionSummaryDto, ToolStatusDto, TranscriptEntryDto,
+    UsbDeviceDto, VideoModesDto, a2a_client_config, mcp_client_config, mcp_client_url,
+    mcp_server_name,
 };
 use duthub_proto::{
     ClientFrame, ErrorCode, IPC_PROTO_VERSION, IpcError, Method, ServerEvent, ServerFrame,
@@ -513,13 +514,18 @@ async fn dispatch_request(
                         SessionKind::Demo => "demo",
                         SessionKind::Real => "device",
                     };
+                    let baud = core
+                        .device()
+                        .active_baud(&s.dut_id)
+                        .unwrap_or_else(|| dut.map_or(115_200, |d| d.serial.baud));
                     SessionSummaryDto {
                         session_id: s.session_id,
-                        dut_id: s.dut_id,
+                        dut_id: s.dut_id.clone(),
                         kind: "serial".into(),
                         source: source.to_owned(),
                         port: s.port,
-                        baud: dut.map_or(115_200, |d| d.serial.baud),
+                        baud,
+                        baud_override: core.active_baud_override_info(&s.dut_id),
                     }
                 })
                 .collect();
@@ -641,21 +647,52 @@ async fn dispatch_request(
         }
         Method::SessionSetBaud => {
             let dut_id = req_str(&params, "dutId")?.to_owned();
-            let baud = params
-                .get("baud")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .filter(|&v| v > 0)
-                .ok_or_else(|| IpcError::invalid_params("missing positive integer param 'baud'"))?;
+            let revert = params
+                .get("revert")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let persist = params
+                .get("persist")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             let core = core.clone();
-            tokio::task::spawn_blocking(move || {
-                core.device()
-                    .set_baud(&dut_id, baud)
-                    .map_err(|err| IpcError::new(ErrorCode::Io, err.to_string()))
-            })
-            .await
-            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))??;
-            Ok(json!({ "ok": true }))
+            let outcome = if revert {
+                tokio::task::spawn_blocking(move || {
+                    core.revert_agent_baud_override(&dut_id, "operator_revert")
+                })
+                .await
+                .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+            } else {
+                let baud = params
+                    .get("baud")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| duthub_core::model::is_valid_serial_baud(v))
+                    .ok_or_else(|| {
+                        IpcError::invalid_params(
+                            "missing valid integer param 'baud' (1..=10000000)",
+                        )
+                    })?;
+                tokio::task::spawn_blocking(move || core.set_dut_baud_human(&dut_id, baud, persist))
+                    .await
+                    .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+            }
+            .map_err(|err| {
+                if err.starts_with("INVALID_BAUD:") {
+                    IpcError::invalid_params(err)
+                } else {
+                    IpcError::new(ErrorCode::Io, err)
+                }
+            })?;
+            let dto = BaudSwitchOutcomeDto {
+                previous_baud: outcome.previous_baud,
+                baud: outcome.baud,
+                configured_baud: outcome.configured_baud,
+                applied_live: outcome.applied_live,
+                persisted: outcome.persisted,
+                baud_override: outcome.baud_override,
+            };
+            serde_json::to_value(dto).map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
         }
         Method::SessionSetEnding => {
             let dut_id = req_str(&params, "dutId")?.to_owned();

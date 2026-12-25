@@ -97,8 +97,13 @@ pub struct DeviceService {
     scrollback_rows: AtomicUsize,
     /// Maximum rows carried in each screen snapshot.
     snapshot_max_rows: AtomicUsize,
-    /// Per-DUT garbled-byte detection switch shared with active sessions.
+    /// Per-DUT garble-guard switches shared with active sessions (default `true`).
     garble_enabled: Arc<Mutex<std::collections::HashMap<String, bool>>>,
+    /// Shared per-DUT temporary baud override metadata stamped onto snapshots.
+    baud_overrides:
+        Arc<Mutex<std::collections::HashMap<String, duthub_core::ipc::BaudOverrideInfo>>>,
+    /// Shared per-DUT boot-learning garble abort flags.
+    boot_garble_aborts: Arc<Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl std::fmt::Debug for DeviceService {
@@ -162,6 +167,8 @@ impl DeviceService {
             scrollback_rows: AtomicUsize::new(crate::term::SCROLLBACK_HISTORY),
             snapshot_max_rows: AtomicUsize::new(crate::term::SNAPSHOT_MAX_ROWS),
             garble_enabled: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            baud_overrides: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            boot_garble_aborts: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -218,27 +225,104 @@ impl DeviceService {
         )
     }
 
-    /// Per-DUT garble detection. The map holds entries only for enabled DUTs.
+    /// Per-DUT garble guard switch (defaults to `true`: disk logs are protected).
     /// Active sessions share the map and apply changes on the next RX block or snapshot.
-    /// `open_named_session` gives new sessions a reference to the same map.
     pub fn set_garbled_detection_for(&self, dut_id: &str, enabled: bool) {
         let mut switches = match self.garble_enabled.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
         if enabled {
-            switches.insert(dut_id.to_string(), true);
-        } else {
             switches.remove(dut_id);
+        } else {
+            switches.insert(dut_id.to_string(), false);
         }
     }
 
-    /// Whether garble detection is enabled for this DUT. The default is off.
+    /// Whether garble guard is enabled for this DUT. Defaults to `true`.
+    #[must_use]
     pub fn garbled_detection_enabled(&self, dut_id: &str) -> bool {
         match self.garble_enabled.lock() {
-            Ok(switches) => switches.get(dut_id).copied().unwrap_or(false),
-            Err(_) => false,
+            Ok(switches) => switches.get(dut_id).copied().unwrap_or(true),
+            Err(_) => true,
         }
+    }
+
+    pub(crate) fn install_boot_garble_abort(&self, dut_id: &str, flag: Arc<AtomicBool>) {
+        duthub_core::util::lock_unpoisoned(&self.boot_garble_aborts)
+            .insert(dut_id.to_owned(), flag);
+    }
+
+    pub(crate) fn clear_boot_garble_abort(&self, dut_id: &str) {
+        duthub_core::util::lock_unpoisoned(&self.boot_garble_aborts).remove(dut_id);
+    }
+
+    /// Return the live active baud rate of an open session, if any.
+    #[must_use]
+    pub fn active_baud(&self, dut_id: &str) -> Option<u32> {
+        let registry = duthub_core::util::lock_unpoisoned(&self.registry);
+        registry
+            .get(dut_id)
+            .map(|h| h.active_baud.load(Ordering::Acquire))
+    }
+
+    /// Return the latest garble statistics stamped onto an open session snapshot.
+    #[must_use]
+    pub fn garble_stats(&self, dut_id: &str) -> Option<duthub_core::ipc::GarbledStats> {
+        self.serial_screen_snapshot(dut_id)
+            .map(|snap| snap.garbled.clone())
+    }
+
+    /// Update the temporary baud-override metadata badge stamped onto snapshots
+    /// and nudge the open session to push a fresh snapshot.
+    pub fn set_baud_override_badge(
+        &self,
+        dut_id: &str,
+        info: Option<duthub_core::ipc::BaudOverrideInfo>,
+    ) {
+        {
+            let mut map = duthub_core::util::lock_unpoisoned(&self.baud_overrides);
+            match info {
+                Some(entry) => {
+                    map.insert(dut_id.to_owned(), entry);
+                }
+                None => {
+                    map.remove(dut_id);
+                }
+            }
+        }
+        let cmd_tx = {
+            let registry = duthub_core::util::lock_unpoisoned(&self.registry);
+            registry.get(dut_id).map(|h| h.cmd_tx.clone())
+        };
+        if let Some(tx) = cmd_tx {
+            let _ = tx.try_send(session::SessionCommand::RefreshScreen);
+        }
+    }
+
+    /// Publish a concise diagnostic line into an open session's stream and text log.
+    pub fn emit_session_note(&self, dut_id: &str, text: &str) {
+        let (session_id, logs, log_tx) = {
+            let registry = duthub_core::util::lock_unpoisoned(&self.registry);
+            let Some(handle) = registry.get(dut_id) else {
+                return;
+            };
+            (
+                handle.session_id.clone(),
+                handle.logs.clone(),
+                handle.log_tx.clone(),
+            )
+        };
+        if let Some(tx) = log_tx {
+            let _ = tx.send(crate::demo::LogMsg::Note(text.to_owned()));
+        } else {
+            let _ = duthub_core::util::lock_unpoisoned(&logs).note(text);
+        }
+        self.bus.publish(
+            &session_id,
+            dut_id,
+            crate::bus::chunk(text, duthub_core::ipc::ChunkStyle::Dim),
+        );
     }
 
     #[must_use]
@@ -659,9 +743,11 @@ impl DeviceService {
                 .map(|m| m.clone() as Arc<dyn duthub_core::lease::LeaseAuthority>),
             audit: self.audit.clone(),
             garble_enabled: Arc::clone(&self.garble_enabled),
+            baud_overrides: Arc::clone(&self.baud_overrides),
+            boot_garble_aborts: Arc::clone(&self.boot_garble_aborts),
         };
         let result = {
-            let _enter = self.runtime.enter();
+            let _guard = self.runtime.enter();
             session::spawn_session(bus, spec)
         };
         match result {
@@ -804,16 +890,49 @@ impl DeviceService {
             })
     }
 
+    /// Switch an open session's baud rate and wait for reopen confirmation.
+    ///
+    /// Hardware actors roll back to the previous baud rate when the adapter
+    /// rejects `baud`, returning `Err` without leaving the port closed.
+    #[tracing::instrument(name = "serial.set_baud_checked", skip(self), fields(dut_id, baud, ok))]
+    pub fn set_baud_checked(&self, dut_id: &str, baud: u32) -> DeviceResult<()> {
+        if !duthub_core::model::is_valid_serial_baud(baud) {
+            return Err(DeviceError::Invalid(format!(
+                "invalid serial baud rate {baud} (expected {}..={})",
+                duthub_core::model::MIN_SERIAL_BAUD,
+                duthub_core::model::MAX_SERIAL_BAUD
+            )));
+        }
+        let (cmd_tx, reconnect_notify) = {
+            let registry = duthub_core::util::lock_unpoisoned(&self.registry);
+            let Some(handle) = registry.get(dut_id) else {
+                return Err(DeviceError::NotFound);
+            };
+            (handle.cmd_tx.clone(), handle.reconnect_notify.clone())
+        };
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        cmd_tx
+            .try_send(session::SessionCommand::SetBaud {
+                baud,
+                reply: Some(reply_tx),
+            })
+            .map_err(|_| DeviceError::Disconnected)?;
+        reconnect_notify.notify_one();
+        match self
+            .runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), reply_rx).await })
+        {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(DeviceError::Disconnected),
+            Err(_) => Err(DeviceError::Invalid(format!(
+                "timed out waiting for baud switch to {baud}"
+            ))),
+        }
+    }
+
     #[tracing::instrument(name = "serial.set_baud", skip(self), fields(dut_id, baud, ok))]
     pub fn set_baud(&self, dut_id: &str, baud: u32) -> DeviceResult<()> {
-        let registry = duthub_core::util::lock_unpoisoned(&self.registry);
-        let Some(handle) = registry.get(dut_id) else {
-            return Err(DeviceError::NotFound);
-        };
-        handle
-            .cmd_tx
-            .try_send(session::SessionCommand::SetBaud(baud))
-            .map_err(|_| DeviceError::Disconnected)
+        self.set_baud_checked(dut_id, baud)
     }
 
     /// Set the line ending for subsequent writes (none, LF, or CRLF).
@@ -979,18 +1098,6 @@ impl DeviceService {
         Ok(())
     }
 
-    /// Return the active session summary for `dut_id`, if open.
-    #[must_use]
-    pub fn session_summary(&self, dut_id: &str) -> Option<SessionSummary> {
-        let registry = duthub_core::util::lock_unpoisoned(&self.registry);
-        registry.get(dut_id).map(|h| SessionSummary {
-            dut_id: h.dut_id.clone(),
-            session_id: h.session_id.clone(),
-            kind: h.kind,
-            port: h.port.clone(),
-        })
-    }
-
     /// Summaries of all active sessions for rendering the UI tabs.
     pub fn sessions(&self) -> Vec<SessionSummary> {
         let registry = duthub_core::util::lock_unpoisoned(&self.registry);
@@ -1003,9 +1110,23 @@ impl DeviceService {
                     session_id: h.session_id.clone(),
                     kind: h.kind,
                     port: h.port.clone(),
+                    baud: h.active_baud.load(Ordering::Acquire),
                 })
             })
             .collect()
+    }
+
+    /// Return the active session summary for `dut_id`, if open.
+    #[must_use]
+    pub fn session_summary(&self, dut_id: &str) -> Option<SessionSummary> {
+        let registry = duthub_core::util::lock_unpoisoned(&self.registry);
+        registry.get(dut_id).map(|h| SessionSummary {
+            dut_id: h.dut_id.clone(),
+            session_id: h.session_id.clone(),
+            kind: h.kind,
+            port: h.port.clone(),
+            baud: h.active_baud.load(Ordering::Acquire),
+        })
     }
 
     pub fn session_source(&self, dut_id: &str) -> Option<&'static str> {
@@ -1040,6 +1161,7 @@ pub struct SessionSummary {
     pub session_id: String,
     pub kind: SessionKind,
     pub port: String,
+    pub baud: u32,
 }
 
 #[derive(Debug)]
@@ -1160,6 +1282,7 @@ mod tests {
                 abort,
                 join: None,
                 opened_flag: Arc::new(AtomicBool::new(true)),
+                active_baud: Arc::new(std::sync::atomic::AtomicU32::new(115_200)),
                 reconnect_notify: Arc::new(tokio::sync::Notify::new()),
             },
         );
@@ -1756,6 +1879,9 @@ mod tests {
                 },
             )
             .unwrap();
+        assert_eq!(service.active_baud("dut-a"), Some(115_200));
+        service.set_baud_checked("dut-a", 1_500_000).unwrap();
+        assert_eq!(service.active_baud("dut-a"), Some(1_500_000));
         service
             .write_line("dut-a", WriteIdentity::gui(), "probe-while-disabled")
             .unwrap();
@@ -1816,27 +1942,26 @@ mod tests {
         );
     }
 
-    /// Garble detection defaults to off and can be toggled per DUT.
-    /// The shared map stores enabled entries and is reused by new sessions.
+    /// Garble guard defaults to on and can be opted out per DUT.
     #[test]
     fn garbled_detection_switch_is_per_dut() {
         let service = test_service("garble-switch");
-        assert!(!service.garbled_detection_enabled("dut-a"));
-        assert!(!service.garbled_detection_enabled("dut-b"));
-
-        service.set_garbled_detection_for("dut-a", true);
         assert!(service.garbled_detection_enabled("dut-a"));
-        assert!(
-            !service.garbled_detection_enabled("dut-b"),
-            "must not leak across DUTs"
-        );
+        assert!(service.garbled_detection_enabled("dut-b"));
 
         service.set_garbled_detection_for("dut-a", false);
         assert!(!service.garbled_detection_enabled("dut-a"));
+        assert!(
+            service.garbled_detection_enabled("dut-b"),
+            "must not leak across DUTs"
+        );
+
+        service.set_garbled_detection_for("dut-a", true);
+        assert!(service.garbled_detection_enabled("dut-a"));
 
         // Idempotent writes stay consistent.
-        service.set_garbled_detection_for("dut-b", true);
-        service.set_garbled_detection_for("dut-b", true);
-        assert!(service.garbled_detection_enabled("dut-b"));
+        service.set_garbled_detection_for("dut-b", false);
+        service.set_garbled_detection_for("dut-b", false);
+        assert!(!service.garbled_detection_enabled("dut-b"));
     }
 }

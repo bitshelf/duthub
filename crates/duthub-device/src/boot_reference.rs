@@ -102,10 +102,13 @@ impl<'a> BootCaptureGuard<'a> {
         device: &'a crate::DeviceService,
         dut_id: &'a str,
         capture: crate::logs::BootCycleCapture,
+        garble_abort: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Self, String> {
-        device
-            .begin_boot_capture(dut_id, capture)
-            .map_err(|err| err.to_string())?;
+        device.install_boot_garble_abort(dut_id, garble_abort);
+        if let Err(err) = device.begin_boot_capture(dut_id, capture) {
+            device.clear_boot_garble_abort(dut_id);
+            return Err(err.to_string());
+        }
         Ok(Self {
             device,
             dut_id,
@@ -115,6 +118,7 @@ impl<'a> BootCaptureGuard<'a> {
 
     fn finish(mut self) -> Result<(), String> {
         self.active = false;
+        self.device.clear_boot_garble_abort(self.dut_id);
         self.device
             .end_boot_capture(self.dut_id)
             .map_err(|err| err.to_string())
@@ -125,6 +129,7 @@ impl Drop for BootCaptureGuard<'_> {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
+            self.device.clear_boot_garble_abort(self.dut_id);
             let _ = self.device.end_boot_capture(self.dut_id);
         }
     }
@@ -252,8 +257,10 @@ where
             Arc::clone(&line_count),
             Arc::clone(&rx_notify),
         );
-        let capture_guard = BootCaptureGuard::begin(device, dut_id, capture)
-            .map_err(|error| format!("Cycle {cycle}: failed to start capture: {error}"))?;
+        let garble_abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let capture_guard =
+            BootCaptureGuard::begin(device, dut_id, capture, Arc::clone(&garble_abort))
+                .map_err(|error| format!("Cycle {cycle}: failed to start capture: {error}"))?;
         let mut boot_events = device.subscribe();
         hold_guard
             .release()
@@ -264,6 +271,7 @@ where
             &rx_activity,
             &rx_notify,
             &line_count,
+            &garble_abort,
             &mut boot_events,
             dut_id,
             timings.capture_window,
@@ -272,6 +280,13 @@ where
         capture_guard
             .finish()
             .map_err(|error| format!("Cycle {cycle}: failed to finalize capture file: {error}"))?;
+
+        if garble_abort.load(Ordering::Acquire) {
+            let baud = device.active_baud(dut_id).unwrap_or(115_200);
+            return Err(format!(
+                "Cycle {cycle}: garbled serial output detected at {baud} baud (possible baud mismatch); fix the baud rate before learning boot logs"
+            ));
+        }
 
         let raw_bytes = cycle_file
             .read_bytes(MAX_REFERENCE_BYTES)
@@ -319,6 +334,7 @@ async fn wait_boot_capture(
     rx_activity: &AtomicU64,
     rx_notify: &Notify,
     line_count: &AtomicUsize,
+    garble_abort: &std::sync::atomic::AtomicBool,
     events: &mut broadcast::Receiver<EventEnvelope>,
     dut_id: &str,
     window: Duration,
@@ -333,9 +349,14 @@ async fn wait_boot_capture(
     let mut events_open = true;
 
     loop {
+        if garble_abort.load(Ordering::Acquire) {
+            break;
+        }
         let now = tokio::time::Instant::now();
         let target = quiet_deadline.map_or(overall_deadline, |q| overall_deadline.min(q));
-        let remaining = target.saturating_duration_since(now);
+        let remaining = target
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(100));
         if remaining.is_zero() {
             break;
         }
@@ -366,15 +387,21 @@ async fn wait_boot_capture(
                 }
             }
             () = &mut sleep => {
+                if garble_abort.load(Ordering::Acquire) {
+                    break;
+                }
+                let now = tokio::time::Instant::now();
                 let current = rx_activity.load(Ordering::Acquire);
                 if current != seen_activity {
                     seen_activity = current;
                     if line_count.load(Ordering::Acquire) >= MIN_LEARNED_LINES {
-                        quiet_deadline = Some(tokio::time::Instant::now() + short_boot_quiet);
+                        quiet_deadline = Some(now + short_boot_quiet);
                         continue;
                     }
                 }
-                break;
+                if now >= target {
+                    break;
+                }
             }
         }
     }
@@ -994,6 +1021,7 @@ mod tests {
                 reference_similarity: None,
                 split_logs: false,
                 highlight_agent_commands: true,
+                garble_guard: true,
             },
             adb: duthub_core::model::AdbConfig::default(),
             relay: duthub_core::model::RelayConfig::UsbSerial {
@@ -1070,6 +1098,7 @@ mod tests {
                 abort,
                 join: Some(idle),
                 opened_flag: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                active_baud: Arc::new(std::sync::atomic::AtomicU32::new(115_200)),
                 reconnect_notify: Arc::new(Notify::new()),
             },
         );
@@ -1356,11 +1385,13 @@ mod tests {
         );
         let (learn_result, wait_result) = tokio::task::spawn_blocking(move || {
             let learn_res = learn(&device, &control, "dut-a", 95);
+            let garble_abort = std::sync::atomic::AtomicBool::new(false);
             let cap_res = device.runtime.block_on(wait_boot_capture(
                 done_rx,
                 &rx_activity,
                 &rx_notify,
                 &line_count,
+                &garble_abort,
                 &mut events,
                 "dut-a",
                 Duration::from_secs(2),
@@ -1372,5 +1403,34 @@ mod tests {
         .expect("learn and wait must not panic inside spawn_blocking");
         assert!(learn_result.is_err());
         assert!(wait_result.is_none());
+    }
+
+    #[test]
+    fn wait_boot_capture_exits_promptly_on_garble_abort() {
+        let device = crate::DeviceService::custom(64, std::env::temp_dir(), 0);
+        let (_done_tx, done_rx) = oneshot::channel();
+        let rx_activity = AtomicU64::new(0);
+        let line_count = AtomicUsize::new(0);
+        let rx_notify = Notify::new();
+        let garble_abort = std::sync::atomic::AtomicBool::new(true);
+        let mut events = device.subscribe();
+
+        let started = std::time::Instant::now();
+        let reason = device.runtime.block_on(wait_boot_capture(
+            done_rx,
+            &rx_activity,
+            &rx_notify,
+            &line_count,
+            &garble_abort,
+            &mut events,
+            "dut-a",
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+        ));
+        assert!(reason.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "garble_abort must exit capture immediately"
+        );
     }
 }

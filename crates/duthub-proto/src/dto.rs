@@ -15,6 +15,8 @@ pub struct SessionSummaryDto {
     pub source: String,
     pub port: String,
     pub baud: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baud_override: Option<duthub_core::ipc::BaudOverrideInfo>,
 }
 
 /// Serial port candidate enumerated on the daemon host (`ports.list`).
@@ -40,6 +42,19 @@ pub struct PortInfoDto {
     pub serial_number: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+}
+
+/// Outcome of a confirmed serial baud-rate switch or override revert (`session.set_baud`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaudSwitchOutcomeDto {
+    pub previous_baud: u32,
+    pub baud: u32,
+    pub configured_baud: u32,
+    pub applied_live: bool,
+    pub persisted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baud_override: Option<duthub_core::ipc::BaudOverrideInfo>,
 }
 
 /// Host metadata advertised by `duthubd` in `hello` and `daemon.status`.

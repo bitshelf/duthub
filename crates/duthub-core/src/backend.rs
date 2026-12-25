@@ -123,6 +123,19 @@ impl SerialPortInfo {
     }
 }
 
+/// Outcome of a confirmed serial baud-rate switch or temporary override revert.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaudSwitchOutcome {
+    pub previous_baud: u32,
+    pub baud: u32,
+    pub configured_baud: u32,
+    pub applied_live: bool,
+    pub persisted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baud_override: Option<crate::ipc::BaudOverrideInfo>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdbDevice {
     pub serial: String,

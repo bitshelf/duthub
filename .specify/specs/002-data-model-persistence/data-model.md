@@ -75,13 +75,15 @@ Defined at `crates/duthub-core/src/model.rs:601-607`:
 
 ## `DutConfig` (`duts.json` items)
 
+`DutsFile` and `SerialConfig` enforce `#[serde(deny_unknown_fields)]`; removed legacy keys such as `garbledByDut` fail deserialization with an explicit error (and `store::load_duts` backs up the incompatible file).
+
 Defined at `crates/duthub-core/src/model.rs:926-953`:
 
 | JSON Key | Rust Type | Notes |
 | --- | --- | --- |
 | `id` | `String` | Stable DUT identifier (never regenerated on rename) |
 | `name` | `String` | Display name |
-| `serial` | `SerialConfig` | `host`, `port`, `baud` (default `115200`), `format` (`8N1`), `disableLogPersistence` (default `false`, omitted when `false`), `highlightAgentCommands` (default `true`, omitted when `true`), optional `referenceLog`, `splitLogs`, `referenceSimilarity` |
+| `serial` | `SerialConfig` | `host`, `port`, `baud` (default `115200`), `format` (`8N1`), `disableLogPersistence` (default `false`, omitted when `false`), `highlightAgentCommands` (default `true`, omitted when `true`), `garbleGuard` (default `true`, omitted when `true`), optional `referenceLog`, `splitLogs`, `referenceSimilarity` |
 | `adb` | `AdbConfig` | `mode`, `host`, `serial`, `tool` (`adb`/`hdc`) |
 | `relay` | `RelayConfig` | Tagged by `mode`: `disabled` \| `usb_serial` \| `usb_board` \| `snmp_pdu` `[crates/duthub-core/src/model.rs:1111-1135]` |
 | `mcp` | `McpConfig` | Tagged by `transport`: `streamable_http` \| `stdio` |
