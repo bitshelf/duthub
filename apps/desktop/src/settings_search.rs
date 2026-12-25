@@ -46,7 +46,7 @@ pub const fn page_meta(page: SettingsPage) -> (&'static str, &'static str) {
         SettingsPage::Flash => ("hard-drive", "flashTitle"),
         SettingsPage::UsbDebug => ("usb", "usbDebugTitle"),
         SettingsPage::Relay => ("bolt", "relayTitle"),
-        SettingsPage::Serial => ("terminal", "serialTitle"),
+        SettingsPage::Serial => ("terminal", "terminalTitle"),
         SettingsPage::Media => ("eye", "deviceMonitor"),
         SettingsPage::ToolDownloads => ("download", "toolsDownload"),
         SettingsPage::General => ("settings", "settings"),
@@ -195,24 +195,6 @@ pub const SEARCH_INDEX: &[SearchEntry] = &[
         "taskbarAlerts",
         Some("taskbarAlertsDesc"),
         &["taskbar", "任务栏", "alert", "告警", "托盘", "tray"],
-    ),
-    SearchEntry::new(
-        SettingsPage::General,
-        "terminalFont",
-        Some("terminalFontShortcuts"),
-        &["font", "字体", "terminal", "终端"],
-    ),
-    SearchEntry::new(
-        SettingsPage::General,
-        "fontFamilyLabel",
-        Some("fontFamilyDesc"),
-        &["font", "字体", "family", "mono", "等宽"],
-    ),
-    SearchEntry::new(
-        SettingsPage::General,
-        "fontSizeLabel",
-        Some("fontSizeDesc"),
-        &["font", "字号", "size", "zoom", "缩放"],
     ),
     SearchEntry::new(
         SettingsPage::General,
@@ -382,12 +364,30 @@ pub const SEARCH_INDEX: &[SearchEntry] = &[
         Some("exportFailed"),
         &["export", "导出", "config", "配置"],
     ),
-    // Serial
+    // Terminal
     SearchEntry::new(
         SettingsPage::Serial,
-        "serialTitle",
+        "terminalTitle",
         Some("serialSub"),
         &["serial", "串口", "uart", "com", "terminal", "终端"],
+    ),
+    SearchEntry::new(
+        SettingsPage::Serial,
+        "terminalFont",
+        Some("terminalFontShortcuts"),
+        &["font", "字体", "terminal", "终端"],
+    ),
+    SearchEntry::new(
+        SettingsPage::Serial,
+        "fontFamilyLabel",
+        Some("fontFamilyDesc"),
+        &["font", "字体", "family", "mono", "等宽"],
+    ),
+    SearchEntry::new(
+        SettingsPage::Serial,
+        "fontSizeLabel",
+        Some("fontSizeDesc"),
+        &["font", "字号", "size", "zoom", "缩放"],
     ),
     SearchEntry::new(
         SettingsPage::Serial,
@@ -1047,7 +1047,7 @@ mod tests {
 
     #[test]
     fn multi_term_requires_every_term() {
-        let hits = search("串口 正则");
+        let hits = search("终端 正则");
         assert!(hits.iter().any(|entry| entry.label_key == "regexTitle"));
         assert!(hits.iter().all(|entry| entry.page == SettingsPage::Serial));
         assert!(
@@ -1059,15 +1059,22 @@ mod tests {
 
     #[test]
     fn page_title_ranks_first() {
-        let hits = search("串口");
-        let first = hits.first().expect("serial page hit");
+        let hits = search("终端");
+        let first = hits.first().expect("terminal page hit");
         assert_eq!(first.page, SettingsPage::Serial);
-        assert_eq!(first.label_key, "serialTitle");
+        assert_eq!(first.label_key, "terminalTitle");
         assert!(
             !hits
                 .iter()
                 .any(|entry| entry.label_key == "serialScrollback"),
             "single-term queries must not flood results with page-wide entries"
+        );
+        let serial_hits = search("串口");
+        assert!(
+            serial_hits
+                .iter()
+                .any(|entry| entry.page == SettingsPage::Serial
+                    && entry.label_key == "terminalTitle")
         );
     }
 

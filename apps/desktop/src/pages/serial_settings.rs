@@ -27,7 +27,14 @@ use crate::workbench::Workbench;
 
 use super::{BoundColorPicker, BoundSlider, setting_row, settings_panel};
 
-/// Render the Serial / Terminal Settings page.
+const FONT_FAMILIES: &[(&str, Option<&str>)] = &[
+    ("Default", None),
+    ("Cascadia Mono", Some("Cascadia Mono")),
+    ("JetBrains Mono", Some("JetBrains Mono")),
+    ("Consolas", Some("Consolas")),
+];
+
+/// Render the Terminal Settings page.
 pub fn render_serial_settings(
     w: &mut Workbench,
     p: &'static Palette,
@@ -50,7 +57,7 @@ pub fn render_serial_settings(
                     .text_size(px(21.))
                     .font_weight(FontWeight(650.0))
                     .text_color(p.text)
-                    .child(i18n::label("serialTitle")),
+                    .child(i18n::label("terminalTitle")),
             )
             .child(
                 div()
@@ -65,6 +72,7 @@ pub fn render_serial_settings(
         div()
             .flex()
             .flex_col()
+            .child(terminal_font_panel(w, p, cx))
             .child(prompt_rules_panel(w, p, window, cx))
             .child(keyboard_panel(w, p, cx))
             .child(cursor_panel(w, p, window, cx))
@@ -103,6 +111,91 @@ fn color_swatch(color: &str, p: &'static Palette) -> Div {
         .bg(bg)
         .border_1()
         .border_color(p.border)
+}
+
+fn terminal_font_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Workbench>) -> Div {
+    let current = w.settings.terminal.font_family.as_deref();
+    let idx = FONT_FAMILIES
+        .iter()
+        .position(|(_, fam)| *fam == current)
+        .unwrap_or(0);
+    let font_select = w.settings_select_field(
+        "set-font-family",
+        FONT_FAMILIES[idx].0.to_owned(),
+        FONT_FAMILIES
+            .iter()
+            .enumerate()
+            .map(|(i, (name, _))| ((*name).to_owned(), i))
+            .collect(),
+        Some(idx),
+        std::sync::Arc::new(|this, choice, _, cx| {
+            let mut next = this.settings.clone();
+            next.terminal.font_family = FONT_FAMILIES
+                .get(choice)
+                .and_then(|(_, fam)| (*fam).map(str::to_owned));
+            this.persist_settings(next);
+            cx.notify();
+        }),
+        p,
+        cx,
+    );
+    let font_size = w.effective_font_size();
+
+    let size_ctrl = div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child(
+            btn("set-font-dec", "-", BtnVariant::Tiny, p).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.adjust_font_size(-0.5);
+                    cx.notify();
+                },
+            )),
+        )
+        .child(
+            div()
+                .px(px(8.))
+                .text_xs()
+                .font_family(MONO_FONT)
+                .text_color(p.text)
+                .child(format!("{font_size:.1} px")),
+        )
+        .child(
+            btn("set-font-inc", "+", BtnVariant::Tiny, p).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.adjust_font_size(0.5);
+                    cx.notify();
+                },
+            )),
+        )
+        .child(
+            btn(
+                "set-font-reset",
+                i18n::label("restoreDefault"),
+                BtnVariant::Tiny,
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.reset_font_size();
+                cx.notify();
+            })),
+        );
+
+    let body = div()
+        .child(setting_row(
+            i18n::label("fontFamilyLabel"),
+            i18n::label("fontFamilyDesc"),
+            div().w(px(180.)).child(font_select),
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("fontSizeLabel"),
+            i18n::label("fontSizeDesc"),
+            size_ctrl,
+            p,
+        ));
+    settings_panel("terminal", i18n::label("terminalFont"), None, body, p)
 }
 
 fn prompt_rules_panel(

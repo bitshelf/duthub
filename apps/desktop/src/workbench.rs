@@ -1519,6 +1519,25 @@ impl Workbench {
         self.sessions.iter().any(|s| s.dut_id == dut_id)
     }
 
+    pub(crate) fn navigate_home(&mut self) {
+        self.release_all_holds();
+        self.menu_open = false;
+        self.switcher.close();
+        self.settings_overlay = None;
+        self.clear_settings_search();
+        self.form.close_dropdown();
+        self.find.close();
+        self.cancel_scroll_sessions();
+        self.conn.open = false;
+        self.conn.editing_new_connection = false;
+        self.conn.new_connection = None;
+        self.conn.scoped_dut_id = None;
+        self.conn.dirty = false;
+        self.active_tab_dut = None;
+        self.term_grid = None;
+        self.terminal_ctx = None;
+    }
+
     pub(crate) fn open_dut_tab(&mut self, dut_id: &str, auto_connect: bool) {
         self.release_all_holds();
         self.switcher.close();
@@ -2491,7 +2510,6 @@ impl Workbench {
                     crate::components::icon_btn("tab-picker", "tab-search", p)
                         .tooltip(i18n::label("allTabs"))
                         .disabled(self.open_tabs.is_empty() && self.duts.is_empty())
-                        .when(self.active_tab_dut.is_none(), |b| b.bg(p.raised))
                         .on_click(cx.listener(|this, _ev, window, cx| {
                             if this.open_tabs.is_empty() {
                                 this.active_tab_dut = None;
@@ -2506,28 +2524,29 @@ impl Workbench {
             )
             .child(tabs_row)
             .child(
-                // '+' New Connection button
-                div()
-                    .id("tb-plus")
-                    .test_support()
-                    .w(px(26.0))
-                    .h(px(26.0))
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .occlude()
-                    .hover(|s| s.bg(p.hover))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon("plus").size(px(14.0)).text_color(p.muted))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                            this.menu_open = false;
-                            this.begin_new_connection(true, cx);
+                // '+' navigates back to Home while keeping open DUT tabs alive.
+                div().flex_none().occlude().child(
+                    Button::new("tb-plus")
+                        .ghost()
+                        .icon(
+                            kit_icon("plus")
+                                .size(px(14.0))
+                                .text_color(gpui_kit::Hsla::from(p.muted)),
+                        )
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(px(6.0))
+                        .tooltip(i18n::label("homeTabTooltip"))
+                        .when(
+                            self.active_tab_dut.is_none()
+                                && !(self.conn.open && self.conn.editing_new_connection),
+                            |b| b.bg(p.raised),
+                        )
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.navigate_home();
                             cx.notify();
-                        }),
-                    ),
+                        })),
+                ),
             )
             .child(div().flex_1())
             .when(self.side_panel.is_any_recording(), |el| {
@@ -3234,6 +3253,7 @@ impl Workbench {
 
         div()
             .id("home-scroll")
+            .test_support()
             .flex_1()
             .w_full()
             .min_h(px(0.0))
@@ -3260,6 +3280,7 @@ impl Workbench {
                     .child(
                         div()
                             .id("home-create-conn")
+                            .test_support()
                             .h(px(48.0))
                             .min_w(px(228.0))
                             .px(px(20.0))
