@@ -3,6 +3,7 @@
 
 pub mod agent_panel;
 pub mod connection;
+pub mod domains;
 pub mod relay;
 pub mod serial_settings;
 pub mod settings;
@@ -15,8 +16,8 @@ use duthub_core::agent_config::{AgentBindingsFile, AgentDefinition, AgentsFile};
 use duthub_core::alerts::AlertSource;
 use duthub_core::model::{AlertSettings, DownloadProxyMode, DutConfig, PromptRule};
 use duthub_proto::dto::{
-    ExportedClientConfigDto, HeartbeatStatusDto, LeaseStatusDto, MediaDeviceChoicesDto,
-    SandboxStatusDto, UsbDeviceDto, VideoModesDto,
+    DomainDetailDto, DomainImageDto, ExportedClientConfigDto, HeartbeatStatusDto, LeaseStatusDto,
+    MediaDeviceChoicesDto, SandboxStatusDto, UsbDeviceDto, VideoModesDto,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::color_picker::ColorPickerState;
@@ -41,6 +42,7 @@ use crate::workbench::Workbench;
 
 pub use agent_panel::{connection_agent_panel, render_agent_settings};
 pub use connection::render_connection;
+pub use domains::render_domains_page;
 pub use relay::{relay_panel, render_relay_boards};
 pub use serial_settings::render_serial_settings;
 pub use settings::{render_mcp_settings, render_settings};
@@ -114,6 +116,10 @@ pub struct NewDutDraft {
 /// Client-side state powering non-modal Connection Management, Create Connection,
 /// Relay board editing, and active-server enumeration caches.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent UI toggles for connection dock visibility, new-draft mode, dirty tracking, and quick-create domain row."
+)]
 pub struct ConnectionUiState {
     pub open: bool,
     pub scoped_dut_id: Option<String>,
@@ -129,6 +135,8 @@ pub struct ConnectionUiState {
     pub mcp_loopback_draft: Option<(String, bool)>,
     /// DUT whose `.mcp.json` block is expanded; `None` keeps every block collapsed.
     pub expanded_mcp_config: Option<String>,
+    /// Whether the inline quick-create domain row in the DUT MCP panel is open.
+    pub quick_domain_creating: bool,
     pub agents: AgentsFile,
     pub agents_revision: u64,
     pub bindings: AgentBindingsFile,
@@ -233,10 +241,34 @@ pub struct SettingsUiState {
     pub provider_selected: usize,
     pub provider_test_output: Option<String>,
     pub import_json_draft: String,
-    /// Global MCP credential whose `.mcp.json` preview block is expanded.
-    pub expanded_global_mcp_cred: Option<String>,
-    /// Per-credential `.mcp.json` exports cached on demand (`config.get` redacts tokens).
-    pub global_mcp_export_cache: HashMap<String, ExportedClientConfigDto>,
+    /// Cached list of domains (`root` plus custom domains) from `domain.list`.
+    pub domains_cache: Vec<DomainDetailDto>,
+    /// Whether `domain.list` has completed at least once for the active target.
+    pub domains_loaded: bool,
+    /// Whether an async `domain.list` fetch is currently in flight.
+    pub domains_loading: bool,
+    /// Monotonic generation guarding `domain.list` responses against stale overwrites.
+    pub domains_refresh_gen: u64,
+    /// Currently selected domain ID on `SettingsPage::Domains`.
+    pub selected_domain_id: Option<String>,
+    /// Cached shared/inherited images for [`Self::domain_images_for`].
+    pub domain_images_cache: Vec<DomainImageDto>,
+    /// Domain ID whose shared images are stored in [`Self::domain_images_cache`].
+    pub domain_images_for: Option<String>,
+    /// Domain ID whose async `domain.images_list` fetch is currently in flight.
+    pub domain_images_loading: Option<String>,
+    /// Whether the Domains page is currently displaying the New Domain form.
+    pub domain_creating: bool,
+    /// Draft parent domain ID for create/edit on `SettingsPage::Domains`.
+    pub domain_draft_parent: Option<String>,
+    /// Draft allowed-actions cap (`None` = inherit parent; `Some` = explicit restriction).
+    pub domain_draft_actions: Option<Vec<String>>,
+    /// Per-domain `.mcp.json` exports cached on demand (`config.get` redacts tokens).
+    pub domain_mcp_export_cache: HashMap<String, ExportedClientConfigDto>,
+    /// Domain whose `.mcp.json` preview block is expanded.
+    pub expanded_domain_mcp_config: Option<String>,
+    /// Domain ID awaiting inline delete confirmation.
+    pub pending_delete_domain_id: Option<String>,
     /// Index of the expanded third-party license notice in Settings > About.
     pub expanded_license: Option<usize>,
 }
@@ -256,8 +288,20 @@ impl SettingsUiState {
         self.agent_probe_result = None;
         self.agent_credential_listener = None;
         self.provider_test_output = None;
-        self.expanded_global_mcp_cred = None;
-        self.global_mcp_export_cache.clear();
+        self.domains_cache.clear();
+        self.domains_loaded = false;
+        self.domains_loading = false;
+        self.domains_refresh_gen = self.domains_refresh_gen.wrapping_add(1);
+        self.selected_domain_id = None;
+        self.domain_images_cache.clear();
+        self.domain_images_for = None;
+        self.domain_images_loading = None;
+        self.domain_creating = false;
+        self.domain_draft_parent = None;
+        self.domain_draft_actions = None;
+        self.domain_mcp_export_cache.clear();
+        self.expanded_domain_mcp_config = None;
+        self.pending_delete_domain_id = None;
     }
 
     /// Toggle the expanded third-party license notice in Settings > About.
@@ -285,6 +329,7 @@ impl Default for ConnectionUiState {
             mcp_switch_draft: None,
             mcp_loopback_draft: None,
             expanded_mcp_config: None,
+            quick_domain_creating: false,
             agents: AgentsFile::default(),
             agents_revision: 0,
             bindings: AgentBindingsFile::default(),
@@ -319,6 +364,7 @@ impl ConnectionUiState {
         self.mcp_switch_draft = None;
         self.mcp_loopback_draft = None;
         self.expanded_mcp_config = None;
+        self.quick_domain_creating = false;
         self.usb_devices = None;
         self.media_devices = None;
         self.video_modes.clear();
@@ -1124,6 +1170,18 @@ impl Workbench {
                 "host:{}",
                 self.host_form.editing_id.as_deref().unwrap_or("new")
             ),
+            In::DomainName | In::DomainDescription | In::DomainMcpPort => format!(
+                "{}::domain::{}",
+                self.core.target().id,
+                if self.settings_ui.domain_creating {
+                    "new"
+                } else {
+                    self.settings_ui
+                        .selected_domain_id
+                        .as_deref()
+                        .unwrap_or(duthub_core::domain::ROOT_DOMAIN_ID)
+                }
+            ),
             _ => format!("target:{}", self.core.target().id),
         }
     }
@@ -1178,6 +1236,51 @@ impl Workbench {
                 .unwrap_or_default(),
             In::AgentAccessPort => self.settings.agent_access.http_port.to_string(),
             In::AgentAccessTtl => self.settings.agent_access.lease_ttl_secs.to_string(),
+            In::DomainName => {
+                if self.settings_ui.domain_creating {
+                    String::new()
+                } else {
+                    let sel = self
+                        .settings_ui
+                        .selected_domain_id
+                        .as_deref()
+                        .unwrap_or(duthub_core::domain::ROOT_DOMAIN_ID);
+                    self.settings_ui
+                        .domains_cache
+                        .iter()
+                        .find(|d| d.id == sel)
+                        .map_or_else(String::new, |d| d.name.clone())
+                }
+            }
+            In::DomainDescription => {
+                if self.settings_ui.domain_creating {
+                    String::new()
+                } else {
+                    let sel = self
+                        .settings_ui
+                        .selected_domain_id
+                        .as_deref()
+                        .unwrap_or(duthub_core::domain::ROOT_DOMAIN_ID);
+                    self.settings_ui
+                        .domains_cache
+                        .iter()
+                        .find(|d| d.id == sel)
+                        .map_or_else(String::new, |d| d.description.clone())
+                }
+            }
+            In::DomainMcpPort => {
+                let sel = self
+                    .settings_ui
+                    .selected_domain_id
+                    .as_deref()
+                    .unwrap_or(duthub_core::domain::ROOT_DOMAIN_ID);
+                self.settings_ui
+                    .domains_cache
+                    .iter()
+                    .find(|d| d.id == sel)
+                    .filter(|d| d.mcp.port != 0)
+                    .map_or_else(String::new, |d| d.mcp.port.to_string())
+            }
             In::A2aName => self
                 .settings
                 .a2a
@@ -1320,13 +1423,13 @@ mod tests {
     }
 
     #[test]
-    fn settings_ui_state_resets_global_mcp_preview_cache_on_target_switch() {
+    fn settings_ui_state_resets_domain_mcp_preview_cache_on_target_switch() {
         let mut ui = SettingsUiState {
-            expanded_global_mcp_cred: Some("cred-1".to_owned()),
+            expanded_domain_mcp_config: Some("root".to_owned()),
             ..Default::default()
         };
-        ui.global_mcp_export_cache.insert(
-            "cred-1".to_owned(),
+        ui.domain_mcp_export_cache.insert(
+            "root".to_owned(),
             ExportedClientConfigDto {
                 server_name: "duthub".to_owned(),
                 url: "http://127.0.0.1:8797/mcp".to_owned(),
@@ -1335,7 +1438,7 @@ mod tests {
             },
         );
         ui.reset_for_target_switch();
-        assert_eq!(ui.expanded_global_mcp_cred, None);
-        assert!(ui.global_mcp_export_cache.is_empty());
+        assert_eq!(ui.expanded_domain_mcp_config, None);
+        assert!(ui.domain_mcp_export_cache.is_empty());
     }
 }

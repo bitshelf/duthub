@@ -11,6 +11,29 @@ pub struct DutSummary {
     pub source: String,
     pub port: String,
     pub baud: u32,
+    /// Owning domain ID (`"root"` when directly in the built-in global domain).
+    #[serde(default)]
+    pub domain_id: String,
+    /// Human-readable domain path (`"/"` for `root`, `"/LabA/RK3576"` for nested).
+    #[serde(default)]
+    pub domain_path: String,
+}
+
+/// Summary of one cgroup-style DUT domain exposed over MCP.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainSummaryDto {
+    pub domain_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub direct_dut_ids: Vec<String>,
+    pub effective_dut_ids: Vec<String>,
+    pub child_domain_ids: Vec<String>,
+    pub effective_actions: Vec<String>,
 }
 
 /// Detailed DUT information.
@@ -19,6 +42,10 @@ pub struct DutInfo {
     pub dut_id: String,
     pub name: String,
     pub source: String,
+    #[serde(default)]
+    pub domain_id: String,
+    #[serde(default)]
+    pub domain_path: String,
     pub serial: SerialBindInfo,
     pub adb_serial: Option<String>,
     pub relay: Option<RelayBrief>,
@@ -386,6 +413,43 @@ pub trait McpState: Send + Sync + 'static {
 
     fn list_duts(&self) -> Vec<DutSummary>;
     fn dut_info(&self, dut_id: &str) -> Option<DutInfo>;
+
+    /// List all cgroup-style DUT domains including built-in `"root"`.
+    fn list_domains(&self) -> Vec<DomainSummaryDto> {
+        let duts = self.list_duts();
+        let all_ids: Vec<String> = duts.into_iter().map(|d| d.dut_id).collect();
+        vec![DomainSummaryDto {
+            domain_id: duthub_core::domain::ROOT_DOMAIN_ID.to_owned(),
+            name: duthub_core::domain::ROOT_DOMAIN_ID.to_owned(),
+            parent_id: None,
+            path: "/".to_owned(),
+            description: String::new(),
+            direct_dut_ids: all_ids.clone(),
+            effective_dut_ids: all_ids,
+            child_domain_ids: Vec::new(),
+            effective_actions: duthub_core::agent_access::DutAction::ALL_DOMAIN_ACTIONS
+                .iter()
+                .map(|a| a.as_str().to_owned())
+                .collect(),
+        }]
+    }
+
+    /// Return the live domain topology snapshot used for scoping and image inheritance.
+    fn domain_topology(&self) -> duthub_core::domain::DomainTopology {
+        duthub_core::domain::DomainTopology::default()
+    }
+
+    /// Resolve the folder name beneath `<workDir>/domains/` for `domain_id`.
+    fn domain_folder_name(&self, domain_id: &str) -> Option<String> {
+        self.domain_topology()
+            .domain_folder_name(domain_id)
+            .map(str::to_owned)
+    }
+
+    /// Ask the host to raise an alert when a domain folder marker belongs to a removed domain.
+    fn report_domain_dir_orphan(&self, _domain_id: &str, _directory: &str, _owner: &str) -> bool {
+        false
+    }
 
     // Live control leases are available through desktop HTTP only.
 

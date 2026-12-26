@@ -12,7 +12,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AppContext, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window, div, px,
 };
 
 use crate::components::{BtnVariant, btn, field, icon_btn, panel_head, pill, subtle, toggle};
@@ -32,9 +32,55 @@ pub fn connection_agent_panel(
     let Some(dut) = w.selected_dut_view().cloned() else {
         return div();
     };
-    let dut_id = dut.id;
-    let toggle_dut = dut_id.clone();
-    let enabled = w.conn.bindings.is_enabled(&dut_id);
+    let domain_id = dut
+        .domain_id
+        .clone()
+        .unwrap_or_else(|| duthub_core::domain::ROOT_DOMAIN_ID.to_owned());
+    if domain_id == duthub_core::domain::ISOLATED_DOMAIN_ID {
+        let header = ConnectionPanel::new(
+            "agentSessionTitle",
+            "spark",
+            i18n::label("agentSessionTitle"),
+        );
+        return header.render(
+            w,
+            Some(
+                div().child(
+                    div()
+                        .id("dut-agent-isolated-hint")
+                        .test_support()
+                        .child(subtle(i18n::label("dutAgentIsolatedHint"), p)),
+                ),
+            ),
+            p,
+            cx,
+        );
+    }
+    let domain_label = w
+        .settings_ui
+        .domains_cache
+        .iter()
+        .find(|d| d.id == domain_id)
+        .map_or_else(
+            || {
+                if domain_id == duthub_core::domain::ROOT_DOMAIN_ID {
+                    i18n::label("rootDomainName").to_owned()
+                } else {
+                    domain_id.clone()
+                }
+            },
+            |d| {
+                if d.is_root {
+                    i18n::label("rootDomainName").to_owned()
+                } else if d.is_isolated {
+                    i18n::label("isolatedDomainName").to_owned()
+                } else {
+                    d.name.clone()
+                }
+            },
+        );
+    let toggle_dom = domain_id.clone();
+    let enabled = w.conn.bindings.is_domain_enabled(&domain_id);
     let header = ConnectionPanel::new(
         "agentSessionTitle",
         "spark",
@@ -43,12 +89,14 @@ pub fn connection_agent_panel(
     .control(
         toggle("toggle-agent-session-details", enabled, p).on_click(cx.listener(
             move |this, checked: &bool, _, cx| {
-                this.conn.bindings.set_enabled(&toggle_dut, *checked);
+                this.conn.bindings.set_domain_enabled(&toggle_dom, *checked);
                 if this.is_live() {
-                    let _ = this.core.config_save_bindings(
+                    if let Err(err) = this.core.config_save_bindings(
                         &this.conn.bindings,
                         Some(this.conn.bindings_revision),
-                    );
+                    ) {
+                        this.status_toast = Some(format!("Save bindings failed: {err}"));
+                    }
                     this.refresh_config();
                 }
                 cx.notify();
@@ -59,7 +107,7 @@ pub fn connection_agent_panel(
         return header.render(w, None, p, cx);
     }
 
-    let agent_id = w.conn.bindings.agent_id_for(&dut_id);
+    let agent_id = w.conn.bindings.agent_id_for_domain(&domain_id);
     let agents = &w.conn.agents.agents;
     let selected_idx = agents.iter().position(|a| a.id == agent_id);
     let selected_label = selected_idx.map_or_else(|| agent_id.clone(), |i| agents[i].name.clone());
@@ -69,7 +117,7 @@ pub fn connection_agent_panel(
         .enumerate()
         .map(|(i, a)| (a.name.clone(), i))
         .collect();
-    let bind_dut = dut_id.clone();
+    let bind_dom = domain_id.clone();
 
     let agent_select = w.conn_select_field(
         "dut-agent-select",
@@ -78,12 +126,14 @@ pub fn connection_agent_panel(
         selected_idx,
         std::sync::Arc::new(move |this, idx, _, cx| {
             if let Some(chosen) = agent_ids.get(idx) {
-                this.conn.bindings.set_agent_id(&bind_dut, chosen);
+                this.conn.bindings.set_domain_agent_id(&bind_dom, chosen);
                 if this.is_live() {
-                    let _ = this.core.config_save_bindings(
+                    if let Err(err) = this.core.config_save_bindings(
                         &this.conn.bindings,
                         Some(this.conn.bindings_revision),
-                    );
+                    ) {
+                        this.status_toast = Some(format!("Save bindings failed: {err}"));
+                    }
                     this.refresh_config();
                 }
             }
@@ -96,7 +146,7 @@ pub fn connection_agent_panel(
     let session_info = w
         .agent_sessions
         .iter()
-        .find(|s| s.dut_id == dut_id)
+        .find(|s| s.domain_id == domain_id)
         .map(|s| s.status.clone());
     let running = session_info
         .as_deref()
@@ -110,17 +160,25 @@ pub fn connection_agent_panel(
         Some(other) => (other.to_owned(), p.warn),
     };
 
-    let mut body = div().flex().flex_col().gap(px(10.)).child(setting_row(
-        i18n::label("agent"),
-        "",
-        div().w(px(210.)).child(agent_select),
-        p,
-    ));
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(subtle(
+            &i18n::message("domainAgentOwner", &[("domain", &domain_label)]),
+            p,
+        ))
+        .child(setting_row(
+            i18n::label("agent"),
+            "",
+            div().w(px(210.)).child(agent_select),
+            p,
+        ));
 
-    // Session status & Start/Stop/Cancel controls
-    let start_dut = dut_id.clone();
-    let stop_dut = dut_id.clone();
-    let cancel_dut = dut_id;
+    // Session status & Start/Stop/Cancel controls (owned by domain)
+    let start_dut = domain_id.clone();
+    let stop_dut = domain_id.clone();
+    let cancel_dut = domain_id;
     let action_row = div()
         .flex()
         .flex_wrap()
@@ -147,7 +205,9 @@ pub fn connection_agent_panel(
                         p,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let _ = this.core.agent_cancel(&cancel_dut);
+                        if let Err(err) = this.core.agent_cancel(&cancel_dut) {
+                            this.status_toast = Some(format!("Cancel agent failed: {err}"));
+                        }
                         this.refresh_agent();
                         cx.notify();
                     })),
@@ -160,7 +220,9 @@ pub fn connection_agent_panel(
                         p,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let _ = this.core.agent_session_stop(&stop_dut);
+                        if let Err(err) = this.core.agent_session_stop(&stop_dut) {
+                            this.status_toast = Some(format!("Stop agent failed: {err}"));
+                        }
                         this.refresh_agent();
                         cx.notify();
                     })),

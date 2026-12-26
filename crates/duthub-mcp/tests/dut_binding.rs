@@ -20,7 +20,7 @@ use rmcp::transport::streamable_http_client::{
 use serde_json::{Value, json};
 
 use duthub_core::agent_access::{
-    AgentAccessSettings, AgentCredential, AgentListener, DutAction, DutGrant,
+    AgentAccessSettings, AgentCredential, AgentListener, DutAction, EndpointScope,
 };
 use duthub_core::audit::AuditSink;
 use duthub_core::lease::ControlLeaseManager;
@@ -29,12 +29,14 @@ use duthub_mcp::state::{
     AdbDeviceDto, ApprovalErr, ApprovalIssueResult, ControlStatusDto, DutInfo, DutSummary,
     HeartbeatViewDto, LogLineDto, LogReadResult, McpState, ProcessResultDto, SerialBindInfo,
 };
-use duthub_mcp::transport::http_router_on_dut;
+use duthub_mcp::transport::http_router_for_scope;
 
 /// Streamlined Plan tools (aligned with `server::PLAN_TOOL_NAMES`).
-const PLAN_TOOLS: [&str; 14] = [
+const PLAN_TOOLS: [&str; 16] = [
     "dut_list",
     "dut_status",
+    "domain_list",
+    "domain_files",
     "list_com_ports",
     "serial_read",
     "log_segments",
@@ -58,6 +60,8 @@ fn summary(dut_id: &str, name: &str, port: &str) -> DutSummary {
     DutSummary {
         dut_id: dut_id.into(),
         name: name.into(),
+        domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+        domain_path: "/".into(),
         source: "idle".into(),
         port: port.into(),
         baud: 115_200,
@@ -81,6 +85,8 @@ impl McpState for FixtureState {
         Some(DutInfo {
             dut_id: dut_id.into(),
             name: name.into(),
+            domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+            domain_path: "/".into(),
             source: "idle".into(),
             serial: SerialBindInfo {
                 host: "local".into(),
@@ -298,26 +304,25 @@ async fn connect(
                 agent_name: "bound-agent".into(),
                 token: token.into(),
                 enabled: true,
-                grants: vec![DutGrant {
-                    dut_id: dut_id.into(),
-                    actions: vec![DutAction::Read],
-                }],
+                scope: EndpointScope::dut(dut_id),
+                action_filter: Some(vec![DutAction::Read]),
             }],
             listeners: vec![AgentListener {
                 id: listener_id.into(),
                 port: 0,
-                dut_id: Some(dut_id.into()),
+                scope: EndpointScope::dut(dut_id),
             }],
             ..Default::default()
         }),
         Arc::new(ControlLeaseManager::new(None)),
         AuditSink::memory(),
     );
-    let router = http_router_on_dut(
+    let router = http_router_for_scope(
         Arc::new(fixture()),
         Some(Arc::new(access)),
         Some(Arc::from(listener_id)),
-        Some(Arc::from(dut_id)),
+        EndpointScope::dut(dut_id),
+        None,
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());

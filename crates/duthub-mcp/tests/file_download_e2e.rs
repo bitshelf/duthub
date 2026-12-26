@@ -22,7 +22,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use duthub_core::agent_access::{
-    AgentAccessRuntime, AgentAccessSettings, AgentCredential, DutAction, DutGrant, generate_token,
+    AgentAccessRuntime, AgentAccessSettings, AgentCredential, DutAction, EndpointScope,
+    generate_token,
 };
 use duthub_core::audit::AuditSink;
 use duthub_core::lease::ControlLeaseManager;
@@ -50,6 +51,8 @@ impl McpState for DownloadFixtureState {
         vec![DutSummary {
             dut_id: TEST_DUT_ID.into(),
             name: TEST_DUT_NAME.into(),
+            domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+            domain_path: "/".into(),
             source: "fixture".into(),
             port: "COM0".into(),
             baud: 115_200,
@@ -63,6 +66,8 @@ impl McpState for DownloadFixtureState {
         Some(DutInfo {
             dut_id: dut_id.to_owned(),
             name: TEST_DUT_NAME.into(),
+            domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+            domain_path: "/".into(),
             source: "fixture".into(),
             serial: SerialBindInfo::default(),
             adb_serial: None,
@@ -219,10 +224,8 @@ fn spawn_fixture(work: &Path) -> (ListenerHandle, String, FixtureTokens) {
                 agent_name: "downloader".into(),
                 token: reader.clone(),
                 enabled: true,
-                grants: vec![DutGrant {
-                    dut_id: TEST_DUT_ID.into(),
-                    actions: vec![DutAction::Read, DutAction::Flash],
-                }],
+                scope: EndpointScope::dut(TEST_DUT_ID),
+                action_filter: Some(vec![DutAction::Read, DutAction::Flash]),
             },
             AgentCredential {
                 id: "cred-outsider".into(),
@@ -230,10 +233,8 @@ fn spawn_fixture(work: &Path) -> (ListenerHandle, String, FixtureTokens) {
                 agent_name: "outsider".into(),
                 token: outsider.clone(),
                 enabled: true,
-                grants: vec![DutGrant {
-                    dut_id: "dut-elsewhere".into(),
-                    actions: vec![DutAction::Read],
-                }],
+                scope: EndpointScope::dut("dut-elsewhere"),
+                action_filter: Some(vec![DutAction::Read]),
             },
         ],
         max_binary_resource_bytes: CONFIGURED_RESOURCE_LIMIT,
@@ -247,8 +248,13 @@ fn spawn_fixture(work: &Path) -> (ListenerHandle, String, FixtureTokens) {
     let state = Arc::new(DownloadFixtureState {
         artifact_root: work.to_path_buf(),
     });
-    let handle = spawn_http_listener_loopback(state, Some(Arc::new(access)), None, None)
-        .expect("spawn loopback listener");
+    let handle = spawn_http_listener_loopback(
+        state,
+        Some(Arc::new(access)),
+        None,
+        EndpointScope::root_domain(),
+    )
+    .expect("spawn loopback listener");
     let base = format!("http://{}", handle.endpoint);
     let tokens = FixtureTokens { reader, outsider };
     (handle, base, tokens)
@@ -616,10 +622,8 @@ async fn default_resource_limit_still_rejects_large_files() {
             agent_name: "default-limit-agent".into(),
             token: reader.clone(),
             enabled: true,
-            grants: vec![DutGrant {
-                dut_id: TEST_DUT_ID.into(),
-                actions: vec![DutAction::Read],
-            }],
+            scope: EndpointScope::dut(TEST_DUT_ID),
+            action_filter: Some(vec![DutAction::Read]),
         }],
         // `max_binary_resource_bytes` omitted: the historical 4 MiB default.
         ..Default::default()
@@ -632,8 +636,13 @@ async fn default_resource_limit_still_rejects_large_files() {
     let state = Arc::new(DownloadFixtureState {
         artifact_root: work.path().to_path_buf(),
     });
-    let handle = spawn_http_listener_loopback(state, Some(Arc::new(access)), None, None)
-        .expect("spawn loopback listener");
+    let handle = spawn_http_listener_loopback(
+        state,
+        Some(Arc::new(access)),
+        None,
+        EndpointScope::root_domain(),
+    )
+    .expect("spawn loopback listener");
     let base = format!("http://{}", handle.endpoint);
 
     // The same 5 MiB image still downloads fine over HTTP (Read grant).

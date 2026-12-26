@@ -25,7 +25,8 @@ Verified in `crates/duthub-core/src/store.rs:18-169`:
 - **Workspace root priority**: `--workdir` CLI flag > saved `settings.workspaceDir` > executable directory (`resolve_portable_work_dir_in`, line 135).
 - **Runtime artifacts & snapshots**: `<workdir>/.duthub/data/` (`DATA_SUBDIR = "data"`, line 20). Legacy `duthub-data/` (`LEGACY_WORK_DIR`, line 22) is read-only discovery for the stdio bridge only.
 - **Downloaded tool assets**: `<workdir>/.duthub/tools/` (resolution order: explicit path, downloaded path, `PATH`).
-- **Per-DUT Agent directory**: `<work_dir>/agent/dut/<hex-encoded-dut-id>` (`agent_dut_dir`, line 232), with UTF-8 hex encoding (`agent_dut_key`, line 217) to avoid reserved names and case collisions.
+- **Per-Domain Agent directory**: `<work_dir>/agent/domain/<hex-encoded-domain-id>` (`agent_domain_dir`), with UTF-8 hex encoding (`agent_domain_key`) to avoid reserved names and case collisions.
+- **Per-Domain shared images**: `<workdir>/domains/<domain-name>/image/` stamped with `.duthub-domain-id` (flat on disk so reparenting never moves multi-GB images).
 - **Per-DUT user logs & archives**: `<workdir>/<dut-dir>/` (ownership marked via `.duthub-dut-id`).
 
 ### Core Configuration Files

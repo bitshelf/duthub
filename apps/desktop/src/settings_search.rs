@@ -41,6 +41,7 @@ impl SearchEntry {
 #[must_use]
 pub const fn page_meta(page: SettingsPage) -> (&'static str, &'static str) {
     match page {
+        SettingsPage::Domains => ("layers", "domainsTitle"),
         SettingsPage::Agent => ("spark", "agent"),
         SettingsPage::Mcp => ("link", "mcpSettingsTitle"),
         SettingsPage::Flash => ("hard-drive", "flashTitle"),
@@ -57,6 +58,28 @@ pub const fn page_meta(page: SettingsPage) -> (&'static str, &'static str) {
 
 /// Searchable Settings catalog. Page-level entries are listed first.
 pub const SEARCH_INDEX: &[SearchEntry] = &[
+    // Domains
+    SearchEntry::new(
+        SettingsPage::Domains,
+        "domainsTitle",
+        Some("domainsSubtitle"),
+        &[
+            "domain",
+            "domains",
+            "group",
+            "cgroup",
+            "设备域",
+            "分组",
+            "共享镜像",
+            "token",
+        ],
+    ),
+    SearchEntry::new(
+        SettingsPage::Domains,
+        "domainImagesTitle",
+        Some("domainImagesHint"),
+        &["image", "firmware", "shared", "镜像", "共用", "固件"],
+    ),
     // Agent
     SearchEntry::new(
         SettingsPage::Agent,
@@ -269,22 +292,24 @@ pub const SEARCH_INDEX: &[SearchEntry] = &[
         &["lease", "租约", "ttl", "timeout", "超时"],
     ),
     SearchEntry::new(
-        SettingsPage::Mcp,
-        "agentAccessCredentialsSection",
-        None,
-        &["credential", "凭据", "token", "密钥", "权限", "permission"],
-    ),
-    SearchEntry::new(
-        SettingsPage::Mcp,
-        "mcpAddListener",
-        None,
-        &["mcp", "listener", "监听", "port", "端口", "添加"],
-    ),
-    SearchEntry::new(
-        SettingsPage::Mcp,
-        "mcpExtraPort",
-        None,
-        &["mcp", "port", "端口", "监听"],
+        SettingsPage::Domains,
+        "domainsTitle",
+        Some("domainsSubtitle"),
+        &[
+            "domain",
+            "域",
+            "设备域",
+            "credential",
+            "凭据",
+            "token",
+            "密钥",
+            "权限",
+            "permission",
+            "listener",
+            "监听",
+            "port",
+            "端口",
+        ],
     ),
     SearchEntry::new(
         SettingsPage::Mcp,

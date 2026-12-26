@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use duthub_core::agent_access::AgentCredential;
 use duthub_core::agent_config::{AgentBindingsFile, AgentsFile};
 use duthub_core::alerts::{AlertItem, AlertSource};
+use duthub_core::domain::DutDomain;
 use duthub_core::ipc::ScreenSnapshot;
 use duthub_core::model::{DutConfig, DutsFile, SettingsFile};
 use duthub_core::node::DutNodeSummary;
@@ -23,11 +23,11 @@ use duthub_ipc::{
     read_daemon_record, remove_daemon_record, sibling_daemon_executable,
 };
 use duthub_proto::dto::{
-    AgentSessionSummaryDto, BaudSwitchOutcomeDto, DaemonStatusDto, ExportedClientConfigDto,
-    HeartbeatStatusDto, HostRuntimeInfoDto, LeaseStatusDto, McpStatusDto, MediaDeviceChoicesDto,
-    MediaFrameDto, MediaStreamStatusDto, PortInfoDto, ProcessResultDto, SandboxStatusDto,
-    SerialChunkDto, SessionSummaryDto, ToolStatusDto, TranscriptEntryDto, UsbDeviceDto,
-    VideoModesDto,
+    AgentSessionSummaryDto, BaudSwitchOutcomeDto, DaemonStatusDto, DomainDetailDto, DomainImageDto,
+    ExportedClientConfigDto, HeartbeatStatusDto, HostRuntimeInfoDto, LeaseStatusDto, McpStatusDto,
+    MediaDeviceChoicesDto, MediaFrameDto, MediaStreamStatusDto, PortInfoDto, ProcessResultDto,
+    SandboxStatusDto, SerialChunkDto, SessionSummaryDto, ToolStatusDto, TranscriptEntryDto,
+    UsbDeviceDto, VideoModesDto,
 };
 use duthub_proto::{Method, ServerEvent};
 use duthub_remote::{ConnectionState, RemoteConnectOptions, RemoteSession, connect_remote};
@@ -344,6 +344,12 @@ impl CoreHandle {
     #[must_use]
     pub fn local_workdir(&self) -> &Path {
         &self.local_workdir
+    }
+
+    /// Explicit `--workdir` override passed to the desktop executable, if any.
+    #[must_use]
+    pub fn explicit_workdir(&self) -> Option<&Path> {
+        self.explicit_workdir.as_deref()
     }
 
     /// Connect to (or spawn detached) the local `duthubd` instance.
@@ -858,19 +864,13 @@ impl CoreHandle {
         serde_json::from_value(val).context("parse ExportedClientConfigDto")
     }
 
-    /// Export `.mcp.json` and plaintext Bearer token for a specific global MCP credential.
-    pub fn mcp_export_config_for_credential(
-        &self,
-        credential_id: &str,
-    ) -> Result<ExportedClientConfigDto> {
-        let val = self.call(
-            Method::McpExportConfig,
-            json!({ "credentialId": credential_id }),
-        )?;
+    /// Export `.mcp.json` and plaintext Bearer token for a specific domain (`"root"` or custom `dom-*`).
+    pub fn mcp_export_config_for_domain(&self, domain_id: &str) -> Result<ExportedClientConfigDto> {
+        let val = self.call(Method::McpExportConfig, json!({ "domainId": domain_id }))?;
         serde_json::from_value(val).context("parse ExportedClientConfigDto")
     }
 
-    /// List hosted Agent sessions running on the target daemon.
+    /// List hosted domain Agent sessions running on the target daemon.
     pub fn agent_session_list(&self) -> Result<Vec<AgentSessionSummaryDto>> {
         let val = self.call(Method::AgentSessionList, json!({}))?;
         Ok(val
@@ -880,35 +880,178 @@ impl CoreHandle {
             .unwrap_or_default())
     }
 
-    /// Start a hosted Agent session for `dut_id` on the target daemon.
-    pub fn agent_session_start(&self, dut_id: &str) -> Result<()> {
-        self.call(Method::AgentSessionStart, json!({ "dutId": dut_id }))?;
+    /// Start a hosted Agent session for `domain_id` on the target daemon.
+    pub fn agent_session_start(&self, domain_id: &str) -> Result<()> {
+        self.call(Method::AgentSessionStart, json!({ "domainId": domain_id }))?;
         Ok(())
     }
 
-    /// Stop a hosted Agent session for `dut_id` on the target daemon.
-    pub fn agent_session_stop(&self, dut_id: &str) -> Result<()> {
-        self.call(Method::AgentSessionStop, json!({ "dutId": dut_id }))?;
+    /// Stop a hosted Agent session for `domain_id` on the target daemon.
+    pub fn agent_session_stop(&self, domain_id: &str) -> Result<()> {
+        self.call(Method::AgentSessionStop, json!({ "domainId": domain_id }))?;
         Ok(())
     }
 
-    /// Send a prompt to the hosted Agent session on the target daemon.
-    pub fn agent_prompt(&self, dut_id: &str, text: &str) -> Result<()> {
+    /// Send a prompt to the hosted Agent session owned by `domain_id`.
+    pub fn agent_prompt(&self, domain_id: &str, text: &str) -> Result<()> {
         self.call(
             Method::AgentPrompt,
-            json!({ "dutId": dut_id, "text": text }),
+            json!({ "domainId": domain_id, "text": text }),
         )?;
         Ok(())
     }
 
-    /// Fetch the transcript of a hosted Agent session on the target daemon.
-    pub fn agent_transcript(&self, dut_id: &str) -> Result<Vec<TranscriptEntryDto>> {
-        let val = self.call(Method::AgentTranscript, json!({ "dutId": dut_id }))?;
+    /// Fetch the transcript of a hosted Agent session owned by `domain_id`.
+    pub fn agent_transcript(&self, domain_id: &str) -> Result<Vec<TranscriptEntryDto>> {
+        let val = self.call(Method::AgentTranscript, json!({ "domainId": domain_id }))?;
         Ok(val
             .get("entries")
             .cloned()
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default())
+    }
+
+    // --- Domains (cgroup-style hierarchy) ---
+
+    /// List all domains (`root` plus custom domains) in deterministic tree order.
+    pub fn domain_list(&self) -> Result<Vec<DomainDetailDto>> {
+        let val = self.call(Method::DomainList, json!({}))?;
+        Ok(val
+            .get("domains")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default())
+    }
+
+    /// Create or update a custom domain record.
+    pub fn domain_upsert(
+        &self,
+        domain: &DutDomain,
+        base_revision: Option<u64>,
+    ) -> Result<DutDomain> {
+        let val = self.call(
+            Method::DomainUpsert,
+            json!({ "domain": domain, "baseRevision": base_revision }),
+        )?;
+        serde_json::from_value(val["domain"].clone()).context("parse saved DutDomain")
+    }
+
+    /// Delete a custom domain (reparenting child domains and DUTs to its parent).
+    pub fn domain_delete(&self, domain_id: &str, base_revision: Option<u64>) -> Result<()> {
+        self.call(
+            Method::DomainDelete,
+            json!({ "domainId": domain_id, "baseRevision": base_revision }),
+        )?;
+        Ok(())
+    }
+
+    /// Move a custom domain under `parent_id` (`None` moves directly under `"root"`).
+    pub fn domain_move(
+        &self,
+        domain_id: &str,
+        parent_id: Option<&str>,
+        base_revision: Option<u64>,
+    ) -> Result<()> {
+        self.call(
+            Method::DomainMove,
+            json!({
+                "domainId": domain_id,
+                "parentId": parent_id,
+                "baseRevision": base_revision,
+            }),
+        )?;
+        Ok(())
+    }
+
+    /// Assign a DUT to `domain_id` (`None` or `"root"` assigns to built-in root).
+    pub fn domain_assign_dut(
+        &self,
+        dut_id: &str,
+        domain_id: Option<&str>,
+        base_revision: Option<u64>,
+    ) -> Result<()> {
+        self.call(
+            Method::DomainAssignDut,
+            json!({
+                "dutId": dut_id,
+                "domainId": domain_id,
+                "baseRevision": base_revision,
+            }),
+        )?;
+        Ok(())
+    }
+
+    /// Update MCP switches (`enabled`, `loopback_only`, `port`) for a domain.
+    pub fn domain_set_mcp(
+        &self,
+        domain_id: &str,
+        enabled: Option<bool>,
+        loopback_only: Option<bool>,
+        port: Option<u16>,
+        base_revision: Option<u64>,
+    ) -> Result<()> {
+        self.call(
+            Method::DomainSetMcp,
+            json!({
+                "domainId": domain_id,
+                "enabled": enabled,
+                "loopbackOnly": loopback_only,
+                "port": port,
+                "baseRevision": base_revision,
+            }),
+        )?;
+        Ok(())
+    }
+
+    /// List shared firmware images for `domain_id` (optionally including ancestor images).
+    pub fn domain_images_list(
+        &self,
+        domain_id: &str,
+        include_inherited: bool,
+    ) -> Result<Vec<DomainImageDto>> {
+        let val = self.call(
+            Method::DomainImagesList,
+            json!({ "domainId": domain_id, "includeInherited": include_inherited }),
+        )?;
+        Ok(val
+            .get("images")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default())
+    }
+
+    /// Import a local firmware image file into `domain_id`'s shared `image/` folder.
+    pub fn domain_image_import(
+        &self,
+        domain_id: &str,
+        source_path: &Path,
+        filename: Option<&str>,
+    ) -> Result<DomainImageDto> {
+        let val = self.call_with_timeout(
+            Method::DomainImageImport,
+            json!({
+                "domainId": domain_id,
+                "sourcePath": source_path.to_string_lossy(),
+                "filename": filename,
+            }),
+            Duration::from_secs(300),
+        )?;
+        serde_json::from_value(val).context("parse DomainImageDto")
+    }
+
+    /// Delete a shared firmware image owned directly by `domain_id`.
+    pub fn domain_image_delete(&self, domain_id: &str, filename: &str) -> Result<()> {
+        self.call(
+            Method::DomainImageDelete,
+            json!({ "domainId": domain_id, "filename": filename }),
+        )?;
+        Ok(())
+    }
+
+    /// Take over an orphaned domain directory for `domain_id`.
+    pub fn domain_takeover_dir(&self, domain_id: &str) -> Result<bool> {
+        let val = self.call(Method::DomainTakeoverDir, json!({ "domainId": domain_id }))?;
+        Ok(val["takenOver"].as_bool().unwrap_or(false))
     }
 
     /// Acknowledge a pending alert on the target daemon.
@@ -1447,17 +1590,16 @@ impl CoreHandle {
 
     // --- MCP, A2A, Sandbox, Agent, Provider & Config ---
 
-    pub fn mcp_export_skill(&self, dut_id: Option<&str>) -> Result<String> {
-        let val = self.call(Method::McpExportSkill, json!({ "dutId": dut_id }))?;
-        Ok(val["skillMarkdown"].as_str().unwrap_or_default().to_owned())
-    }
-
-    pub fn mcp_credential_upsert(&self, credential: &AgentCredential) -> Result<String> {
+    pub fn mcp_export_skill(
+        &self,
+        dut_id: Option<&str>,
+        domain_id: Option<&str>,
+    ) -> Result<String> {
         let val = self.call(
-            Method::McpCredentialUpsert,
-            json!({ "credential": credential }),
+            Method::McpExportSkill,
+            json!({ "dutId": dut_id, "domainId": domain_id }),
         )?;
-        Ok(val["token"].as_str().unwrap_or_default().to_owned())
+        Ok(val["skillMarkdown"].as_str().unwrap_or_default().to_owned())
     }
 
     pub fn mcp_credential_rotate(&self, credential_id: &str) -> Result<String> {
@@ -1466,14 +1608,6 @@ impl CoreHandle {
             json!({ "credentialId": credential_id }),
         )?;
         Ok(val["token"].as_str().unwrap_or_default().to_owned())
-    }
-
-    pub fn mcp_credential_delete(&self, credential_id: &str) -> Result<()> {
-        self.call(
-            Method::McpCredentialDelete,
-            json!({ "credentialId": credential_id }),
-        )?;
-        Ok(())
     }
 
     pub fn a2a_status(&self, dut_id: &str) -> Result<(String, Option<String>)> {
@@ -1505,8 +1639,8 @@ impl CoreHandle {
         serde_json::from_value(val).context("parse SandboxStatusDto")
     }
 
-    pub fn agent_cancel(&self, dut_id: &str) -> Result<()> {
-        self.call(Method::AgentCancel, json!({ "dutId": dut_id }))?;
+    pub fn agent_cancel(&self, domain_id: &str) -> Result<()> {
+        self.call(Method::AgentCancel, json!({ "domainId": domain_id }))?;
         Ok(())
     }
 

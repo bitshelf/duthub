@@ -1039,6 +1039,42 @@ impl ControlLeaseManager {
         }
     }
 
+    /// Revoke active or queued Agent leases that fail `is_authorized(credential_id, dut_id)`.
+    ///
+    /// Used when a DUT moves between domains so credentials that no longer cover the DUT
+    /// lose control immediately. Change notifications fire strictly after releasing the lock.
+    pub fn revoke_unauthorized_leases(&self, is_authorized: impl Fn(&str, &str) -> bool) {
+        let mut states = crate::util::lock_unpoisoned(&self.states);
+        let now = unix_ms();
+        let mut events = Vec::new();
+        for (dut_id, state) in states.iter_mut() {
+            state.queue.retain(|waiter| match &waiter.holder {
+                LeaseHolder::Agent { credential_id, .. } => is_authorized(credential_id, dut_id),
+                LeaseHolder::Gui => true,
+            });
+            let unauthorized = state.lease.as_ref().is_some_and(|held| match &held.holder {
+                LeaseHolder::Agent { credential_id, .. } => !is_authorized(credential_id, dut_id),
+                LeaseHolder::Gui => false,
+            });
+            if unauthorized && let Some(held) = state.lease.as_mut() {
+                held.revoked = true;
+                self.audit_lease(
+                    "lease.revoke",
+                    Some(&held.holder),
+                    dut_id,
+                    AuditOutcome::Ok,
+                    "DUT moved out of credential domain",
+                );
+                self.expire_if_due(state, dut_id, now);
+                events.push(self.change_event_locked(dut_id, state, now));
+            }
+        }
+        drop(states);
+        for event in &events {
+            self.notify_change(event);
+        }
+    }
+
     /// Return current control status and process lazy expiration.
     pub fn status(&self, dut_id: &str) -> LeaseStatus {
         self.status_with_clock(dut_id, unix_ms)

@@ -17,6 +17,7 @@ Migrated from the legacy `docs/` Markdown files and verified against HEAD source
 | `007` | [`007-serial-log-boot-learn-mcp/`](./007-serial-log-boot-learn-mcp/spec.md) | Serial/MCP overhaul | Per-DUT `disableLogPersistence`, inline header DUT name & consolidated Serial panel, boot-learning nested-runtime fix & KMP/ANSI matching, read-only `list_com_ports`, and prompt-aware `serial_exec` |
 | `008` | [`008-garble-log-guard-mcp-baud/`](./008-garble-log-guard-mcp-baud/spec.md) | Garble guard & baud lease | UTF-8-aware zero-pollution `RxGarbleGuard` (`serial.garbleGuard` default `true`), confirmed rollback `SetBaud`, and temporary TTL-leased MCP `serial_set_baud` |
 | `009` | [`009-terminal-drag-selection-scroll/`](./009-terminal-drag-selection-scroll/spec.md) | Drag-selection auto-scroll | Shared `SelectionDragScroll` for main terminal & USB side shell, window-level pointer tracking, edge-clamped alignment, unblocked `session.history` paging during drag, wheel-while-dragging, `Shift+Click`, and completed selection preservation |
+| `010` | [`010-dut-domains/`](./010-dut-domains/spec.md) | Cgroup-style DUT domains | Hierarchical `Domain` tree (`root` + `dom-*`), flat shared images under `domains/<name>/image/`, `EndpointScope::{Dut, Domain}`, monotonic action delegation, domain MCP endpoints/tokens, and domain-hosted Agents |
 
 ## Governance & Tooling Roles
 

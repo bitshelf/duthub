@@ -8,15 +8,15 @@ use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use duthub_core::agent_access::{AgentCredential, generate_token};
+use duthub_core::agent_access::generate_token;
 use duthub_core::agent_config::{
     delete_agent_env_with_store, set_agent_env_with_store, validate_agent_id,
 };
 use duthub_core::backend::ProcessResult;
 use duthub_core::heartbeat::{HeartbeatConfig, HeartbeatState};
 use duthub_core::keys::{
-    delete_mcp_token_with, delete_secret_with, get_a2a_token_with, get_secret_with,
-    set_a2a_token_with, set_mcp_token_with, set_secret_with,
+    delete_secret_with, get_a2a_token_with, get_secret_with, set_a2a_token_with,
+    set_mcp_token_with, set_secret_with,
 };
 use duthub_core::lease::{LeasePhase, WriteIdentity};
 use duthub_core::model::{
@@ -645,65 +645,39 @@ impl DaemonCore {
         Ok(self.lease_status(dut_id))
     }
 
-    /// Generate localized `SKILL.md` content for global or DUT-specific MCP endpoint.
+    /// Generate localized `SKILL.md` content for a DUT, custom domain, or built-in root domain MCP endpoint.
     #[must_use]
-    pub fn mcp_export_skill(&self, dut_id: Option<&str>) -> String {
+    pub fn mcp_export_skill(&self, dut_id: Option<&str>, domain_id: Option<&str>) -> String {
         let settings = self.config().settings();
+        let duts = self.config().duts();
         let lan_active = if let Some(id) = dut_id {
-            settings.agent_access.lan_access
-                && !self.config().duts().mcp_loopback_only_duts.contains(id)
+            settings.agent_access.lan_access && !duts.mcp_loopback_only_duts.contains(id)
+        } else if let Some(dom) = domain_id.filter(|d| *d != duthub_core::domain::ROOT_DOMAIN_ID) {
+            settings.agent_access.lan_access && !duts.mcp_loopback_only_domains.contains(dom)
         } else {
             settings.agent_access.lan_access && settings.agent_access.enabled
         };
         let lan_ip = lan_active.then(crate::detect_lan_ipv4).flatten();
-        let port = match dut_id {
-            Some(id) => settings
-                .agent_access
-                .listener_for_dut(id)
-                .map_or(settings.agent_access.http_port, |l| l.port),
-            None => settings.agent_access.http_port,
+        let port = if let Some(id) = dut_id {
+            settings.agent_access.listener_for_dut(id).map(|l| l.port)
+        } else if let Some(dom) = domain_id.filter(|d| *d != duthub_core::domain::ROOT_DOMAIN_ID) {
+            if dom == duthub_core::domain::ISOLATED_DOMAIN_ID {
+                None
+            } else {
+                settings
+                    .agent_access
+                    .listener_for_domain(dom)
+                    .map(|l| l.port)
+            }
+        } else {
+            Some(settings.agent_access.http_port)
         };
         let ip = lan_ip
             .filter(|a| !a.is_loopback() && !a.is_unspecified())
             .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-        let addr = SocketAddr::new(ip, port);
+        let addr = port.filter(|p| *p != 0).map(|p| SocketAddr::new(ip, p));
         let locale = duthub_mcp::i18n::McpLocale::from_setting(&settings.appearance.language);
-        duthub_mcp::skill::skill_for_endpoint_localized(Some(addr), locale)
-    }
-
-    /// Upsert an MCP Agent credential (persisting its bearer token into `SecretStore`, never JSON).
-    pub fn mcp_credential_upsert(
-        &self,
-        mut credential: AgentCredential,
-    ) -> Result<(ConfigRevisions, String), ConfigError> {
-        let plain_token = if credential.token.trim().is_empty() {
-            let existing = get_secret_with(self.secrets().as_ref(), "mcp", &credential.id, "mcp")
-                .ok()
-                .flatten()
-                .filter(|t| !t.trim().is_empty());
-            existing.unwrap_or_else(generate_token)
-        } else {
-            credential.token.clone()
-        };
-        credential.token.clone_from(&plain_token);
-        let cred_clone = credential.clone();
-        let revisions = self.config().update_settings_internal(|settings| {
-            if let Some(slot) = settings
-                .agent_access
-                .agents
-                .iter_mut()
-                .find(|c| c.id == cred_clone.id)
-            {
-                *slot = cred_clone;
-            } else {
-                settings.agent_access.agents.push(cred_clone);
-            }
-            true
-        })?;
-        let saved = self.config().settings();
-        self.apply_settings_side_effects(&saved);
-        self.emit_config_changed(ConfigKind::Settings, revisions);
-        Ok((revisions, plain_token))
+        duthub_mcp::skill::skill_for_endpoint_localized(addr, locale)
     }
 
     /// Rotate an MCP credential's bearer token and return the new plain token + revision.
@@ -741,36 +715,6 @@ impl DaemonCore {
         Ok((revisions, new_token))
     }
 
-    /// Delete an MCP credential and revoke its leases and `SecretStore` token.
-    pub fn mcp_credential_delete(
-        &self,
-        credential_id: &str,
-    ) -> Result<ConfigRevisions, ConfigError> {
-        let revisions = self.config().update_settings_internal(|settings| {
-            let before = settings.agent_access.agents.len();
-            settings
-                .agent_access
-                .agents
-                .retain(|c| c.id != credential_id);
-            settings.agent_access.agents.len() != before
-        })?;
-        let _ = delete_mcp_token_with(self.secrets().as_ref(), credential_id);
-        self.leases().revoke_credential(credential_id);
-        let saved = self.config().settings();
-        self.apply_settings_side_effects(&saved);
-        self.emit_config_changed(ConfigKind::Settings, revisions);
-        if !saved
-            .agent_access
-            .agents
-            .iter()
-            .any(|cred| saved.agent_access.is_generic_credential(cred))
-        {
-            let _ = self.ensure_global_mcp_credential();
-            return Ok(self.config().revisions());
-        }
-        Ok(revisions)
-    }
-
     /// Fetch or initialize the A2A bearer token for `dut_id` from the daemon `SecretStore`.
     pub fn a2a_get_or_create_token(&self, dut_id: &str) -> Result<String, String> {
         if let Some(existing) =
@@ -793,9 +737,9 @@ impl DaemonCore {
         Ok(next)
     }
 
-    /// Cancel an active Agent turn for `dut_id`.
-    pub fn agent_cancel(&self, dut_id: &str) {
-        lock_unpoisoned(self.agents()).cancel(dut_id);
+    /// Cancel an active domain Agent turn for `domain_id`.
+    pub fn agent_cancel(&self, domain_id: &str) {
+        lock_unpoisoned(self.agents()).cancel(domain_id);
     }
 
     /// Probe an Agent executable (`--version` & SHA-256) on the daemon host.
@@ -971,6 +915,7 @@ impl DaemonCore {
         Ok(DutConfig {
             id: format!("__board__{}", board.id),
             name: board.name,
+            domain_id: None,
             serial: SerialConfig {
                 host: "local".into(),
                 port: String::new(),

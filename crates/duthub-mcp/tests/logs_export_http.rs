@@ -16,7 +16,8 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use duthub_core::agent_access::{
-    AgentAccessRuntime, AgentAccessSettings, AgentCredential, DutAction, DutGrant, generate_token,
+    AgentAccessRuntime, AgentAccessSettings, AgentCredential, DutAction, EndpointScope,
+    generate_token,
 };
 use duthub_core::audit::AuditSink;
 use duthub_core::lease::ControlLeaseManager;
@@ -39,6 +40,8 @@ impl McpState for ExportFixtureState {
         vec![DutSummary {
             dut_id: TEST_DUT_ID.into(),
             name: "Export Fixture".into(),
+            domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+            domain_path: "/".into(),
             source: "fixture".into(),
             port: "COM0".into(),
             baud: 115_200,
@@ -52,6 +55,8 @@ impl McpState for ExportFixtureState {
         Some(DutInfo {
             dut_id: dut_id.to_owned(),
             name: "Export Fixture".into(),
+            domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+            domain_path: "/".into(),
             source: "fixture".into(),
             serial: SerialBindInfo::default(),
             adb_serial: None,
@@ -177,10 +182,8 @@ fn spawn_fixture(work: &Path) -> (ListenerHandle, String, String) {
             agent_name: "export-fixture-agent".into(),
             token: token.clone(),
             enabled: true,
-            grants: vec![DutGrant {
-                dut_id: TEST_DUT_ID.into(),
-                actions: vec![DutAction::Read],
-            }],
+            scope: EndpointScope::dut(TEST_DUT_ID),
+            action_filter: Some(vec![DutAction::Read]),
         }],
         ..Default::default()
     });
@@ -196,7 +199,7 @@ fn spawn_fixture(work: &Path) -> (ListenerHandle, String, String) {
         state,
         Some(Arc::new(access)),
         None,
-        None,
+        EndpointScope::root_domain(),
     )
     .expect("spawn loopback listener");
     // Transfer routes are mounted on the listener root, not under /mcp.

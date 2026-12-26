@@ -30,7 +30,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use duthub_core::Principal;
-use duthub_core::agent_access::DutAction;
+use duthub_core::agent_access::{DutAction, EndpointScope};
 use duthub_core::audit::AuditOutcome;
 use duthub_core::lease::LeasePhase;
 
@@ -56,17 +56,19 @@ pub(crate) struct HttpTransferState {
     pub(crate) state: Arc<dyn McpState>,
     pub(crate) access: Option<Arc<AccessContext>>,
     pub(crate) listener_id: Option<Arc<str>>,
-    pub(crate) listener_dut: Option<Arc<str>>,
+    pub(crate) listener_scope: EndpointScope,
     pub(crate) allowed_hosts: Arc<[String]>,
     failures: Arc<AuthFailureLimiter>,
     tus_sessions: Arc<Mutex<HashMap<String, TusUploadSession>>>,
+    pub(crate) domain_tus_sessions:
+        Arc<Mutex<HashMap<String, crate::domain_transfer::DomainTusUploadSession>>>,
 }
 
 impl std::fmt::Debug for HttpTransferState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpTransferState")
             .field("listener_id", &self.listener_id)
-            .field("listener_dut", &self.listener_dut)
+            .field("listener_scope", &self.listener_scope)
             .field("allowed_hosts_count", &self.allowed_hosts.len())
             .finish_non_exhaustive()
     }
@@ -208,21 +210,22 @@ impl HttpTransferState {
         state: Arc<dyn McpState>,
         access: Option<Arc<AccessContext>>,
         listener_id: Option<Arc<str>>,
-        listener_dut: Option<Arc<str>>,
+        listener_scope: EndpointScope,
         allowed_hosts: Vec<String>,
     ) -> Self {
         Self {
             state,
             access,
             listener_id,
-            listener_dut,
+            listener_scope,
             allowed_hosts: Arc::from(allowed_hosts),
             failures: Arc::new(AuthFailureLimiter::new()),
             tus_sessions: Arc::new(Mutex::new(HashMap::new())),
+            domain_tus_sessions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    fn validate_host_and_origin(
+    pub(crate) fn validate_host_and_origin(
         &self,
         uri: &Uri,
         headers: &HeaderMap,
@@ -271,7 +274,7 @@ impl HttpTransferState {
         Ok(())
     }
 
-    fn authenticate_request(
+    pub(crate) fn authenticate_request(
         &self,
         headers: &HeaderMap,
         connect: Option<&ConnectInfo<SocketAddr>>,
@@ -341,18 +344,34 @@ impl HttpTransferState {
         dut_id: &str,
         action: DutAction,
     ) -> Result<(), Box<Response>> {
-        if let Some(bound) = self.listener_dut.as_deref()
-            && bound != dut_id
-        {
-            return Err(Box::new(json_error(
-                StatusCode::FORBIDDEN,
-                serde_json::json!({
-                    "error": "unauthorized",
-                    "code": "UNAUTHORIZED",
-                    "dutId": dut_id,
-                    "hint": format!("This listener is strictly bound to DUT '{bound}'.")
-                }),
-            )));
+        let topology = self.state.domain_topology();
+        match &self.listener_scope {
+            EndpointScope::Dut { dut_id: bound } if bound != dut_id => {
+                return Err(Box::new(json_error(
+                    StatusCode::FORBIDDEN,
+                    serde_json::json!({
+                        "error": "unauthorized",
+                        "code": "UNAUTHORIZED",
+                        "dutId": dut_id,
+                        "hint": format!("This listener is strictly bound to DUT '{bound}'.")
+                    }),
+                )));
+            }
+            EndpointScope::Domain { domain_id }
+                if domain_id != duthub_core::domain::ROOT_DOMAIN_ID
+                    && !topology.domain_contains_dut(domain_id, dut_id) =>
+            {
+                return Err(Box::new(json_error(
+                    StatusCode::FORBIDDEN,
+                    serde_json::json!({
+                        "error": "unauthorized",
+                        "code": "UNAUTHORIZED",
+                        "dutId": dut_id,
+                        "hint": format!("This listener is scoped to domain '{domain_id}' and does not cover DUT '{dut_id}'.")
+                    }),
+                )));
+            }
+            _ => {}
         }
         let Some(ctx) = self.access.as_ref() else {
             return Err(Box::new(unauthorized_response()));
@@ -367,7 +386,70 @@ impl HttpTransferState {
                     "dutId": dut_id,
                     "requiredAction": required,
                     "hint": format!(
-                        "Credential lacks '{required}' permission on DUT '{dut_id}'. Ask the duthub administrator to grant '{required}' for this DUT."
+                        "Credential lacks '{required}' permission on DUT '{dut_id}'."
+                    )
+                }),
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn authorize_domain_action(
+        &self,
+        principal: &Principal,
+        domain_id: &str,
+        action: DutAction,
+    ) -> Result<(), Box<Response>> {
+        let topology = self.state.domain_topology();
+        let in_scope = match &self.listener_scope {
+            EndpointScope::Domain { domain_id: bound } => {
+                if bound == duthub_core::domain::ROOT_DOMAIN_ID {
+                    true
+                } else if action == DutAction::Read {
+                    topology.is_ancestor_or_self(bound, domain_id)
+                        || topology.is_ancestor_or_self(domain_id, bound)
+                } else {
+                    topology.is_ancestor_or_self(bound, domain_id)
+                }
+            }
+            EndpointScope::Dut { dut_id } => {
+                action == DutAction::Read
+                    && topology
+                        .ancestors_of_dut(dut_id)
+                        .iter()
+                        .any(|ancestor| ancestor == domain_id)
+            }
+        };
+        if !in_scope {
+            return Err(Box::new(json_error(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({
+                    "error": "unauthorized",
+                    "code": "UNAUTHORIZED",
+                    "domainId": domain_id,
+                    "requiredAction": action.as_str(),
+                    "hint": "This listener scope does not permit the requested action on this domain."
+                }),
+            )));
+        }
+        let Some(ctx) = self.access.as_ref() else {
+            return Err(Box::new(unauthorized_response()));
+        };
+        if ctx
+            .auth
+            .authorize_domain(principal, domain_id, action)
+            .is_err()
+        {
+            return Err(Box::new(json_error(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({
+                    "error": "unauthorized",
+                    "code": "UNAUTHORIZED",
+                    "domainId": domain_id,
+                    "requiredAction": action.as_str(),
+                    "hint": format!(
+                        "Credential lacks '{}' permission on domain '{domain_id}'.",
+                        action.as_str()
                     )
                 }),
             )));
@@ -376,43 +458,34 @@ impl HttpTransferState {
     }
 
     fn authorize_any_read(&self, principal: &Principal) -> Result<(), Box<Response>> {
-        if let Some(bound) = self.listener_dut.as_deref() {
-            return self.authorize_dut_action(principal, bound, DutAction::Read);
-        }
         let Some(ctx) = self.access.as_ref() else {
             return Err(Box::new(unauthorized_response()));
         };
-        match principal {
-            Principal::LocalAdmin => Ok(()),
-            Principal::Agent { credential_id, .. } => {
-                let any_read = ctx.auth.grants_for(credential_id).is_some_and(|grants| {
-                    grants
-                        .iter()
-                        .any(|grant| grant.actions.contains(&DutAction::Read))
-                });
-                if any_read {
-                    Ok(())
-                } else {
-                    Err(Box::new(json_error(
-                        StatusCode::FORBIDDEN,
-                        serde_json::json!({
-                            "error": "unauthorized",
-                            "code": "UNAUTHORIZED",
-                            "requiredAction": "read",
-                            "hint": "Credential lacks a 'read' permission grant on any DUT."
-                        }),
-                    )))
-                }
-            }
+        if matches!(principal, Principal::LocalAdmin) || ctx.auth.has_any_read(principal) {
+            Ok(())
+        } else {
+            Err(Box::new(json_error(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({
+                    "error": "unauthorized",
+                    "code": "UNAUTHORIZED",
+                    "requiredAction": "read",
+                    "hint": "Credential lacks a 'read' permission grant."
+                }),
+            )))
         }
     }
 
     fn can_read_dut(&self, principal: &Principal, dut_id: &str) -> bool {
-        if self
-            .listener_dut
-            .as_deref()
-            .is_some_and(|bound| bound != dut_id)
-        {
+        let topology = self.state.domain_topology();
+        let in_scope = match &self.listener_scope {
+            EndpointScope::Dut { dut_id: bound } => bound == dut_id,
+            EndpointScope::Domain { domain_id } => {
+                domain_id == duthub_core::domain::ROOT_DOMAIN_ID
+                    || topology.domain_contains_dut(domain_id, dut_id)
+            }
+        };
+        if !in_scope {
             return false;
         }
         let Some(ctx) = self.access.as_ref() else {
@@ -421,6 +494,44 @@ impl HttpTransferState {
         ctx.auth
             .authorize(principal, dut_id, DutAction::Read)
             .is_ok()
+    }
+
+    fn can_read_domain(&self, principal: &Principal, domain_id: &str) -> bool {
+        let topology = self.state.domain_topology();
+        let in_scope = match &self.listener_scope {
+            EndpointScope::Dut { dut_id } => topology
+                .ancestors_of_dut(dut_id)
+                .iter()
+                .any(|ancestor| ancestor == domain_id),
+            EndpointScope::Domain { domain_id: bound } => {
+                bound == duthub_core::domain::ROOT_DOMAIN_ID
+                    || topology.is_ancestor_or_self(bound, domain_id)
+                    || topology.is_ancestor_or_self(domain_id, bound)
+            }
+        };
+        if !in_scope {
+            return false;
+        }
+        let Some(ctx) = self.access.as_ref() else {
+            return false;
+        };
+        ctx.auth
+            .authorize_domain(principal, domain_id, DutAction::Read)
+            .is_ok()
+    }
+
+    fn workspace_root_policy(&self) -> duthub_core::workspace_fs::WorkspaceRootPolicy {
+        match &self.listener_scope {
+            EndpointScope::Domain { domain_id }
+                if domain_id == duthub_core::domain::ROOT_DOMAIN_ID =>
+            {
+                duthub_core::workspace_fs::WorkspaceRootPolicy::RootDomain
+            }
+            EndpointScope::Domain { .. } => {
+                duthub_core::workspace_fs::WorkspaceRootPolicy::DomainScoped
+            }
+            EndpointScope::Dut { .. } => duthub_core::workspace_fs::WorkspaceRootPolicy::DutScoped,
+        }
     }
 
     fn ensure_upload_slot_open(
@@ -629,8 +740,9 @@ pub(crate) fn mount_transfer_routes(
             "/mcp/files/{id}",
             put(workflow_upload).get(workflow_download),
         )
-        .with_state((transfer, workflows));
-    router.merge(sub).merge(files)
+        .with_state((transfer.clone(), workflows));
+    let domain_routes = crate::domain_transfer::domain_routes(transfer);
+    router.merge(sub).merge(domain_routes).merge(files)
 }
 
 type FileState = (HttpTransferState, Arc<crate::server::workflows::Workflows>);
@@ -698,9 +810,9 @@ async fn workflow_download(
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PutImageQuery {
+pub(crate) struct PutImageQuery {
     #[serde(default)]
-    overwrite: bool,
+    pub(crate) overwrite: bool,
 }
 
 async fn handle_put_image(
@@ -916,7 +1028,7 @@ async fn handle_tus_options(
     response
 }
 
-fn require_tus_resumable(headers: &HeaderMap) -> Result<(), Box<Response>> {
+pub(crate) fn require_tus_resumable(headers: &HeaderMap) -> Result<(), Box<Response>> {
     let version = headers
         .get("tus-resumable")
         .and_then(|v| v.to_str().ok())
@@ -1971,18 +2083,20 @@ async fn handle_workspace_file_download(
             serde_json::json!({ "error": "workspace_root_unavailable" }),
         );
     };
-    let policy = if ctx.listener_dut.is_some() {
-        duthub_core::workspace_fs::WorkspaceRootPolicy::DutOwnedOnly
-    } else {
-        duthub_core::workspace_fs::WorkspaceRootPolicy::AllowSharedRoot
-    };
+    let policy = ctx.workspace_root_policy();
     let ctx_bg = ctx.clone();
     let principal_bg = principal.clone();
     let path_bg = raw_path.clone();
+    let ctx_dom = ctx.clone();
+    let principal_dom = principal.clone();
     let opened = match tokio::task::spawn_blocking(move || {
-        duthub_core::workspace_fs::open_file(&root, &path_bg, policy, |dut_id| {
-            ctx_bg.can_read_dut(&principal_bg, dut_id)
-        })
+        duthub_core::workspace_fs::open_file(
+            &root,
+            &path_bg,
+            policy,
+            |dut_id| ctx_bg.can_read_dut(&principal_bg, dut_id),
+            |domain_id| ctx_dom.can_read_domain(&principal_dom, domain_id),
+        )
     })
     .await
     {
@@ -2057,7 +2171,7 @@ async fn handle_workspace_file_download(
     clippy::too_many_arguments,
     reason = "shared streaming file download builder serves both DUT and workspace download routes"
 )]
-async fn stream_opened_file_response(
+pub(crate) async fn stream_opened_file_response(
     ctx: &HttpTransferState,
     principal: &Principal,
     audit_scope: &str,
@@ -2337,7 +2451,7 @@ fn parse_allowed_entry(allowed: &str) -> (String, Option<u16>) {
     (normalize_host(allowed), None)
 }
 
-fn parse_optional_sha256_header(
+pub(crate) fn parse_optional_sha256_header(
     headers: &HeaderMap,
     name: &'static str,
 ) -> Result<Option<String>, String> {
@@ -2356,7 +2470,7 @@ fn parse_optional_sha256_header(
     Ok(Some(hex.to_owned()))
 }
 
-fn parse_tus_metadata(headers: &HeaderMap) -> HashMap<String, String> {
+pub(crate) fn parse_tus_metadata(headers: &HeaderMap) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let Some(raw) = headers.get("upload-metadata").and_then(|v| v.to_str().ok()) else {
         return map;
@@ -2414,11 +2528,11 @@ fn parse_tus_upload_checksum(headers: &HeaderMap) -> Result<Option<String>, Stri
     Ok(Some(duthub_core::util::hex_lower(&decoded)))
 }
 
-fn json_response(status: StatusCode, body: serde_json::Value) -> Response {
+pub(crate) fn json_response(status: StatusCode, body: serde_json::Value) -> Response {
     (status, axum::Json(body)).into_response()
 }
 
-fn json_error(status: StatusCode, body: serde_json::Value) -> Response {
+pub(crate) fn json_error(status: StatusCode, body: serde_json::Value) -> Response {
     json_response(status, body)
 }
 

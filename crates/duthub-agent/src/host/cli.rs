@@ -69,7 +69,7 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const STDOUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Tool results can be large (a serial capture); keep the transcript readable.
 const TOOL_RESULT_PREVIEW: usize = 4000;
-/// The 13 read-only Plan tools the duthub MCP listener exposes (shared with `duthub-mcp`).
+/// The 16 read-only Plan tools the duthub MCP listener exposes (shared with `duthub-mcp`).
 pub const PLAN_TOOLS: &[&str] = duthub_mcp::PLAN_TOOL_NAMES;
 /// Only used when a caller injects an MCP URL instead of issuing a listener.
 const TEST_MCP_TOKEN: &str = "dth-test-token";

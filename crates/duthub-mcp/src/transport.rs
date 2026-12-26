@@ -24,6 +24,8 @@ use rmcp::transport::streamable_http_server::{
 use rmcp::transport::{Transport, async_rw::AsyncRwTransport};
 use rmcp::{serve_server, transport::io::stdio};
 
+use duthub_core::agent_access::EndpointScope;
+
 use crate::auth_http::AccessContext;
 use crate::notify::UserNotifier;
 use crate::server::{McpServerCore, plan_mode_error, plan_tool_allowed};
@@ -158,40 +160,17 @@ async fn limit_mcp_request_body(
     }
 }
 
-/// Construct the Streamable HTTP router for the host's listening socket.
-/// Requests are rejected when no authentication context is present.
+/// Construct the Streamable HTTP router for the built-in `root` domain listener.
 pub fn http_router(state: Arc<dyn McpState>, access: Option<Arc<AccessContext>>) -> axum::Router {
-    http_router_on(state, access, None)
+    http_router_for_scope(state, access, None, EndpointScope::root_domain(), None)
 }
 
-pub fn http_router_on(
+/// Construct a Streamable HTTP router bound to an explicit [`EndpointScope`].
+pub fn http_router_for_scope(
     state: Arc<dyn McpState>,
     access: Option<Arc<AccessContext>>,
     listener_id: Option<Arc<str>>,
-) -> axum::Router {
-    http_router_for_listener(state, access, listener_id, None, None, None, None)
-}
-
-/// Create a DUT-scoped router without the user notifier.
-/// User-configured listeners opt in to notifications separately.
-pub fn http_router_on_dut(
-    state: Arc<dyn McpState>,
-    access: Option<Arc<AccessContext>>,
-    listener_id: Option<Arc<str>>,
-    listener_dut: Option<Arc<str>>,
-) -> axum::Router {
-    http_router_on_dut_with_notifier(state, access, listener_id, listener_dut, None)
-}
-
-/// Create a DUT-scoped router with an optional user notifier.
-///
-/// With a notifier, the listener adds the notification tool to the 13 Plan tools.
-/// Without one, the notification tool is neither advertised nor callable.
-pub fn http_router_on_dut_with_notifier(
-    state: Arc<dyn McpState>,
-    access: Option<Arc<AccessContext>>,
-    listener_id: Option<Arc<str>>,
-    listener_dut: Option<Arc<str>>,
+    listener_scope: EndpointScope,
     notifier: Option<Arc<dyn UserNotifier>>,
 ) -> axum::Router {
     http_router_for_listener(
@@ -200,7 +179,7 @@ pub fn http_router_on_dut_with_notifier(
         listener_id,
         None,
         None,
-        listener_dut,
+        listener_scope,
         notifier,
     )
 }
@@ -211,7 +190,7 @@ fn http_router_for_listener(
     listener_id: Option<Arc<str>>,
     bind_addr: Option<SocketAddr>,
     endpoint: Option<SocketAddr>,
-    listener_dut: Option<Arc<str>>,
+    listener_scope: EndpointScope,
     notifier: Option<Arc<dyn UserNotifier>>,
 ) -> axum::Router {
     let configured_hosts = access
@@ -220,7 +199,7 @@ fn http_router_for_listener(
     let allowed_hosts = allowed_hosts_for_listener(bind_addr, endpoint, &configured_hosts);
     let core = McpServerCore::new(state.clone(), access.clone())
         .with_listener_endpoint(endpoint)
-        .with_listener_dut_arc(listener_dut.clone())
+        .with_listener_scope(listener_scope.clone())
         .with_user_notifier(notifier)
         .with_max_binary_resource_bytes(access.as_ref().map_or(
             duthub_core::agent_access::DEFAULT_MAX_BINARY_RESOURCE_BYTES,
@@ -251,7 +230,7 @@ fn http_router_for_listener(
         state,
         access,
         listener_id,
-        listener_dut,
+        listener_scope,
         allowed_hosts,
     );
     crate::http_transfer::mount_transfer_routes(mcp_router, transfer_state, workflows)
@@ -335,7 +314,7 @@ pub fn spawn_http_listener_on(
     state: Arc<dyn McpState>,
     access: Option<Arc<AccessContext>>,
     listener_id: Option<Arc<str>>,
-    listener_dut: Option<Arc<str>>,
+    listener_scope: EndpointScope,
     notifier: Option<Arc<dyn UserNotifier>>,
 ) -> Result<ListenerHandle, String> {
     let addr = listener
@@ -359,7 +338,7 @@ pub fn spawn_http_listener_on(
                 state,
                 access,
                 listener_id,
-                listener_dut,
+                listener_scope,
                 notifier,
                 advertised,
                 async move {
@@ -380,18 +359,15 @@ pub fn spawn_http_listener_on(
 }
 
 /// Bind an ephemeral loopback port and start an HTTP service.
-///
-/// Desktop-initiated Agent sessions use this path without a user notifier.
-/// Their clients cannot list or call the user notification tool.
 pub fn spawn_http_listener_loopback(
     state: Arc<dyn McpState>,
     access: Option<Arc<AccessContext>>,
     listener_id: Option<Arc<str>>,
-    listener_dut: Option<Arc<str>>,
+    listener_scope: EndpointScope,
 ) -> Result<ListenerHandle, String> {
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .map_err(|e| format!("failed to bind the loopback port: {e}"))?;
-    spawn_http_listener_on(listener, state, access, listener_id, listener_dut, None)
+    spawn_http_listener_on(listener, state, access, listener_id, listener_scope, None)
 }
 
 fn build_http_runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -430,7 +406,7 @@ async fn serve_listener(
     state: Arc<dyn McpState>,
     access: Option<Arc<AccessContext>>,
     listener_id: Option<Arc<str>>,
-    listener_dut: Option<Arc<str>>,
+    listener_scope: EndpointScope,
     notifier: Option<Arc<dyn UserNotifier>>,
     advertised: SocketAddr,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -452,7 +428,7 @@ async fn serve_listener(
         listener_id,
         bind_addr,
         Some(advertised),
-        listener_dut,
+        listener_scope,
         notifier,
     );
     let listener = tokio::net::TcpListener::from_std(listener)

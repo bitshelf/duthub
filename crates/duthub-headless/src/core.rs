@@ -16,13 +16,14 @@ use std::time::{Duration, Instant};
 use duthub_agent::host::{BindingSource, HostEvents, HostManager, SessionStatus, SessionView};
 use duthub_control::Ch340RelayDriver;
 use duthub_core::agent_access::{
-    AgentAccessRuntime, AgentCredential, AgentListener, DutAction, DutGrant, generate_token,
+    AgentAccessRuntime, AgentCredential, AgentListener, DutAction, EndpointScope, generate_token,
 };
 use duthub_core::agent_config::AgentDefinition;
 use duthub_core::alerts::{
     AlertCenter, AlertCode, AlertItem, AlertLevel, AlertSource, AlertText, ReportRejection,
 };
 use duthub_core::audit::AuditSink;
+use duthub_core::domain::{DomainTopology, ISOLATED_DOMAIN_ID, ROOT_DOMAIN_ID};
 use duthub_core::dut_artifacts::OrphanedDir;
 use duthub_core::dut_quota::DutQuota;
 use duthub_core::ipc::{
@@ -184,13 +185,13 @@ pub enum DaemonEvent {
     AlertResolved { dut_id: String, source: AlertSource },
     /// Agent session state updated.
     Agent {
-        dut_id: String,
+        domain_id: String,
         status: String,
         detail: String,
     },
     /// Agent session transcript updated.
     AgentTranscript {
-        dut_id: String,
+        domain_id: String,
         entries: Vec<TranscriptEventEntry>,
     },
     /// Tool download/install completion event.
@@ -244,25 +245,25 @@ struct AgentEventBridge {
 }
 
 impl HostEvents for AgentEventBridge {
-    fn on_started(&self, dut: &str, session: &str) {
+    fn on_started(&self, domain: &str, session: &str) {
         let _ = self.tx.send(DaemonEvent::Agent {
-            dut_id: dut.to_owned(),
+            domain_id: domain.to_owned(),
             status: "started".to_owned(),
             detail: session.to_owned(),
         });
     }
 
-    fn on_exited(&self, dut: &str, code: Option<i32>) {
+    fn on_exited(&self, domain: &str, code: Option<i32>) {
         let _ = self.tx.send(DaemonEvent::Agent {
-            dut_id: dut.to_owned(),
+            domain_id: domain.to_owned(),
             status: "exited".to_owned(),
             detail: code.map_or_else(String::new, |c| format!("exit code {c}")),
         });
     }
 
-    fn on_failed(&self, dut: &str, message: &str) {
+    fn on_failed(&self, domain: &str, message: &str) {
         let _ = self.tx.send(DaemonEvent::Agent {
-            dut_id: dut.to_owned(),
+            domain_id: domain.to_owned(),
             status: "failed".to_owned(),
             detail: message.to_owned(),
         });
@@ -647,7 +648,7 @@ pub struct DaemonCore {
     protocol_servers_started: AtomicBool,
     a2a: Mutex<Option<A2aRuntime>>,
     agents: Arc<Mutex<HostManager>>,
-    last_transcript_lens: Mutex<HashMap<String, usize>>,
+    last_transcript_lens: Mutex<HashMap<String, (u64, usize)>>,
     usb_shells: Arc<Mutex<HashMap<String, UsbShellSession>>>,
     tools: Arc<Mutex<ToolInstallCenter>>,
     last_tool_bytes: Mutex<HashMap<String, (u64, Option<u64>)>>,
@@ -823,7 +824,10 @@ impl DaemonCore {
             &settings.appearance.language,
         )));
 
-        let auth = AgentAccessRuntime::from_settings(settings.agent_access.clone());
+        let auth = AgentAccessRuntime::from_settings_and_topology(
+            settings.agent_access.clone(),
+            DomainTopology::from_duts(&duts),
+        );
         let access = Arc::new(AccessContext::new(auth, leases.clone(), audit.clone()));
 
         let hid_backend: Arc<dyn HidBackend> = options
@@ -944,11 +948,11 @@ impl DaemonCore {
             shut_down: AtomicBool::new(false),
         });
 
-        // Ensure every enabled DUT has a dedicated MCP listener and its
-        // daemon-owned Bearer credential, and ensure at least one global MCP
-        // credential exists before subsystems bind sockets or expose snapshots.
+        // Ensure every enabled DUT and domain has a dedicated MCP listener and
+        // Bearer credential, and the built-in `root` global domain always has
+        // `cred-domain-root`, before subsystems bind sockets or expose snapshots.
         core.ensure_dut_mcp_endpoints(&duts);
-        core.ensure_global_mcp_credential();
+        core.ensure_domain_mcp_endpoints(&duts);
         let settings = core.config.settings();
 
         // Apply initial config to every subsystem.
@@ -967,6 +971,7 @@ impl DaemonCore {
                 settings.agent_access.lan_access,
                 &settings.agent_access.listeners,
                 &duts.mcp_loopback_only_duts,
+                &duts.mcp_loopback_only_domains,
                 core.snapshot.clone(),
                 core.config.work_dir(),
                 &core.mcp_main_endpoint,
@@ -1187,6 +1192,7 @@ impl DaemonCore {
         let saved = self.config.duts();
         self.apply_duts_side_effects(&saved);
         self.ensure_dut_mcp_endpoints(&saved);
+        self.ensure_domain_mcp_endpoints(&saved);
         self.refresh_mcp_snapshot();
         let _ = self.events_tx.send(DaemonEvent::ConfigChanged {
             config_kind: ConfigKind::Duts,
@@ -1205,6 +1211,7 @@ impl DaemonCore {
         let duts = self.config.duts();
         self.apply_duts_side_effects(&duts);
         self.ensure_dut_mcp_endpoints(&duts);
+        self.ensure_domain_mcp_endpoints(&duts);
         self.refresh_mcp_snapshot();
         let _ = self.events_tx.send(DaemonEvent::ConfigChanged {
             config_kind: ConfigKind::Duts,
@@ -1276,15 +1283,10 @@ impl DaemonCore {
                 let res = self.core.config.remove_dut(dut_id, self.base_revision);
                 let out = res.as_ref().map(|_| ()).map_err(ToString::to_string);
                 self.persist_result = Some(res);
-                if out.is_ok() {
-                    let _ = self.core.config.remove_dut_binding(dut_id);
-                }
                 out
             }
 
             fn stop_and_join(&mut self, dut_id: &str) {
-                let _ = lock_unpoisoned(&self.core.agents)
-                    .stop_and_join(dut_id, Duration::from_secs(3));
                 let _ = self.core.device.close_session(dut_id);
                 if let Some(mut shell) = lock_unpoisoned(&self.core.usb_shells).remove(dut_id) {
                     shell.close();
@@ -1303,10 +1305,6 @@ impl DaemonCore {
                     "a2a",
                 )
                 .map_err(|err| err.to_string())
-            }
-
-            fn delete_agent_dir(&mut self, dut_id: &str) -> Result<(), String> {
-                crate::cleanup::delete_agent_dir_idempotent(self.core.config.work_dir(), dut_id)
             }
 
             fn record_pending_cleanup(
@@ -1374,13 +1372,21 @@ impl DaemonCore {
         duthub_sandbox::status()
     }
 
-    /// Start an Agent session on `dut_id` using the bound Agent entry from
+    /// Start an Agent session owned by `domain_id` using the bound Agent entry from
     /// `agents.json` / `agent-bindings.json` and the daemon's current settings/secrets.
-    pub fn start_agent_session(&self, dut_id: &str) -> Result<Option<Arc<SessionView>>, String> {
+    pub fn start_agent_session(&self, domain_id: &str) -> Result<Option<Arc<SessionView>>, String> {
+        if domain_id == ISOLATED_DOMAIN_ID {
+            return Err("isolated domain does not host Agents".to_owned());
+        }
+        let duts = self.config.duts();
+        let topology = DomainTopology::from_duts(&duts);
+        if !topology.domain_exists(domain_id) {
+            return Err(format!("domain not found: {domain_id}"));
+        }
         let settings = self.config.settings();
         let agents = self.config.agents();
         let bindings = self.config.bindings();
-        let bound_id = bindings.agent_id_for(dut_id);
+        let bound_id = bindings.agent_id_for_domain(domain_id);
         let agent = agents
             .agent(&bound_id)
             .cloned()
@@ -1399,9 +1405,9 @@ impl DaemonCore {
             None => BindingSource::None,
         };
         let mut mgr = lock_unpoisoned(&self.agents);
-        mgr.start_entry(dut_id, source, agent)
+        mgr.start_entry(domain_id, source, agent)
             .map_err(|err| err.to_string())?;
-        Ok(mgr.view(dut_id))
+        Ok(mgr.view(domain_id))
     }
 
     /// Capture a boot reference log on `dut_id`, save it under `<artifact_root>/<dut>/references/`,
@@ -1763,6 +1769,7 @@ impl DaemonCore {
         if self.protocol_servers_started.load(Ordering::Acquire) {
             let state_dyn: Arc<dyn McpState> = self.mcp_state.clone();
             let notifier: Arc<dyn duthub_mcp::notify::UserNotifier> = self.mcp_state.clone();
+            let duts = self.config.duts();
             lock_unpoisoned(&self.mcp_handles).reconcile(
                 &state_dyn,
                 Some(&notifier),
@@ -1770,7 +1777,8 @@ impl DaemonCore {
                 settings.agent_access.http_port,
                 settings.agent_access.lan_access,
                 &settings.agent_access.listeners,
-                &self.config.duts().mcp_loopback_only_duts,
+                &duts.mcp_loopback_only_duts,
+                &duts.mcp_loopback_only_domains,
             );
         }
         self.sync_device_watch_targets(&self.config.duts(), settings);
@@ -1815,7 +1823,7 @@ impl DaemonCore {
     }
 
     /// Apply all side effects triggered when `duts.json` changes.
-    fn apply_duts_side_effects(&self, duts: &DutsFile) {
+    pub(crate) fn apply_duts_side_effects(&self, duts: &DutsFile) {
         for dut in &duts.duts {
             let mut resolved = dut.clone();
             resolved.relay = duts.resolve_relay(&dut.relay);
@@ -1858,12 +1866,18 @@ impl DaemonCore {
         let teardown = { lock_unpoisoned(&self.media).reconcile_bindings(&duts.duts) };
         drop(teardown);
         self.probes.reconcile_duts(duts);
+        self.access
+            .auth
+            .update_topology(DomainTopology::from_duts(duts));
+        self.leases.revoke_unauthorized_leases(|cred_id, dut_id| {
+            self.access.auth.credential_can_access_dut(cred_id, dut_id)
+        });
         let settings = self.config.settings();
         if self.protocol_servers_started.load(Ordering::Acquire) {
             if let Some(a2a) = lock_unpoisoned(&self.a2a).as_ref() {
                 a2a.reconcile_duts(duts, self.mcp_state.clone());
             }
-            // Rebind per-DUT listeners so a saved MCP "loopback only" switch
+            // Rebind per-DUT and per-domain listeners so a saved MCP "loopback only" switch
             // takes effect without restarting the daemon.
             let state_dyn: Arc<dyn McpState> = self.mcp_state.clone();
             let notifier: Arc<dyn duthub_mcp::notify::UserNotifier> = self.mcp_state.clone();
@@ -1875,6 +1889,7 @@ impl DaemonCore {
                 settings.agent_access.lan_access,
                 &settings.agent_access.listeners,
                 &duts.mcp_loopback_only_duts,
+                &duts.mcp_loopback_only_domains,
             );
         }
         self.sync_device_watch_targets(duts, &settings);
@@ -2301,18 +2316,25 @@ impl DaemonCore {
             });
         }
 
-        // 3. Agent host tick & transcript deltas.
+        // 3. Agent host tick & transcript deltas across all domains.
         {
             let mut mgr = lock_unpoisoned(&self.agents);
             let _ = mgr.tick();
             let mut prev_lens = lock_unpoisoned(&self.last_transcript_lens);
-            for dut in &duts.duts {
-                if let Some(view) = mgr.view(&dut.id) {
+            let topology = DomainTopology::from_duts(&duts);
+            let live_domains: HashSet<&str> = topology
+                .all_domain_ids()
+                .iter()
+                .map(String::as_str)
+                .collect();
+            for domain_id in topology.all_domain_ids() {
+                if let Some(view) = mgr.view(domain_id) {
                     let snapshot = view.transcript_snapshot();
                     let len = snapshot.len();
-                    let changed = prev_lens.get(&dut.id).copied() != Some(len);
+                    let key = (view.view_id, len);
+                    let changed = prev_lens.get(domain_id).copied() != Some(key);
                     if changed && len > 0 {
-                        prev_lens.insert(dut.id.clone(), len);
+                        prev_lens.insert(domain_id.clone(), key);
                         let entries = snapshot
                             .into_iter()
                             .map(|e| TranscriptEventEntry {
@@ -2322,14 +2344,15 @@ impl DaemonCore {
                             })
                             .collect();
                         let _ = self.events_tx.send(DaemonEvent::AgentTranscript {
-                            dut_id: dut.id.clone(),
+                            domain_id: domain_id.clone(),
                             entries,
                         });
                     }
                 } else {
-                    prev_lens.remove(&dut.id);
+                    prev_lens.remove(domain_id);
                 }
             }
+            prev_lens.retain(|id, _| live_domains.contains(id.as_str()));
         }
 
         // 3b. USB shell screen deltas.
@@ -2642,17 +2665,17 @@ impl DaemonCore {
                         tracing::warn!(dut_id = %dut.id, "no available MCP port");
                         break;
                     };
-                    let id = format!("listener-dut-{}", uuid::Uuid::new_v4());
+                    let id = format!("{}{}", DutAction::DUT_LISTENER_PREFIX, uuid::Uuid::new_v4());
                     settings.agent_access.listeners.push(AgentListener {
                         id: id.clone(),
                         port,
-                        dut_id: Some(dut.id.clone()),
+                        scope: EndpointScope::dut(&dut.id),
                     });
                     mutated = true;
                     id
                 };
 
-                let full_grant = DutGrant::dut_endpoint(&dut.id);
+                let expected_scope = EndpointScope::dut(&dut.id);
                 if let Some(cred) = settings
                     .agent_access
                     .agents
@@ -2665,13 +2688,14 @@ impl DaemonCore {
                     }
                     // The switch is the only definition of this credential's
                     // reach, so a daemon-owned credential drifts back to it.
-                    let aligned = cred.grants.len() == 1 && cred.grants[0] == full_grant;
+                    let aligned = cred.scope == expected_scope && cred.action_filter.is_none();
                     if cred
                         .id
                         .starts_with(DutAction::DUT_ENDPOINT_CREDENTIAL_PREFIX)
                         && !aligned
                     {
-                        cred.grants = vec![full_grant];
+                        cred.scope = expected_scope;
+                        cred.action_filter = None;
                         mutated = true;
                     }
                 } else {
@@ -2685,7 +2709,8 @@ impl DaemonCore {
                         agent_name: format!("{} MCP", dut.name),
                         token: generate_token(),
                         enabled: true,
-                        grants: vec![full_grant],
+                        scope: expected_scope,
+                        action_filter: None,
                     });
                     mutated = true;
                 }
@@ -2708,50 +2733,192 @@ impl DaemonCore {
         }
     }
 
-    /// Ensure at least one global MCP credential exists with a non-empty Bearer token.
+    /// Ensure the built-in `root` global domain always has `cred-domain-root`,
+    /// every enabled custom domain has its dedicated `listener-domain-<id>` and
+    /// `cred-domain-<id>`, and stale/disabled custom domain endpoints are pruned.
     ///
-    /// Newly created default credentials follow the deny-by-default model (`grants` starts
-    /// empty until the operator checks DUT actions). Returns `true` when settings changed.
-    pub fn ensure_global_mcp_credential(&self) -> bool {
+    /// Returns `true` when `settings.json` was modified.
+    pub fn ensure_domain_mcp_endpoints(&self, duts: &DutsFile) -> bool {
         let mut changed = false;
+        let mut removed_creds = Vec::new();
         let updated = self.config.update_settings_internal(|settings| {
             let mut mutated = false;
-            let has_generic = settings
+
+            // 1. Prune listeners/credentials for deleted or disabled custom domains.
+            let active_custom: HashSet<&str> = duts
+                .domains
+                .iter()
+                .filter(|d| {
+                    d.id != duthub_core::domain::ISOLATED_DOMAIN_ID
+                        && !duts.disabled_mcp_domains.contains(&d.id)
+                })
+                .map(|d| d.id.as_str())
+                .collect();
+            let before_listeners = settings.agent_access.listeners.len();
+            let mut removed_listener_ids = Vec::new();
+            settings.agent_access.listeners.retain(|l| {
+                let keep = l
+                    .scope
+                    .as_domain_id()
+                    .is_none_or(|id| id == ROOT_DOMAIN_ID || active_custom.contains(id));
+                if !keep {
+                    removed_listener_ids.push(l.id.clone());
+                }
+                keep
+            });
+            if settings.agent_access.listeners.len() != before_listeners {
+                mutated = true;
+            }
+            let before_creds = settings.agent_access.agents.len();
+            settings.agent_access.agents.retain(|c| {
+                let stale_scope = c.scope.as_domain_id().is_some_and(|dom_id| {
+                    dom_id != ROOT_DOMAIN_ID && !active_custom.contains(dom_id)
+                });
+                let stale_listener = c
+                    .listener_id
+                    .as_deref()
+                    .is_some_and(|id| removed_listener_ids.iter().any(|r| r == id));
+                if stale_scope || stale_listener {
+                    removed_creds.push(c.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if settings.agent_access.agents.len() != before_creds {
+                mutated = true;
+            }
+
+            // 2. Always ensure built-in root global domain credential on main `http_port`.
+            let root_scope = EndpointScope::root_domain();
+            if let Some(root_cred) = settings
                 .agent_access
                 .agents
-                .iter()
-                .any(|cred| settings.agent_access.is_generic_credential(cred));
-            if has_generic {
-                let listeners = settings.agent_access.listeners.clone();
-                for cred in &mut settings.agent_access.agents {
-                    let is_generic = cred.listener_id.as_deref().is_none_or(|id| {
-                        listeners
-                            .iter()
-                            .find(|listener| listener.id == id)
-                            .is_none_or(|listener| listener.dut_id.is_none())
-                    });
-                    if is_generic && cred.token.trim().is_empty() {
-                        cred.token = generate_token();
-                        mutated = true;
-                    }
+                .iter_mut()
+                .find(|c| c.id == DutAction::ROOT_DOMAIN_CREDENTIAL_ID)
+            {
+                if root_cred.token.trim().is_empty() {
+                    root_cred.token = generate_token();
+                    mutated = true;
+                }
+                if root_cred.listener_id.is_some()
+                    || root_cred.scope != root_scope
+                    || root_cred.action_filter.is_some()
+                {
+                    root_cred.listener_id = None;
+                    root_cred.scope = root_scope;
+                    root_cred.action_filter = None;
+                    mutated = true;
                 }
             } else {
                 settings.agent_access.agents.push(AgentCredential {
-                    id: format!(
-                        "cred-default-{}",
-                        &uuid::Uuid::new_v4().simple().to_string()[..8]
-                    ),
+                    id: DutAction::ROOT_DOMAIN_CREDENTIAL_ID.to_owned(),
                     listener_id: None,
-                    agent_name: "Default".to_owned(),
+                    agent_name: "Global Domain (root)".to_owned(),
                     token: generate_token(),
                     enabled: true,
-                    grants: Vec::new(),
+                    scope: root_scope,
+                    action_filter: None,
                 });
                 mutated = true;
             }
+
+            // 3. Ensure listener + credential for each enabled custom domain.
+            for dom in &duts.domains {
+                if dom.id == ISOLATED_DOMAIN_ID || duts.disabled_mcp_domains.contains(&dom.id) {
+                    continue;
+                }
+                let lan_active = settings.agent_access.lan_access
+                    && !duts.mcp_loopback_only_domains.contains(&dom.id);
+                let listener_id = if let Some(existing) =
+                    settings.agent_access.listener_for_domain(&dom.id)
+                {
+                    let id = existing.id.clone();
+                    if existing.port == 0 {
+                        if let Some(port) =
+                            allocate_mcp_port_from(settings, duts, 8797, Some(&id), lan_active)
+                        {
+                            if let Some(target) = settings
+                                .agent_access
+                                .listeners
+                                .iter_mut()
+                                .find(|l| l.id == id)
+                            {
+                                target.port = port;
+                                mutated = true;
+                            }
+                        } else {
+                            tracing::warn!(domain_id = %dom.id, "no available MCP port for domain");
+                        }
+                    }
+                    id
+                } else {
+                    let Some(port) = allocate_mcp_port_from(settings, duts, 8797, None, lan_active)
+                    else {
+                        tracing::warn!(domain_id = %dom.id, "no available MCP port for domain");
+                        continue;
+                    };
+                    let id = format!("{}{}", DutAction::DOMAIN_LISTENER_PREFIX, dom.id);
+                    settings.agent_access.listeners.push(AgentListener {
+                        id: id.clone(),
+                        port,
+                        scope: EndpointScope::domain(&dom.id),
+                    });
+                    mutated = true;
+                    id
+                };
+
+                let expected_scope = EndpointScope::domain(&dom.id);
+                let cred_id = format!("{}{}", DutAction::DOMAIN_ENDPOINT_CREDENTIAL_PREFIX, dom.id);
+                if let Some(cred) = settings
+                    .agent_access
+                    .agents
+                    .iter_mut()
+                    .find(|c| c.id == cred_id)
+                {
+                    if cred.token.trim().is_empty() {
+                        cred.token = generate_token();
+                        mutated = true;
+                    }
+                    if cred.listener_id.as_deref() != Some(listener_id.as_str())
+                        || cred.scope != expected_scope
+                        || cred.action_filter.is_some()
+                    {
+                        cred.listener_id = Some(listener_id);
+                        cred.scope = expected_scope;
+                        cred.action_filter = None;
+                        mutated = true;
+                    }
+                } else {
+                    settings.agent_access.agents.push(AgentCredential {
+                        id: cred_id,
+                        listener_id: Some(listener_id),
+                        agent_name: format!("{} Domain MCP", dom.name),
+                        token: generate_token(),
+                        enabled: true,
+                        scope: expected_scope,
+                        action_filter: None,
+                    });
+                    mutated = true;
+                }
+            }
+
             changed = mutated;
             mutated
         });
+        for cred_id in &removed_creds {
+            if let Err(err) =
+                duthub_core::keys::delete_mcp_token_with(self.secrets.as_ref(), cred_id)
+            {
+                let _ = crate::cleanup::append_pending_cleanup(
+                    self.config.work_dir(),
+                    cred_id,
+                    crate::cleanup::CleanupStep::DeleteDomainMcpToken,
+                    &err.to_string(),
+                );
+            }
+            self.leases.revoke_credential(cred_id);
+        }
         match updated {
             Ok(revisions) if changed => {
                 let saved = self.config.settings();
@@ -2761,7 +2928,7 @@ impl DaemonCore {
             }
             Ok(_) => false,
             Err(error) => {
-                tracing::warn!(%error, "failed to provision default global MCP credential");
+                tracing::warn!(%error, "failed to provision domain MCP endpoints");
                 false
             }
         }
@@ -2776,7 +2943,7 @@ impl DaemonCore {
     }
 }
 
-fn mcp_port_configured(
+pub(crate) fn mcp_port_configured(
     settings: &SettingsFile,
     duts: &DutsFile,
     port: u16,
@@ -3047,6 +3214,7 @@ mod tests {
         let dut = DutConfig {
             id: "board-a".into(),
             name: "Board A".into(),
+            domain_id: None,
             serial: SerialConfig {
                 host: "local".into(),
                 port: "COM9".into(),
@@ -3119,6 +3287,7 @@ mod tests {
         DutConfig {
             id: id.into(),
             name: name.into(),
+            domain_id: None,
             serial: SerialConfig {
                 host: "local".into(),
                 port: "COM9".into(),
@@ -3186,10 +3355,10 @@ mod tests {
         assert!(c1.token.starts_with("dth-"));
         assert!(c2.token.starts_with("dth-"));
         assert_ne!(c1.token, c2.token);
-        assert_eq!(c1.grants, vec![DutGrant::dut_endpoint("dut-1")]);
-        assert_eq!(c2.grants, vec![DutGrant::dut_endpoint("dut-2")]);
-        assert!(c1.grants[0].actions.contains(&DutAction::Reset));
-        assert!(c1.grants[0].actions.contains(&DutAction::SerialWrite));
+        assert_eq!(c1.scope, EndpointScope::dut("dut-1"));
+        assert_eq!(c2.scope, EndpointScope::dut("dut-2"));
+        assert!(c1.action_filter.is_none());
+        assert!(c2.action_filter.is_none());
 
         core.shutdown();
     }
@@ -3225,10 +3394,7 @@ mod tests {
                         .iter_mut()
                         .find(|c| c.listener_id.as_deref() == Some(listener_id.as_str()))
                         .expect("endpoint credential");
-                    cred.grants = vec![DutGrant {
-                        dut_id: dut_id.into(),
-                        actions: vec![DutAction::Read],
-                    }];
+                    cred.action_filter = Some(vec![DutAction::Read]);
                     if let Some(id) = id {
                         cred.id = id.into();
                     }
@@ -3243,16 +3409,7 @@ mod tests {
             "the daemon-owned credential must be realigned"
         );
         let settings = core.config().settings();
-        for (dut_id, expected) in [
-            ("dut-1", DutGrant::dut_endpoint("dut-1")),
-            (
-                "dut-2",
-                DutGrant {
-                    dut_id: "dut-2".into(),
-                    actions: vec![DutAction::Read],
-                },
-            ),
-        ] {
+        for (dut_id, expected_filter) in [("dut-1", None), ("dut-2", Some(vec![DutAction::Read]))] {
             let listener = settings
                 .agent_access
                 .listener_for_dut(dut_id)
@@ -3261,7 +3418,8 @@ mod tests {
                 .agent_access
                 .credential_for_listener(&listener.id)
                 .expect("endpoint credential");
-            assert_eq!(cred.grants, vec![expected], "grants of {dut_id}");
+            assert_eq!(cred.scope, EndpointScope::dut(dut_id), "scope of {dut_id}");
+            assert_eq!(cred.action_filter, expected_filter, "filter of {dut_id}");
         }
         assert!(
             !core.ensure_dut_mcp_endpoints(&duts),
@@ -3384,58 +3542,79 @@ mod tests {
     }
 
     #[test]
-    fn ensure_global_mcp_credential_provisions_default_and_is_idempotent() {
+    fn ensure_domain_mcp_endpoints_provisions_root_and_custom_domains() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let core = DaemonCore::start(test_options(tmp.path())).expect("start core");
 
         let settings = core.config().settings();
-        let generics: Vec<&AgentCredential> = settings
+        let root_cred = settings
             .agent_access
-            .agents
-            .iter()
-            .filter(|cred| settings.agent_access.is_generic_credential(cred))
-            .collect();
+            .credential_for_domain(ROOT_DOMAIN_ID)
+            .expect("startup should provision cred-domain-root");
+        assert_eq!(root_cred.id, DutAction::ROOT_DOMAIN_CREDENTIAL_ID);
+        assert!(root_cred.token.starts_with("dth-"));
+        assert!(root_cred.enabled);
+        assert!(root_cred.listener_id.is_none());
+        assert_eq!(root_cred.scope, EndpointScope::root_domain());
+        assert!(root_cred.action_filter.is_none());
+
+        let duts = core.config().duts();
+        assert!(
+            !core.ensure_domain_mcp_endpoints(&duts),
+            "repeating provisioning when root credential is valid must be a no-op"
+        );
+
+        let rev = core.config().revisions().duts;
+        let (_rev, dom) = core
+            .upsert_domain(
+                duthub_core::domain::DutDomain {
+                    id: String::new(),
+                    name: "LabA".to_owned(),
+                    parent_id: None,
+                    description: "Lab A".to_owned(),
+                    allowed_actions: None,
+                },
+                Some(rev),
+            )
+            .expect("create domain");
+        let settings = core.config().settings();
+        let dom_listener = settings
+            .agent_access
+            .listener_for_domain(&dom.id)
+            .expect("domain listener");
+        let dom_cred = settings
+            .agent_access
+            .credential_for_domain(&dom.id)
+            .expect("domain credential");
         assert_eq!(
-            generics.len(),
-            1,
-            "startup should provision one default global credential"
+            dom_cred.listener_id.as_deref(),
+            Some(dom_listener.id.as_str())
         );
-        assert!(generics[0].token.starts_with("dth-"));
-        assert!(generics[0].enabled);
-        assert!(
-            generics[0].grants.is_empty(),
-            "default credential must remain deny-by-default"
-        );
+        assert!(dom_cred.token.starts_with("dth-"));
 
-        let first_id = generics[0].id.clone();
-        assert!(
-            !core.ensure_global_mcp_credential(),
-            "repeating provisioning when a valid global credential exists must be a no-op"
-        );
-        let after = core.config().settings();
-        let generics_after: Vec<&AgentCredential> = after
-            .agent_access
-            .agents
-            .iter()
-            .filter(|cred| after.agent_access.is_generic_credential(cred))
-            .collect();
-        assert_eq!(generics_after.len(), 1);
-        assert_eq!(generics_after[0].id, first_id);
-
-        // Deleting the last global credential must immediately re-provision a fresh one.
-        let _ = core
-            .mcp_credential_delete(&first_id)
-            .expect("delete credential");
+        // Deleting the custom domain removes its listener and credential.
+        let rev = core.config().revisions().duts;
+        core.delete_domain(&dom.id, Some(rev))
+            .expect("delete domain");
         let after_delete = core.config().settings();
-        let generics_reprovisioned: Vec<&AgentCredential> = after_delete
-            .agent_access
-            .agents
-            .iter()
-            .filter(|cred| after_delete.agent_access.is_generic_credential(cred))
-            .collect();
-        assert_eq!(generics_reprovisioned.len(), 1);
-        assert_ne!(generics_reprovisioned[0].id, first_id);
-        assert!(generics_reprovisioned[0].token.starts_with("dth-"));
+        assert!(
+            after_delete
+                .agent_access
+                .listener_for_domain(&dom.id)
+                .is_none()
+        );
+        assert!(
+            after_delete
+                .agent_access
+                .credential_for_domain(&dom.id)
+                .is_none()
+        );
+        assert!(
+            after_delete
+                .agent_access
+                .credential_for_domain(ROOT_DOMAIN_ID)
+                .is_some()
+        );
 
         core.shutdown();
     }

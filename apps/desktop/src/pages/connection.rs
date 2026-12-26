@@ -16,7 +16,7 @@ use gpui_kit::component::button::Button;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window, div, px,
 };
 
 use crate::components::{BtnVariant, btn, copy_text, field, icon_btn, subtle, toggle};
@@ -474,6 +474,7 @@ impl Workbench {
         let dut = DutConfig {
             id: format!("dut-{}", uuid::Uuid::new_v4().simple()),
             name: format!("DUT-{idx}"),
+            domain_id: None,
             serial: SerialConfig {
                 host: "local".into(),
                 port: default_port,
@@ -1027,7 +1028,7 @@ pub fn render_connection(
             .gap(px(16.))
             .pt(px(16.))
             .child(serial_panel(w, p, window, cx))
-            .child(mcp_panel(w, p, cx))
+            .child(mcp_panel(w, p, window, cx))
             .child(adb_panel(w, p, window, cx))
             .child(relay_panel(w, p, window, cx))
             .child(flash_panel(w, p, cx))
@@ -1355,10 +1356,268 @@ fn serial_panel(
 // 2. MCP Service panel (loopback toggle + regenerate port/token + .mcp.json)
 // ---------------------------------------------------------------------------
 
-fn mcp_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Workbench>) -> Div {
+fn dut_domain_section(
+    w: &mut Workbench,
+    dut: &DutConfig,
+    saved: bool,
+    p: &'static Palette,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let root_id = duthub_core::domain::ROOT_DOMAIN_ID;
+    let isolated_id = duthub_core::domain::ISOLATED_DOMAIN_ID;
+    let domain_dut_id = dut.id.clone();
+    let current_domain_id = dut.domain_id.clone().unwrap_or_else(|| root_id.to_owned());
+    let domain_candidates: Vec<(String, String)> = if w.settings_ui.domains_cache.is_empty() {
+        vec![
+            (root_id.to_owned(), i18n::label("rootDomainName").to_owned()),
+            (
+                isolated_id.to_owned(),
+                i18n::label("isolatedDomainName").to_owned(),
+            ),
+        ]
+    } else {
+        w.settings_ui
+            .domains_cache
+            .iter()
+            .map(|d| {
+                let label = if d.is_root {
+                    i18n::label("rootDomainName").to_owned()
+                } else if d.is_isolated {
+                    i18n::label("isolatedDomainName").to_owned()
+                } else {
+                    d.path.clone()
+                };
+                (d.id.clone(), label)
+            })
+            .collect()
+    };
+    let domain_ids: Vec<String> = domain_candidates.iter().map(|(id, _)| id.clone()).collect();
+    let domain_opts: Vec<(String, usize)> = domain_candidates
+        .iter()
+        .enumerate()
+        .map(|(i, (_, label))| (label.clone(), i))
+        .collect();
+    let selected_domain_idx = domain_ids.iter().position(|id| *id == current_domain_id);
+    let selected_domain_label = selected_domain_idx
+        .and_then(|i| domain_candidates.get(i))
+        .map_or_else(
+            || i18n::label("rootDomainName").to_owned(),
+            |(_, label)| label.clone(),
+        );
+    let domain_select = w.conn_select_field(
+        "dut-domain-select",
+        selected_domain_label,
+        domain_opts,
+        selected_domain_idx,
+        std::sync::Arc::new(move |this, idx, _, cx| {
+            if let Some(chosen) = domain_ids.get(idx) {
+                let target = (chosen != root_id).then_some(chosen.as_str());
+                if saved {
+                    if let Err(err) = this.core.domain_assign_dut(
+                        &domain_dut_id,
+                        target,
+                        Some(this.duts_revision),
+                    ) {
+                        this.status_toast = Some(i18n::message(
+                            "domainOpFailed",
+                            &[("error", &err.to_string())],
+                        ));
+                    } else {
+                        this.refresh_config();
+                        this.spawn_refresh_domains(cx);
+                        this.status_toast = Some(i18n::label("dutDomainAssigned").to_owned());
+                    }
+                } else if let Some(d) = this.selected_dut_mut() {
+                    d.domain_id = target.map(str::to_owned);
+                    this.conn.dirty = true;
+                }
+            }
+            cx.notify();
+        }),
+        p,
+        cx,
+    );
+
+    let manage_dom_id = current_domain_id.clone();
+    let quick_open = w.conn.quick_domain_creating;
+    let mut section = div().flex().flex_col().gap(px(6.)).child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(p.muted)
+                    .flex_shrink_0()
+                    .child(i18n::label("dutJoinDomain")),
+            )
+            .child(div().flex_1().min_w_0().child(domain_select))
+            .child(
+                btn(
+                    "dut-domain-quick-create",
+                    i18n::label("dutDomainQuickCreate"),
+                    BtnVariant::Tiny,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.conn.quick_domain_creating = !this.conn.quick_domain_creating;
+                    if this.conn.quick_domain_creating {
+                        this.form.drafts.remove(&In::QuickDomainName);
+                        this.form.reset_field(In::QuickDomainName);
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                btn(
+                    "dut-domain-manage",
+                    i18n::label("dutDomainManage"),
+                    BtnVariant::Tiny,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_settings_page(crate::settings_overlay::SettingsPage::Domains);
+                    this.select_domain(&manage_dom_id, cx);
+                    this.spawn_refresh_domains(cx);
+                    cx.notify();
+                })),
+            ),
+    );
+
+    if quick_open {
+        let quick_name_val = w.conn_input_value(In::QuickDomainName);
+        let quick_input = w.conn_text_field(
+            In::QuickDomainName,
+            &quick_name_val,
+            i18n::label("dutDomainQuickCreatePlaceholder"),
+            false,
+            p,
+            window,
+            cx,
+        );
+        let assign_dut_id = dut.id.clone();
+        section = section.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(div().flex_1().min_w_0().child(quick_input))
+                .child(
+                    btn(
+                        "dut-domain-quick-confirm",
+                        i18n::label("save"),
+                        BtnVariant::TinyPrimary,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let name = this.conn_input_value(In::QuickDomainName).trim().to_owned();
+                        if name.is_empty() {
+                            this.status_toast = Some(i18n::label("domainNameEmpty").to_owned());
+                            cx.notify();
+                            return;
+                        }
+                        let draft = duthub_core::domain::DutDomain {
+                            id: String::new(),
+                            name,
+                            parent_id: None,
+                            description: String::new(),
+                            allowed_actions: None,
+                        };
+                        match this.core.domain_upsert(&draft, Some(this.duts_revision)) {
+                            Ok(created) => {
+                                this.refresh_config();
+                                if saved {
+                                    if let Err(err) = this.core.domain_assign_dut(
+                                        &assign_dut_id,
+                                        Some(&created.id),
+                                        Some(this.duts_revision),
+                                    ) {
+                                        this.status_toast = Some(i18n::message(
+                                            "domainOpFailed",
+                                            &[("error", &err.to_string())],
+                                        ));
+                                    } else {
+                                        this.refresh_config();
+                                        this.status_toast =
+                                            Some(i18n::label("dutDomainAssigned").to_owned());
+                                    }
+                                } else if let Some(d) = this.selected_dut_mut() {
+                                    d.domain_id = Some(created.id.clone());
+                                    this.conn.dirty = true;
+                                }
+                                this.conn.quick_domain_creating = false;
+                                this.form.drafts.remove(&In::QuickDomainName);
+                                this.form.reset_field(In::QuickDomainName);
+                                this.spawn_refresh_domains(cx);
+                            }
+                            Err(err) => {
+                                this.status_toast = Some(i18n::message(
+                                    "domainOpFailed",
+                                    &[("error", &err.to_string())],
+                                ));
+                            }
+                        }
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    btn(
+                        "dut-domain-quick-cancel",
+                        i18n::label("cancel"),
+                        BtnVariant::Tiny,
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.conn.quick_domain_creating = false;
+                        this.form.drafts.remove(&In::QuickDomainName);
+                        this.form.reset_field(In::QuickDomainName);
+                        cx.notify();
+                    })),
+                ),
+        );
+    }
+
+    if current_domain_id == isolated_id {
+        section = section.child(
+            div()
+                .id("dut-domain-isolated-hint")
+                .test_support()
+                .child(subtle(i18n::label("dutDomainIsolatedHint"), p).text_color(p.warn)),
+        );
+    } else if let Some(url) = w
+        .settings_ui
+        .domains_cache
+        .iter()
+        .find(|d| d.id == current_domain_id)
+        .and_then(|d| d.mcp.url.as_ref())
+    {
+        section = section.child(
+            div()
+                .font_family(MONO_FONT)
+                .text_size(px(10.5))
+                .text_color(p.muted)
+                .truncate()
+                .child(url.clone()),
+        );
+    }
+
+    section
+}
+
+fn mcp_panel(
+    w: &mut Workbench,
+    p: &'static Palette,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> Div {
     let Some(dut) = w.selected_dut_view().cloned() else {
         return div();
     };
+    if !w.settings_ui.domains_loaded && !w.settings_ui.domains_loading {
+        w.spawn_refresh_domains(cx);
+    }
     let saved = !w.conn.editing_new_connection;
     let enabled = w
         .conn
@@ -1378,11 +1637,21 @@ fn mcp_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Workbench>
                 cx.notify();
             },
         )));
+
+    let domain_section = dut_domain_section(w, &dut, saved, p, window, cx);
+    let mut body = div().flex().flex_col().gap(px(6.)).child(domain_section);
+
     if !enabled {
-        return header.render(w, None, p, cx);
+        return header.render(w, Some(body), p, cx);
     }
 
-    let mut body = div().flex().flex_col().gap(px(6.));
+    body = body.child(
+        div()
+            .border_t_1()
+            .border_color(p.line)
+            .mt(px(4.))
+            .pt(px(6.)),
+    );
 
     if saved {
         // The daemon provisions the dedicated credential on demand and is the

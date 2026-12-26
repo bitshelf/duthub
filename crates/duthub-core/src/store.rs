@@ -210,14 +210,13 @@ pub fn ensure_agent_dir(root: &Path, components: &[&str]) -> DeviceResult<PathBu
     Ok(current)
 }
 
-/// Encode the stable DUT ID as UTF-8 hex to avoid path characters, reserved names, and case collisions.
-/// Empty and whitespace-only IDs return `None`. The caller must reject them.
-/// A single placeholder directory would conflate multiple such IDs.
+/// Encode the stable domain ID as UTF-8 hex to avoid path characters, reserved names, and case collisions.
+/// Empty and whitespace-only IDs return `None`.
 #[must_use]
-pub fn agent_dut_key(dut_id: &str) -> Option<String> {
+pub fn agent_domain_key(domain_id: &str) -> Option<String> {
     use std::fmt::Write as _;
 
-    let trimmed = dut_id.trim();
+    let trimmed = domain_id.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -228,11 +227,11 @@ pub fn agent_dut_key(dut_id: &str) -> Option<String> {
     Some(key)
 }
 
-/// Per-DUT Agent directory at `<work_dir>/agent/dut/<key>`.
-pub fn agent_dut_dir(work_dir: &Path, dut_id: &str) -> DeviceResult<PathBuf> {
-    let key =
-        agent_dut_key(dut_id).ok_or_else(|| DeviceError::Invalid("DUT id 不能为空".into()))?;
-    ensure_agent_dir(work_dir, &["agent", "dut", &key])
+/// Per-domain Agent directory at `<work_dir>/agent/domain/<key>`.
+pub fn agent_domain_dir(work_dir: &Path, domain_id: &str) -> DeviceResult<PathBuf> {
+    let key = agent_domain_key(domain_id)
+        .ok_or_else(|| DeviceError::Invalid("domain id must not be empty".into()))?;
+    ensure_agent_dir(work_dir, &["agent", "domain", &key])
 }
 
 /// Strip the Windows verbatim drive or UNC prefix from a path.
@@ -604,6 +603,9 @@ pub fn default_duts() -> DutsFile {
         alerts_by_dut: std::collections::BTreeMap::new(),
         disabled_mcp_duts: std::collections::BTreeSet::new(),
         mcp_loopback_only_duts: std::collections::BTreeSet::new(),
+        domains: Vec::new(),
+        disabled_mcp_domains: std::collections::BTreeSet::new(),
+        mcp_loopback_only_domains: std::collections::BTreeSet::new(),
         duts: Vec::new(),
     }
 }
@@ -664,7 +666,7 @@ mod tests {
 
     #[test]
     fn settings_export_omits_bearer_credentials_and_remains_importable() {
-        use crate::agent_access::{AgentCredential, AgentListener};
+        use crate::agent_access::{AgentCredential, AgentListener, EndpointScope};
 
         let dir = tempfile::tempdir().unwrap();
         let mut settings = default_settings();
@@ -672,16 +674,17 @@ mod tests {
         settings.agent_access.listeners.push(AgentListener {
             id: "lab".into(),
             port: 8798,
-            dut_id: Some("dut-a".into()),
+            scope: EndpointScope::dut("dut-a"),
         });
         let token = "fixture-export-bearer";
         settings.agent_access.agents.push(AgentCredential {
             id: "fixture".into(),
             listener_id: Some("lab".into()),
+            scope: EndpointScope::dut("dut-a"),
             agent_name: "Fixture".into(),
             token: token.into(),
             enabled: true,
-            grants: Vec::new(),
+            action_filter: None,
         });
         save_settings_atomic(dir.path(), &settings).unwrap();
         export_settings_atomic(dir.path(), &settings).unwrap();
@@ -772,6 +775,7 @@ mod tests {
         let media_dut = crate::model::DutConfig {
             id: "dut-media".into(),
             name: "媒体样机".into(),
+            domain_id: None,
             serial: crate::model::SerialConfig {
                 host: "local".into(),
                 port: "COM3".into(),
@@ -819,6 +823,7 @@ mod tests {
         let plain_dut = crate::model::DutConfig {
             id: "dut-plain".into(),
             name: "普通样机".into(),
+            domain_id: None,
             serial: crate::model::SerialConfig {
                 host: "local".into(),
                 port: "COM4".into(),
@@ -850,6 +855,9 @@ mod tests {
             alerts_by_dut: std::collections::BTreeMap::new(),
             disabled_mcp_duts: std::collections::BTreeSet::new(),
             mcp_loopback_only_duts: std::collections::BTreeSet::new(),
+            domains: Vec::new(),
+            disabled_mcp_domains: std::collections::BTreeSet::new(),
+            mcp_loopback_only_domains: std::collections::BTreeSet::new(),
             duts: vec![media_dut.clone(), plain_dut],
         };
         save_duts_atomic(&dir, &duts).unwrap();
@@ -1032,45 +1040,38 @@ mod tests {
     // Agent path and hashing helpers
 
     #[test]
-    fn agent_dut_key_rejects_blank_and_is_path_safe() {
-        assert_eq!(agent_dut_key(""), None);
-        assert_eq!(agent_dut_key("   \t\r\n"), None);
-        // Encoding is stable and one-to-one, including non-ASCII and path characters.
-        let key = agent_dut_key("dut-a").unwrap();
-        assert_eq!(key, agent_dut_key("dut-a").unwrap());
-        assert_ne!(key, agent_dut_key("dut-b").unwrap());
-        for raw in ["../x", "C:/Windows", "CON", "样机 A", "dut:a"] {
-            let key = agent_dut_key(raw).unwrap();
+    fn agent_domain_key_rejects_blank_and_is_path_safe() {
+        assert_eq!(agent_domain_key(""), None);
+        assert_eq!(agent_domain_key("   \t\r\n"), None);
+        let key = agent_domain_key("dom-a").unwrap();
+        assert_eq!(key, agent_domain_key("dom-a").unwrap());
+        assert_ne!(key, agent_domain_key("dom-b").unwrap());
+        for raw in ["../x", "C:/Windows", "CON", "lab A", "dom:a"] {
+            let key = agent_domain_key(raw).unwrap();
             assert!(
                 key.bytes()
                     .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
-                "{raw} → {key}"
+                "{raw} -> {key}"
             );
         }
-        // The key is derived from the ID after trimming outer whitespace.
-        assert_eq!(agent_dut_key("  dut-a  "), agent_dut_key("dut-a"));
+        assert_eq!(agent_domain_key("  dom-a  "), agent_domain_key("dom-a"));
     }
 
     #[test]
-    fn agent_dut_dir_is_created_beneath_work_dir_and_rejects_unsafe_names() {
-        let root = temp_dir("agent-dut-dir");
-        let dir = agent_dut_dir(&root, "dut-a").unwrap();
+    fn agent_domain_dir_is_created_beneath_work_dir_and_rejects_unsafe_names() {
+        let root = temp_dir("agent-domain-dir");
+        let dir = agent_domain_dir(&root, "dom-a").unwrap();
         assert!(dir.is_dir(), "directory should exist: {}", dir.display());
         assert!(dir.starts_with(&root));
         assert_eq!(
             dir,
-            agent_dut_dir(&root, "dut-a").unwrap(),
+            agent_domain_dir(&root, "dom-a").unwrap(),
             "repeated calls must be idempotent"
         );
-        assert!(
-            agent_dut_dir(&root, "").is_err(),
-            "empty DUT id must be rejected"
-        );
-        assert!(agent_dut_dir(&root, "  ").is_err());
-        // Reject traversal in path components.
+        assert!(agent_domain_dir(&root, "").is_err());
+        assert!(agent_domain_dir(&root, "  ").is_err());
         assert!(ensure_agent_dir(&root, &[".."]).is_err());
         assert!(ensure_agent_dir(&root, &["C:", "x"]).is_err());
-        // An ordinary file cannot be reused as a directory.
         let blocked = root.join("blocked");
         std::fs::write(&blocked, b"not a dir").unwrap();
         assert!(ensure_agent_dir(&root, &["blocked"]).is_err());

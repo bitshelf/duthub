@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use duthub_core::LeaseHolder;
 use duthub_core::agent_access::{
-    AgentAccessRuntime, AgentAccessSettings, AgentCredential, DutAction, DutGrant,
+    AgentAccessRuntime, AgentAccessSettings, AgentCredential, DutAction, EndpointScope,
 };
 use duthub_core::audit::AuditSink;
 use duthub_core::lease::{ControlLeaseManager, WriteIdentity};
@@ -22,7 +22,7 @@ use duthub_mcp::state::{
     HidResultDto, LeaseGrantDto, LogReadResult, McpState, OpenOcdResultDto, ProcessResultDto,
     SerialBindInfo,
 };
-use duthub_mcp::transport::http_router_on_dut_with_notifier;
+use duthub_mcp::transport::http_router_for_scope;
 use rmcp::model::{CallToolRequestParams, CallToolResponse, ClientConfig};
 use rmcp::service::{RunningService, serve_client};
 use rmcp::transport::streamable_http_client::{
@@ -59,6 +59,8 @@ impl McpState for NodeMockState {
         vec![DutSummary {
             dut_id: "board-a".into(),
             name: "Board A".into(),
+            domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+            domain_path: "/".into(),
             source: "device".into(),
             port: "COM3".into(),
             baud: 115_200,
@@ -69,6 +71,8 @@ impl McpState for NodeMockState {
         (dut_id == "board-a").then(|| DutInfo {
             dut_id: "board-a".into(),
             name: "Board A".into(),
+            domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+            domain_path: "/".into(),
             source: "device".into(),
             serial: SerialBindInfo::default(),
             adb_serial: None,
@@ -306,10 +310,8 @@ fn cred_with(id: &str, token: &str, actions: Vec<DutAction>) -> AgentCredential 
         agent_name: format!("agent-{id}"),
         token: token.into(),
         enabled: true,
-        grants: vec![DutGrant {
-            dut_id: "board-a".into(),
-            actions,
-        }],
+        scope: EndpointScope::root_domain(),
+        action_filter: Some(actions),
     }
 }
 
@@ -364,8 +366,10 @@ async fn call_tool(
 
 #[tokio::test]
 async fn plan_tool_surface_stays_at_expected_count() {
-    assert_eq!(PLAN_TOOL_NAMES.len(), 14);
+    assert_eq!(PLAN_TOOL_NAMES.len(), 16);
     assert!(PLAN_TOOL_NAMES.contains(&"list_com_ports"));
+    assert!(PLAN_TOOL_NAMES.contains(&"domain_list"));
+    assert!(PLAN_TOOL_NAMES.contains(&"domain_files"));
 }
 
 #[tokio::test]
@@ -393,11 +397,11 @@ async fn dut_node_enforces_union_of_recipe_grants_and_probe_hid_grants() {
     );
 
     let state = Arc::new(NodeMockState::new(vec![RecipeStep::PowerCycle], leases));
-    let router = http_router_on_dut_with_notifier(
+    let router = http_router_for_scope(
         state.clone(),
         Some(access),
         None,
-        None,
+        EndpointScope::root_domain(),
         Some(Arc::new(NoopNotifier)),
     );
 

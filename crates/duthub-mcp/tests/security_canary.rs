@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use duthub_core::agent_access::{
-    AgentAccessSettings, AgentCredential, AgentListener, DutAction, DutGrant, generate_token,
+    AgentAccessSettings, AgentCredential, AgentListener, DutAction, EndpointScope, generate_token,
 };
 use duthub_core::audit::{AuditOutcome, AuditSink};
 use duthub_core::lease::ControlLeaseManager;
@@ -55,16 +55,8 @@ fn general_credential(token: &str) -> AgentCredential {
         agent_name: "general-agent".into(),
         token: token.into(),
         enabled: true,
-        grants: vec![
-            DutGrant {
-                dut_id: "dut-a".into(),
-                actions: vec![DutAction::Read],
-            },
-            DutGrant {
-                dut_id: "dut-b".into(),
-                actions: vec![DutAction::Read],
-            },
-        ],
+        scope: EndpointScope::root_domain(),
+        action_filter: Some(vec![DutAction::Read]),
     }
 }
 
@@ -73,7 +65,7 @@ fn session_registration(token: &str) -> (AgentListener, AgentCredential) {
         AgentListener {
             id: "session-a".into(),
             port: 0,
-            dut_id: Some("dut-a".into()),
+            scope: EndpointScope::dut("dut-a"),
         },
         AgentCredential {
             id: "cred-session".into(),
@@ -81,10 +73,8 @@ fn session_registration(token: &str) -> (AgentListener, AgentCredential) {
             agent_name: "session-agent".into(),
             token: token.into(),
             enabled: true,
-            grants: vec![DutGrant {
-                dut_id: "dut-a".into(),
-                actions: vec![DutAction::Read],
-            }],
+            scope: EndpointScope::dut("dut-a"),
+            action_filter: Some(vec![DutAction::Read]),
         },
     )
 }
@@ -141,11 +131,12 @@ fn spawn(
     listener_id: Option<&str>,
     listener_dut: Option<&str>,
 ) -> ListenerHandle {
+    let scope = listener_dut.map_or_else(EndpointScope::root_domain, EndpointScope::dut);
     spawn_http_listener_loopback(
         state,
         Some(Arc::new(access)),
         listener_id.map(Arc::from),
-        listener_dut.map(Arc::from),
+        scope,
     )
     .expect("spawn loopback listener")
 }

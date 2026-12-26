@@ -18,7 +18,7 @@
 - **IPC Framing**: `IPC_PROTO_VERSION = 1`, `MAX_FRAME_BYTES = 8 * 1024 * 1024` (**8 MiB**) `[crates/duthub-proto/src/lib.rs:19-22]`.
   - Note: Legacy `docs/API_CONTRACT.md` incorrectly stated 1 MiB; source code and codec tests enforce 8 MiB.
 - **DTO Redaction**: `ClientFrame::Hello` and `ExportedClientConfigDto` serialize their plaintext token where required (`mcp.export_config` returns plaintext because `config.get` redacts `agentAccess.agents[].token`), while their hand-written `Debug` implementations emit `[REDACTED]` `[crates/duthub-proto/src/lib.rs:375-391,656-672]`.
-- **Virtual Workspace Root**: `workspace_list`, `workspace_read_text`, `duthub://workspace/{path}`, and `GET /workspace/files/{*path}` expose `workDir` strictly as virtual `/` via `WorkspaceRootPolicy` (`AllowSharedRoot` on global listeners vs. `DutOwnedOnly` on DUT-dedicated listeners) `[crates/duthub-core/src/workspace_fs.rs:28-35]`.
+- **Virtual Workspace Root**: `workspace_list`, `workspace_read_text`, `duthub://workspace/{path}`, and `GET /workspace/files/{*path}` expose `workDir` strictly as virtual `/` via `WorkspaceRootPolicy` (`RootDomain`, `DomainScoped`, `DutScoped`) filtering both DUT folders and `/domains/*` by owner markers `[crates/duthub-core/src/workspace_fs.rs]`.
 - **Lease Status DTO (`temporary`)**: `LeaseStatusDto`, `LeaseStatus`, `LeaseView`, and `ControlStatusDto` carry a `temporary: bool` flag (`#[serde(default, skip_serializing_if = "std::ops::Not::not")]`, serialized camelCase) distinguishing short-lived transient GUI hardware control mutual-exclusion leases (released immediately by an RAII guard when the action finishes) from persistent GUI leases or Manual Control.
 
 ## User / Caller Scenarios & Testing
@@ -61,7 +61,7 @@
 - **FR-002**: `duthub-mcp` MUST enforce Plan-mode tool allowlists identically for discovery and dispatch (`plan_tool_allowed`) `[crates/duthub-mcp/src/transport.rs:99,120]`.
 - **FR-003**: `media_streams` MUST support `notifyOnBlocked` and return localized block notices like `serial_exec` and `adb_exec`.
 - **FR-004**: `notify_user` MUST report `uiConnected: bool` and include a `hint` when queued without connected UI clients or throttled (`dedup`, `rate`, `capacity`).
-- **FR-005**: HTTP binary routes (`/dut/{dutId}/image/{filename}`, `/dut/{dutId}/transfer`, `/dut/{dutId}/logs/export`, `/workspace/files/{*path}`) MUST share the MCP listener with mandatory Bearer, `Host`/`Origin`, and DUT-scope checks `[crates/duthub-mcp/src/http_transfer.rs:1-14]`.
+- **FR-005**: HTTP binary routes (`/dut/{dutId}/image/{filename}`, `/dut/{dutId}/transfer`, `/dut/{dutId}/logs/export`, `/domain/{domainId}/image/{filename}`, `/domain/{domainId}/transfer`, `/workspace/files/{*path}`) MUST share the MCP listener with mandatory Bearer, `Host`/`Origin`, and scope checks `[crates/duthub-mcp/src/http_transfer.rs]`, `[crates/duthub-mcp/src/domain_transfer.rs]`.
 
 ## Error & Failure Semantics
 

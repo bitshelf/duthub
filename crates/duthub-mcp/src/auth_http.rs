@@ -55,9 +55,9 @@ impl std::fmt::Debug for AccessContext {
     }
 }
 
-fn normalized_upload_key(dut_id: &str, filename: &str) -> (String, String) {
+fn normalized_upload_key(scope: &str, id: &str, filename: &str) -> (String, String) {
     let base = filename.trim().rsplit(['/', '\\']).next().unwrap_or("");
-    (dut_id.to_owned(), base.to_ascii_lowercase())
+    (format!("{scope}:{id}"), base.to_ascii_lowercase())
 }
 
 impl AccessContext {
@@ -74,23 +74,40 @@ impl AccessContext {
         }
     }
 
-    /// Reserve an active upload slot for `(dut_id, filename)` (case-insensitive basename).
-    /// Returns `false` if another upload for the exact same DUT and filename is already active.
+    /// Reserve an active upload slot for a DUT image `(dut_id, filename)`.
     pub(crate) fn try_begin_upload(&self, dut_id: &str, filename: &str) -> bool {
         let mut guard = duthub_core::util::lock_unpoisoned(&self.active_uploads);
-        guard.insert(normalized_upload_key(dut_id, filename))
+        guard.insert(normalized_upload_key("dut", dut_id, filename))
     }
 
-    /// Release an active upload slot for `(dut_id, filename)`.
+    /// Release an active upload slot for a DUT image `(dut_id, filename)`.
     pub(crate) fn end_upload(&self, dut_id: &str, filename: &str) {
         let mut guard = duthub_core::util::lock_unpoisoned(&self.active_uploads);
-        guard.remove(&normalized_upload_key(dut_id, filename));
+        guard.remove(&normalized_upload_key("dut", dut_id, filename));
     }
 
-    /// Check whether an upload for `(dut_id, filename)` is currently in progress.
+    /// Check whether a DUT image upload for `(dut_id, filename)` is currently in progress.
     pub(crate) fn is_upload_active(&self, dut_id: &str, filename: &str) -> bool {
         let guard = duthub_core::util::lock_unpoisoned(&self.active_uploads);
-        guard.contains(&normalized_upload_key(dut_id, filename))
+        guard.contains(&normalized_upload_key("dut", dut_id, filename))
+    }
+
+    /// Reserve an active upload slot for a shared domain image `(domain_id, filename)`.
+    pub(crate) fn try_begin_domain_upload(&self, domain_id: &str, filename: &str) -> bool {
+        let mut guard = duthub_core::util::lock_unpoisoned(&self.active_uploads);
+        guard.insert(normalized_upload_key("domain", domain_id, filename))
+    }
+
+    /// Release an active upload slot for a shared domain image `(domain_id, filename)`.
+    pub(crate) fn end_domain_upload(&self, domain_id: &str, filename: &str) {
+        let mut guard = duthub_core::util::lock_unpoisoned(&self.active_uploads);
+        guard.remove(&normalized_upload_key("domain", domain_id, filename));
+    }
+
+    /// Check whether a shared domain image upload for `(domain_id, filename)` is currently in progress.
+    pub(crate) fn is_domain_upload_active(&self, domain_id: &str, filename: &str) -> bool {
+        let guard = duthub_core::util::lock_unpoisoned(&self.active_uploads);
+        guard.contains(&normalized_upload_key("domain", domain_id, filename))
     }
 }
 
@@ -570,7 +587,7 @@ pub fn unauthorized_error(dut_id: &str, action: &str) -> rmcp::ErrorData {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use duthub_core::agent_access::{AgentAccessSettings, DutAction, DutGrant};
+    use duthub_core::agent_access::{AgentAccessSettings, DutAction, EndpointScope};
     use std::time::Duration;
 
     fn ctx(enabled: bool, token: &str) -> AccessContext {
@@ -580,13 +597,11 @@ mod tests {
                 agents: vec![duthub_core::AgentCredential {
                     listener_id: None,
                     id: "cred-a".into(),
+                    scope: EndpointScope::root_domain(),
                     agent_name: "bot".into(),
                     token: token.into(),
                     enabled: true,
-                    grants: vec![DutGrant {
-                        dut_id: "dut-1".into(),
-                        actions: vec![DutAction::Read, DutAction::SerialWrite],
-                    }],
+                    action_filter: Some(vec![DutAction::Read, DutAction::SerialWrite]),
                 }],
                 ..Default::default()
             }),

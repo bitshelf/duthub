@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use duthub_core::agent_access::{
-    AgentAccessSettings, AgentCredential, AgentListener, DutAction, DutGrant, generate_token,
+    AgentAccessSettings, AgentCredential, AgentListener, DutAction, EndpointScope, generate_token,
 };
 use duthub_core::audit::AuditSink;
 use duthub_core::lease::ControlLeaseManager;
@@ -22,7 +22,7 @@ fn session_access(listener_id: &str, credential_id: &str, token: &str) -> Access
         AgentListener {
             id: listener_id.into(),
             port: 0,
-            dut_id: Some("dut-a".into()),
+            scope: EndpointScope::dut("dut-a"),
         },
         AgentCredential {
             id: credential_id.into(),
@@ -30,10 +30,8 @@ fn session_access(listener_id: &str, credential_id: &str, token: &str) -> Access
             agent_name: format!("agent-{credential_id}"),
             token: token.into(),
             enabled: true,
-            grants: vec![DutGrant {
-                dut_id: "dut-a".into(),
-                actions: vec![DutAction::Read],
-            }],
+            scope: EndpointScope::dut("dut-a"),
+            action_filter: Some(vec![DutAction::Read]),
         },
     )
     .unwrap();
@@ -49,7 +47,7 @@ fn spawn(access: AccessContext, listener_id: &str) -> ListenerHandle {
         Arc::new(SnapshotState::empty()),
         Some(Arc::new(access)),
         Some(Arc::from(listener_id)),
-        Some(Arc::from("dut-a")),
+        EndpointScope::dut("dut-a"),
     )
     .expect("spawn loopback listener")
 }

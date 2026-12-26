@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use duthub_agent::host::{BindingSource, SessionStatus};
 use duthub_core::agent_access::{
-    AgentAccessSettings, AgentCredential, AgentListener, DutAction, DutGrant,
+    AgentAccessSettings, AgentCredential, AgentListener, DutAction, EndpointScope,
 };
 use duthub_core::agent_config::{AgentDefinition, AgentKind};
 use duthub_core::backend::ChannelTestReport;
@@ -191,6 +191,7 @@ fn lan_access_requires_auth_and_enforces_bearer() {
         true,
         &[],
         &std::collections::BTreeSet::new(),
+        &std::collections::BTreeSet::new(),
     );
     let bound = handles.main.as_ref().expect("main listener started");
     assert_eq!(bound.endpoint.ip(), Ipv4Addr::LOCALHOST);
@@ -209,10 +210,8 @@ fn lan_access_requires_auth_and_enforces_bearer() {
                 agent_name: "lan-client".into(),
                 token: valid_token.clone(),
                 enabled: true,
-                grants: vec![DutGrant {
-                    dut_id: "dut-1".into(),
-                    actions: vec![DutAction::Read],
-                }],
+                scope: EndpointScope::root_domain(),
+                action_filter: Some(vec![DutAction::Read]),
             }],
             ..Default::default()
         }),
@@ -227,6 +226,7 @@ fn lan_access_requires_auth_and_enforces_bearer() {
         0,
         true,
         &[],
+        &std::collections::BTreeSet::new(),
         &std::collections::BTreeSet::new(),
     );
     let lan_bound = lan_handles.main.as_ref().expect("LAN listener started");
@@ -295,12 +295,12 @@ fn combined_reserved_ports_deduplicates_mcp_and_a2a_ports() {
         AgentListener {
             id: "l-1".into(),
             port: 17812,
-            dut_id: None,
+            scope: EndpointScope::root_domain(),
         },
         AgentListener {
             id: "l-dup".into(),
             port: 17811,
-            dut_id: None,
+            scope: EndpointScope::root_domain(),
         },
     ];
 

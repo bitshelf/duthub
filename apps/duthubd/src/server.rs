@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use duthub_core::agent_access::AgentCredential;
+use duthub_core::agent_access::EndpointScope;
 use duthub_core::agent_config::{AgentBindingsFile, AgentsFile};
 use duthub_core::alerts::AlertSource;
+use duthub_core::domain::{DomainTopology, DutDomain, ISOLATED_DOMAIN_ID, ROOT_DOMAIN_ID};
 use duthub_core::lease::WriteIdentity;
 use duthub_core::model::{AlertSettings, DutConfig, DutsFile, SettingsFile};
 use duthub_core::node::NodeRecipe;
@@ -18,12 +19,12 @@ use duthub_headless::{
 };
 use duthub_ipc::FrameStream;
 use duthub_proto::dto::{
-    AgentSessionSummaryDto, BaudSwitchOutcomeDto, DaemonStatusDto, ExportedClientConfigDto,
-    HeartbeatStatusDto, HostRuntimeInfoDto, LeaseStatusDto, McpListenerStatusDto, McpStatusDto,
-    MediaDeviceChoicesDto, MediaFrameDto, MediaStreamStatusDto, PortInfoDto, ProcessResultDto,
-    SandboxStatusDto, SerialChunkDto, SessionSummaryDto, ToolStatusDto, TranscriptEntryDto,
-    UsbDeviceDto, VideoModesDto, a2a_client_config, mcp_client_config, mcp_client_url,
-    mcp_server_name,
+    AgentSessionSummaryDto, BaudSwitchOutcomeDto, DaemonStatusDto, DomainDetailDto, DomainImageDto,
+    DomainMcpStatusDto, ExportedClientConfigDto, HeartbeatStatusDto, HostRuntimeInfoDto,
+    LeaseStatusDto, McpListenerStatusDto, McpStatusDto, MediaDeviceChoicesDto, MediaFrameDto,
+    MediaStreamStatusDto, PortInfoDto, ProcessResultDto, SandboxStatusDto, SerialChunkDto,
+    SessionSummaryDto, ToolStatusDto, TranscriptEntryDto, UsbDeviceDto, VideoModesDto,
+    a2a_client_config, mcp_client_config, mcp_client_url, mcp_server_name,
 };
 use duthub_proto::{
     ClientFrame, ErrorCode, IPC_PROTO_VERSION, IpcError, Method, ServerEvent, ServerFrame,
@@ -326,11 +327,11 @@ fn map_daemon_event(event: DaemonEvent) -> ServerEvent {
             ServerEvent::AlertResolved { dut_id, source }
         }
         DaemonEvent::Agent {
-            dut_id,
+            domain_id,
             status,
             detail,
         } => ServerEvent::Agent {
-            dut_id,
+            domain_id,
             status,
             detail,
         },
@@ -355,8 +356,8 @@ fn map_daemon_event(event: DaemonEvent) -> ServerEvent {
         DaemonEvent::UsbShellScreen { dut_id, screen } => {
             ServerEvent::UsbShellScreen { dut_id, screen }
         }
-        DaemonEvent::AgentTranscript { dut_id, entries } => ServerEvent::AgentTranscript {
-            dut_id,
+        DaemonEvent::AgentTranscript { domain_id, entries } => ServerEvent::AgentTranscript {
+            domain_id,
             entries: entries
                 .into_iter()
                 .map(|e| TranscriptEntryDto {
@@ -409,6 +410,44 @@ fn req_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, IpcError> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| IpcError::invalid_params(format!("missing required string param '{key}'")))
+}
+
+fn opt_str<'a>(params: &'a Value, key: &str) -> Result<Option<&'a str>, IpcError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(IpcError::invalid_params(format!(
+            "param '{key}' must be a string or null"
+        ))),
+    }
+}
+
+fn opt_u64(params: &Value, key: &str) -> Result<Option<u64>, IpcError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+            IpcError::invalid_params(format!("param '{key}' must be a u64 or null"))
+        }),
+    }
+}
+
+fn opt_bool(params: &Value, key: &str) -> Result<Option<bool>, IpcError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(IpcError::invalid_params(format!(
+            "param '{key}' must be a boolean or null"
+        ))),
+    }
+}
+
+fn opt_port(params: &Value, key: &str) -> Result<Option<u16>, IpcError> {
+    let Some(raw) = opt_u64(params, key)? else {
+        return Ok(None);
+    };
+    u16::try_from(raw)
+        .map(Some)
+        .map_err(|_| IpcError::invalid_params(format!("invalid port for '{key}'")))
 }
 
 fn parse_session_write_bytes(array: &[Value]) -> Result<Vec<u8>, IpcError> {
@@ -1407,17 +1446,18 @@ async fn dispatch_request(
         }
         Method::AgentSessionList => {
             let duts = core.config().duts();
+            let topology = DomainTopology::from_duts(&duts);
             let mgr = lock_unpoisoned(core.agents());
-            let items: Vec<AgentSessionSummaryDto> = duts
-                .duts
+            let items: Vec<AgentSessionSummaryDto> = topology
+                .all_domain_ids()
                 .iter()
-                .filter_map(|dut| {
-                    let view = mgr.view(&dut.id)?;
+                .filter_map(|domain_id| {
+                    let view = mgr.view(domain_id)?;
                     Some(AgentSessionSummaryDto {
-                        dut_id: dut.id.clone(),
+                        domain_id: domain_id.clone(),
                         status: format!("{:?}", view.status()),
                         transcript_len: view.transcript_snapshot().len(),
-                        agent_id: mgr.launch(&dut.id).map(|l| l.agent_id),
+                        agent_id: mgr.launch(domain_id).map(|l| l.agent_id),
                         session_id: view.session_id(),
                     })
                 })
@@ -1425,33 +1465,33 @@ async fn dispatch_request(
             Ok(json!({ "sessions": items }))
         }
         Method::AgentSessionStart => {
-            let dut_id = req_str(&params, "dutId")?;
-            core.start_agent_session(dut_id)
+            let domain_id = req_str(&params, "domainId")?;
+            core.start_agent_session(domain_id)
                 .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
-            Ok(json!({ "ok": true, "dutId": dut_id }))
+            Ok(json!({ "ok": true, "domainId": domain_id }))
         }
         Method::AgentSessionStop => {
-            let dut_id = req_str(&params, "dutId")?;
-            lock_unpoisoned(core.agents()).stop(dut_id);
+            let domain_id = req_str(&params, "domainId")?;
+            lock_unpoisoned(core.agents()).stop(domain_id);
             Ok(json!({ "ok": true }))
         }
         Method::AgentCancel => {
-            let dut_id = req_str(&params, "dutId")?;
-            core.agent_cancel(dut_id);
+            let domain_id = req_str(&params, "domainId")?;
+            core.agent_cancel(domain_id);
             Ok(json!({ "ok": true }))
         }
         Method::AgentPrompt => {
-            let dut_id = req_str(&params, "dutId")?;
+            let domain_id = req_str(&params, "domainId")?;
             let text = req_str(&params, "text")?;
             lock_unpoisoned(core.agents())
-                .prompt(dut_id, text)
+                .prompt(domain_id, text)
                 .map_err(|err| IpcError::new(ErrorCode::Busy, err.to_string()))?;
             Ok(json!({ "ok": true }))
         }
         Method::AgentTranscript => {
-            let dut_id = req_str(&params, "dutId")?;
+            let domain_id = req_str(&params, "domainId")?;
             let mgr = lock_unpoisoned(core.agents());
-            let entries: Vec<TranscriptEntryDto> = mgr.view(dut_id).map_or_default(|v| {
+            let entries: Vec<TranscriptEntryDto> = mgr.view(domain_id).map_or_default(|v| {
                 v.transcript_snapshot()
                     .into_iter()
                     .map(|e| TranscriptEntryDto {
@@ -1461,7 +1501,7 @@ async fn dispatch_request(
                     })
                     .collect()
             });
-            Ok(json!({ "dutId": dut_id, "entries": entries }))
+            Ok(json!({ "domainId": domain_id, "entries": entries }))
         }
         Method::AgentProbe => {
             let program = req_str(&params, "program")?.to_owned();
@@ -1526,6 +1566,187 @@ async fn dispatch_request(
                 .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
             Ok(json!({ "ok": true }))
         }
+        Method::DomainList => {
+            let core_clone = core.clone();
+            let domains: Vec<DomainDetailDto> = tokio::task::spawn_blocking(move || {
+                core_clone
+                    .list_domains()
+                    .into_iter()
+                    .map(|d| DomainDetailDto {
+                        id: d.id,
+                        name: d.name,
+                        parent_id: d.parent_id,
+                        path: d.path,
+                        depth: d.depth,
+                        description: d.description,
+                        is_root: d.is_root,
+                        is_isolated: d.is_isolated,
+                        allowed_actions: d.allowed_actions,
+                        effective_actions: d.effective_actions,
+                        direct_dut_ids: d.direct_dut_ids,
+                        effective_dut_ids: d.effective_dut_ids,
+                        child_domain_ids: d.child_domain_ids,
+                        mcp: DomainMcpStatusDto {
+                            enabled: d.mcp.enabled,
+                            loopback_only: d.mcp.loopback_only,
+                            port: d.mcp.port,
+                            credential_id: d.mcp.credential_id,
+                            listener_id: d.mcp.listener_id,
+                            running: d.mcp.running,
+                            url: d.mcp.url,
+                            error: d.mcp.error,
+                        },
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?;
+            Ok(json!({ "domains": domains }))
+        }
+        Method::DomainUpsert => {
+            let domain: DutDomain = serde_json::from_value(
+                params
+                    .get("domain")
+                    .cloned()
+                    .ok_or_else(|| IpcError::invalid_params("missing 'domain'"))?,
+            )
+            .map_err(|e| IpcError::invalid_params(format!("invalid domain: {e}")))?;
+            let base_rev = opt_u64(&params, "baseRevision")?;
+            let core_clone = core.clone();
+            let (revisions, saved) =
+                tokio::task::spawn_blocking(move || core_clone.upsert_domain(domain, base_rev))
+                    .await
+                    .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+                    .map_err(map_config_err)?;
+            Ok(json!({ "revisions": revisions, "domain": saved }))
+        }
+        Method::DomainDelete => {
+            let domain_id = req_str(&params, "domainId")?.to_owned();
+            let base_rev = opt_u64(&params, "baseRevision")?;
+            let core_clone = core.clone();
+            let (revisions, report) =
+                tokio::task::spawn_blocking(move || core_clone.delete_domain(&domain_id, base_rev))
+                    .await
+                    .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+                    .map_err(map_config_err)?;
+            Ok(json!({
+                "revisions": revisions,
+                "domainId": report.domain_id,
+                "reparentedTo": report.reparented_to,
+                "reparentedDomains": report.reparented_domains,
+                "reparentedDuts": report.reparented_duts,
+            }))
+        }
+        Method::DomainMove => {
+            let domain_id = req_str(&params, "domainId")?.to_owned();
+            let new_parent_id = opt_str(&params, "parentId")?.map(str::to_owned);
+            let base_rev = opt_u64(&params, "baseRevision")?;
+            let core_clone = core.clone();
+            let revisions = tokio::task::spawn_blocking(move || {
+                core_clone.move_domain(&domain_id, new_parent_id.as_deref(), base_rev)
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+            .map_err(map_config_err)?;
+            Ok(json!({ "revisions": revisions }))
+        }
+        Method::DomainAssignDut => {
+            let dut_id = req_str(&params, "dutId")?.to_owned();
+            let domain_id = opt_str(&params, "domainId")?.map(str::to_owned);
+            let base_rev = opt_u64(&params, "baseRevision")?;
+            let core_clone = core.clone();
+            let revisions = tokio::task::spawn_blocking(move || {
+                core_clone.assign_dut_domain(&dut_id, domain_id.as_deref(), base_rev)
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+            .map_err(map_config_err)?;
+            Ok(json!({ "revisions": revisions }))
+        }
+        Method::DomainSetMcp => {
+            let domain_id = req_str(&params, "domainId")?.to_owned();
+            let enabled = opt_bool(&params, "enabled")?;
+            let loopback_only = opt_bool(&params, "loopbackOnly")?;
+            let port = opt_port(&params, "port")?;
+            let base_rev = opt_u64(&params, "baseRevision")?;
+            let core_clone = core.clone();
+            let revisions = tokio::task::spawn_blocking(move || {
+                core_clone.set_domain_mcp(&domain_id, enabled, loopback_only, port, base_rev)
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+            .map_err(map_config_err)?;
+            Ok(json!({ "revisions": revisions }))
+        }
+        Method::DomainImagesList => {
+            let domain_id = req_str(&params, "domainId")?.to_owned();
+            let include_inherited = opt_bool(&params, "includeInherited")?.unwrap_or(true);
+            let core_clone = core.clone();
+            let images: Vec<DomainImageDto> = tokio::task::spawn_blocking(move || {
+                core_clone.list_domain_images(&domain_id, include_inherited)
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+            .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?
+            .into_iter()
+            .map(|img| DomainImageDto {
+                id: img.id,
+                filename: img.filename,
+                domain_id: img.domain_id,
+                domain_name: img.domain_name,
+                bytes: img.bytes,
+                mtime_unix_ms: img.mtime_unix_ms,
+                sha256: img.sha256,
+                inherited: img.inherited,
+            })
+            .collect();
+            Ok(json!({ "images": images }))
+        }
+        Method::DomainImageImport => {
+            let domain_id = req_str(&params, "domainId")?.to_owned();
+            let src_path = std::path::PathBuf::from(req_str(&params, "sourcePath")?);
+            let filename = opt_str(&params, "filename")?.map(str::to_owned);
+            let core_clone = core.clone();
+            let img = tokio::task::spawn_blocking(move || {
+                core_clone.import_domain_image(&domain_id, &src_path, filename.as_deref())
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+            .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            let dto = DomainImageDto {
+                id: img.id,
+                filename: img.filename,
+                domain_id: img.domain_id,
+                domain_name: img.domain_name,
+                bytes: img.bytes,
+                mtime_unix_ms: img.mtime_unix_ms,
+                sha256: img.sha256,
+                inherited: img.inherited,
+            };
+            serde_json::to_value(dto).map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
+        }
+        Method::DomainImageDelete => {
+            let domain_id = req_str(&params, "domainId")?.to_owned();
+            let filename = req_str(&params, "filename")?.to_owned();
+            let core_clone = core.clone();
+            tokio::task::spawn_blocking(move || {
+                core_clone.delete_domain_image(&domain_id, &filename)
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+            .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            Ok(json!({ "ok": true }))
+        }
+        Method::DomainTakeoverDir => {
+            let domain_id = req_str(&params, "domainId")?.to_owned();
+            let core_clone = core.clone();
+            let taken =
+                tokio::task::spawn_blocking(move || core_clone.takeover_domain_dir(&domain_id))
+                    .await
+                    .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+                    .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            Ok(json!({ "ok": true, "takenOver": taken }))
+        }
         Method::McpStatus => {
             let settings = core.config().settings();
             let lan_active = settings.agent_access.lan_access && settings.agent_access.enabled;
@@ -1540,13 +1761,14 @@ async fn dispatch_request(
                 .listeners
                 .iter()
                 .map(|l| {
-                    let running = handles.listener_running(&l.id, l.dut_id.as_deref());
+                    let running = handles.listener_running(&l.id, &l.scope);
                     let error = (!running)
                         .then(|| handles.failure_for_port(l.port).map(str::to_owned))
                         .flatten();
                     McpListenerStatusDto {
                         listener_id: l.id.clone(),
-                        dut_id: l.dut_id.clone(),
+                        dut_id: l.scope.as_dut_id().map(str::to_owned),
+                        domain_id: l.scope.as_domain_id().map(str::to_owned),
                         port: l.port,
                         running,
                         error,
@@ -1566,20 +1788,10 @@ async fn dispatch_request(
                 .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
         }
         Method::McpExportSkill => {
-            let dut_id = params.get("dutId").and_then(Value::as_str);
-            let skill_markdown = core.mcp_export_skill(dut_id);
+            let dut_id = opt_str(&params, "dutId")?;
+            let domain_id = opt_str(&params, "domainId")?;
+            let skill_markdown = core.mcp_export_skill(dut_id, domain_id);
             Ok(json!({ "skillMarkdown": skill_markdown }))
-        }
-        Method::McpCredentialUpsert => {
-            let cred: AgentCredential = serde_json::from_value(
-                params
-                    .get("credential")
-                    .cloned()
-                    .ok_or_else(|| IpcError::invalid_params("missing 'credential'"))?,
-            )
-            .map_err(|e| IpcError::invalid_params(format!("invalid credential: {e}")))?;
-            let (revisions, token) = core.mcp_credential_upsert(cred).map_err(map_config_err)?;
-            Ok(json!({ "revisions": revisions, "token": token }))
         }
         Method::McpCredentialRotate => {
             let credential_id = req_str(&params, "credentialId")?;
@@ -1588,16 +1800,10 @@ async fn dispatch_request(
                 .map_err(map_config_err)?;
             Ok(json!({ "revisions": revisions, "token": token }))
         }
-        Method::McpCredentialDelete => {
-            let credential_id = req_str(&params, "credentialId")?;
-            let revisions = core
-                .mcp_credential_delete(credential_id)
-                .map_err(map_config_err)?;
-            Ok(json!({ "revisions": revisions }))
-        }
         Method::McpExportConfig => {
-            let dut_id = params.get("dutId").and_then(Value::as_str);
-            let credential_id = params.get("credentialId").and_then(Value::as_str);
+            let dut_id = opt_str(&params, "dutId")?;
+            let domain_id = opt_str(&params, "domainId")?;
+            let credential_id = opt_str(&params, "credentialId")?;
             if let Some(id) = dut_id {
                 let current = core.config().settings();
                 let needs_provision = match current.agent_access.listener_for_dut(id) {
@@ -1615,47 +1821,77 @@ async fn dispatch_request(
                     if !duts.disabled_mcp_duts.contains(id)
                         && duts.duts.iter().any(|dut| dut.id == id)
                     {
-                        let _ = core.ensure_dut_mcp_endpoints(&duts);
+                        let core_clone = core.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            core_clone.ensure_dut_mcp_endpoints(&duts)
+                        })
+                        .await
+                        .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?;
                     }
                 }
             } else if credential_id.is_none() {
+                let target_dom = domain_id.unwrap_or(ROOT_DOMAIN_ID);
+                if target_dom == ISOLATED_DOMAIN_ID {
+                    return Err(IpcError::new(
+                        ErrorCode::Conflict,
+                        "isolated domain does not expose an MCP endpoint",
+                    ));
+                }
+                let duts = core.config().duts();
+                if target_dom != ROOT_DOMAIN_ID {
+                    if !duts.domains.iter().any(|d| d.id == target_dom) {
+                        return Err(IpcError::not_found(format!(
+                            "domain not found: {target_dom}"
+                        )));
+                    }
+                    if duts.disabled_mcp_domains.contains(target_dom) {
+                        return Err(IpcError::new(
+                            ErrorCode::Conflict,
+                            format!("domain MCP endpoint is disabled: {target_dom}"),
+                        ));
+                    }
+                }
                 let current = core.config().settings();
-                let has_generic = current.agent_access.agents.iter().any(|cred| {
-                    current.agent_access.is_generic_credential(cred)
-                        && !cred.token.trim().is_empty()
-                });
-                if !has_generic {
-                    let _ = core.ensure_global_mcp_credential();
+                let needs_provision = if target_dom == ROOT_DOMAIN_ID {
+                    current
+                        .agent_access
+                        .credential_for_domain(ROOT_DOMAIN_ID)
+                        .is_none_or(|cred| cred.token.trim().is_empty())
+                } else {
+                    match current.agent_access.listener_for_domain(target_dom) {
+                        None => true,
+                        Some(listener) => {
+                            listener.port == 0
+                                || current
+                                    .agent_access
+                                    .credential_for_domain(target_dom)
+                                    .is_none_or(|cred| cred.token.trim().is_empty())
+                        }
+                    }
+                };
+                if needs_provision {
+                    let core_clone = core.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        core_clone.ensure_domain_mcp_endpoints(&duts)
+                    })
+                    .await
+                    .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?;
                 }
             }
             let settings = core.config().settings();
+            let duts = core.config().duts();
             let lan_active = settings.agent_access.lan_access && settings.agent_access.enabled;
-            let lan_ip = match dut_id {
-                // DUT-dedicated listeners follow the LAN master switch; a DUT
-                // can opt into loopback-only on top of the master switch.
-                Some(id) => (settings.agent_access.lan_access
-                    && !core.config().duts().mcp_loopback_only_duts.contains(id))
-                .then(detect_lan_ipv4)
-                .flatten(),
-                None => lan_active.then(detect_lan_ipv4).flatten(),
-            };
-            let (server_name, port, token) = if let Some(dut_id) = dut_id {
-                let listener = settings
-                    .agent_access
-                    .listeners
-                    .iter()
-                    .find(|l| l.dut_id.as_deref() == Some(dut_id));
+            let (server_name, port, token, lan_ip) = if let Some(dut_id) = dut_id {
+                let listener = settings.agent_access.listener_for_dut(dut_id);
                 let port = listener.map_or(settings.agent_access.http_port, |l| l.port);
                 let token = listener
-                    .and_then(|l| {
-                        settings
-                            .agent_access
-                            .agents
-                            .iter()
-                            .find(|c| c.listener_id.as_deref() == Some(l.id.as_str()))
-                    })
+                    .and_then(|l| settings.agent_access.credential_for_listener(&l.id))
                     .map_or_else(String::new, |c| c.token.clone());
-                (mcp_server_name(dut_id), port, token)
+                let lan_ip = (settings.agent_access.lan_access
+                    && !duts.mcp_loopback_only_duts.contains(dut_id))
+                .then(detect_lan_ipv4)
+                .flatten();
+                (mcp_server_name(dut_id), port, token, lan_ip)
             } else if let Some(cid) = credential_id {
                 let cred = settings
                     .agent_access
@@ -1677,37 +1913,89 @@ async fn dispatch_request(
                             .map(|l| l.port)
                     })
                     .unwrap_or(settings.agent_access.http_port);
-                ("duthub".to_owned(), port, cred.token.clone())
+                let (name, lan_ip) = match &cred.scope {
+                    EndpointScope::Dut { dut_id } => (
+                        mcp_server_name(dut_id),
+                        (settings.agent_access.lan_access
+                            && !duts.mcp_loopback_only_duts.contains(dut_id))
+                        .then(detect_lan_ipv4)
+                        .flatten(),
+                    ),
+                    EndpointScope::Domain { domain_id } if domain_id == ROOT_DOMAIN_ID => (
+                        "duthub".to_owned(),
+                        lan_active.then(detect_lan_ipv4).flatten(),
+                    ),
+                    EndpointScope::Domain { domain_id } => (
+                        mcp_server_name(&format!("domain-{domain_id}")),
+                        (settings.agent_access.lan_access
+                            && !duts.mcp_loopback_only_domains.contains(domain_id))
+                        .then(detect_lan_ipv4)
+                        .flatten(),
+                    ),
+                };
+                (name, port, cred.token.clone(), lan_ip)
             } else {
-                let cred = settings
-                    .agent_access
-                    .agents
-                    .iter()
-                    .find(|c| {
-                        settings.agent_access.is_generic_credential(c)
-                            && c.enabled
-                            && !c.token.trim().is_empty()
-                    })
-                    .or_else(|| {
-                        settings
-                            .agent_access
-                            .agents
-                            .iter()
-                            .find(|c| settings.agent_access.is_generic_credential(c))
-                    });
-                let port = cred
-                    .and_then(|c| c.listener_id.as_deref())
-                    .and_then(|id| {
-                        settings
-                            .agent_access
-                            .listeners
-                            .iter()
-                            .find(|l| l.id == id)
-                            .map(|l| l.port)
-                    })
-                    .unwrap_or(settings.agent_access.http_port);
-                let token = cred.map_or_else(String::new, |c| c.token.clone());
-                ("duthub".to_owned(), port, token)
+                let target_dom = domain_id.unwrap_or(ROOT_DOMAIN_ID);
+                if target_dom == ROOT_DOMAIN_ID {
+                    let cred = settings.agent_access.credential_for_domain(ROOT_DOMAIN_ID);
+                    let token = cred.map_or_else(String::new, |c| c.token.clone());
+                    let lan_ip = lan_active.then(detect_lan_ipv4).flatten();
+                    (
+                        "duthub".to_owned(),
+                        settings.agent_access.http_port,
+                        token,
+                        lan_ip,
+                    )
+                } else {
+                    if !duts.domains.iter().any(|d| d.id == target_dom) {
+                        return Err(IpcError::not_found(format!(
+                            "domain not found: {target_dom}"
+                        )));
+                    }
+                    if duts.disabled_mcp_domains.contains(target_dom) {
+                        return Err(IpcError::new(
+                            ErrorCode::Conflict,
+                            format!("domain MCP endpoint is disabled: {target_dom}"),
+                        ));
+                    }
+                    let listener = settings
+                        .agent_access
+                        .listener_for_domain(target_dom)
+                        .ok_or_else(|| {
+                            IpcError::new(
+                                ErrorCode::Conflict,
+                                format!("domain MCP listener is unavailable: {target_dom}"),
+                            )
+                        })?;
+                    let port = listener.port;
+                    if port == 0 {
+                        return Err(IpcError::new(
+                            ErrorCode::Conflict,
+                            format!("domain MCP port is not yet bound: {target_dom}"),
+                        ));
+                    }
+                    let token = settings
+                        .agent_access
+                        .credential_for_domain(target_dom)
+                        .map(|c| c.token.clone())
+                        .filter(|t| !t.trim().is_empty())
+                        .ok_or_else(|| {
+                            IpcError::new(
+                                ErrorCode::Conflict,
+                                format!("domain MCP credential is unavailable: {target_dom}"),
+                            )
+                        })?;
+                    let lan_ip = (settings.agent_access.lan_access
+                        && !duts.mcp_loopback_only_domains.contains(target_dom))
+                    .then(detect_lan_ipv4)
+                    .flatten();
+                    (
+                        mcp_server_name(&format!("domain-{target_dom}")),
+                        port,
+                        token,
+                        lan_ip,
+                    )
+                }
             };
             let url = mcp_client_url(port, lan_ip);
             let config_json = mcp_client_config(&server_name, &url, &token);
@@ -2205,7 +2493,6 @@ fn process_result_to_dto(res: duthub_core::backend::ProcessResult) -> ProcessRes
 #[cfg(test)]
 mod tests {
     use super::*;
-    use duthub_core::agent_access::AgentListener;
     use duthub_core::keys::MemorySecretStore;
     use duthub_headless::DaemonOptions;
     use duthub_proto::ErrorCode;
@@ -2273,43 +2560,32 @@ mod tests {
         assert!(default_dto.token.starts_with("dth-"));
         assert!(default_dto.config_json.contains(&default_dto.token));
 
-        // Add an extra non-DUT listener and a credential bound to that listener.
-        let mut next = ctx.core.config().settings();
-        next.agent_access.listeners.push(AgentListener {
-            id: "mcp-extra".to_owned(),
-            port: 19_876,
-            dut_id: None,
-        });
-        let base_rev = ctx.core.config().revisions().settings;
-        ctx.core
-            .commit_settings(next, Some(base_rev))
-            .expect("save extra listener");
-
-        let (_, custom_token) = ctx
+        // Create a custom domain and export its scoped config.
+        let (_, dom) = ctx
             .core
-            .mcp_credential_upsert(AgentCredential {
-                id: "cred-custom-global".to_owned(),
-                listener_id: Some("mcp-extra".to_owned()),
-                agent_name: "Custom Client".to_owned(),
-                token: String::new(),
-                enabled: true,
-                grants: Vec::new(),
-            })
-            .expect("upsert custom cred");
-
-        let custom_val = rt
+            .upsert_domain(
+                DutDomain {
+                    id: String::new(),
+                    name: "LabCustom".to_owned(),
+                    parent_id: None,
+                    description: String::new(),
+                    allowed_actions: None,
+                },
+                None,
+            )
+            .expect("create domain");
+        let dom_val = rt
             .block_on(dispatch_request(
                 &ctx,
                 1,
                 Method::McpExportConfig,
-                json!({ "credentialId": "cred-custom-global" }),
+                json!({ "domainId": dom.id }),
             ))
-            .expect("credential export");
-        let custom_dto: ExportedClientConfigDto =
-            serde_json::from_value(custom_val).expect("parse custom dto");
-        assert_eq!(custom_dto.token, custom_token);
-        assert!(custom_dto.url.contains(":19876/mcp"), "{}", custom_dto.url);
-        assert!(custom_dto.config_json.contains(&custom_token));
+            .expect("domain export");
+        let dom_dto: ExportedClientConfigDto =
+            serde_json::from_value(dom_val).expect("parse domain dto");
+        assert!(dom_dto.token.starts_with("dth-"));
+        assert!(dom_dto.config_json.contains(&dom_dto.token));
 
         // Unknown credentialId returns NOT_FOUND.
         let err = rt

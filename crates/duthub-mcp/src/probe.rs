@@ -122,7 +122,7 @@ mod tests {
     use std::sync::Arc;
 
     use duthub_core::agent_access::{
-        AgentAccessRuntime, AgentAccessSettings, AgentCredential, DutAction, DutGrant,
+        AgentAccessRuntime, AgentAccessSettings, AgentCredential, DutAction, EndpointScope,
     };
     use duthub_core::audit::AuditSink;
     use duthub_core::lease::ControlLeaseManager;
@@ -137,13 +137,11 @@ mod tests {
             agents: vec![AgentCredential {
                 id: "cred-probe".into(),
                 listener_id: None,
+                scope: EndpointScope::root_domain(),
                 agent_name: "probe-agent".into(),
                 token: token.into(),
                 enabled: true,
-                grants: vec![DutGrant {
-                    dut_id: "dut-probe".into(),
-                    actions: vec![DutAction::Read],
-                }],
+                action_filter: Some(vec![DutAction::Read]),
             }],
             ..Default::default()
         });
@@ -161,7 +159,7 @@ mod tests {
             Arc::new(SnapshotState::empty()),
             Some(access_context(&token)),
             None,
-            None,
+            EndpointScope::root_domain(),
         )
         .expect("loopback listener");
         let url = format!("http://{}/mcp", handle.endpoint);

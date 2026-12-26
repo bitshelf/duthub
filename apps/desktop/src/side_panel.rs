@@ -1574,15 +1574,59 @@ impl Workbench {
         p: &'static Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let active_domain_id = self
+            .active_agent_domain_id
+            .clone()
+            .or_else(|| dut.domain_id.clone())
+            .unwrap_or_else(|| duthub_core::domain::ROOT_DOMAIN_ID.to_owned());
         let summary = self
             .agent_sessions
             .iter()
-            .find(|s| s.dut_id == dut.id)
+            .find(|s| s.domain_id == active_domain_id)
             .cloned();
         let status = summary.as_ref().map_or("stopped", |s| s.status.as_str());
         let running = status != "stopped";
-        let start_id = dut.id.clone();
-        let stop_id = dut.id.clone();
+        let start_id = active_domain_id.clone();
+        let stop_id = active_domain_id.clone();
+
+        let mut domain_switcher = div().flex().flex_wrap().items_center().gap(px(4.));
+        if self.settings_ui.domains_cache.is_empty() {
+            domain_switcher = domain_switcher.child(pill(i18n::label("rootDomainName"), p));
+        } else {
+            for dom in self
+                .settings_ui
+                .domains_cache
+                .iter()
+                .filter(|d| !d.is_isolated)
+            {
+                let id = dom.id.clone();
+                let selected = id == active_domain_id;
+                let label = if dom.is_root {
+                    i18n::label("rootDomainName").to_owned()
+                } else {
+                    dom.name.clone()
+                };
+                domain_switcher = domain_switcher.child(
+                    div()
+                        .id(SharedString::from(format!("side-agent-dom-{}", dom.id)))
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded(px(99.))
+                        .border_1()
+                        .border_color(if selected { p.accent } else { p.line })
+                        .bg(if selected { p.raised } else { p.bg })
+                        .text_size(px(11.))
+                        .text_color(if selected { p.text } else { p.muted })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.active_agent_domain_id = Some(id.clone());
+                            this.refresh_agent();
+                            cx.notify();
+                        }))
+                        .child(label),
+                );
+            }
+        }
 
         let mut col = div()
             .flex()
@@ -1590,7 +1634,13 @@ impl Workbench {
             .flex_1()
             .min_h_0()
             .gap(px(10.))
-            .p(px(12.));
+            .p(px(12.))
+            .child(domain_switcher);
+
+        if active_domain_id == duthub_core::domain::ISOLATED_DOMAIN_ID {
+            col = col.child(subtle(i18n::label("dutAgentIsolatedHint"), p));
+            return col.into_any_element();
+        }
 
         col = col.child(
             div()
@@ -1615,7 +1665,12 @@ impl Workbench {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if running {
-                            let _ = this.core.agent_session_stop(&stop_id);
+                            if let Err(err) = this.core.agent_session_stop(&stop_id) {
+                                this.status_toast = Some(i18n::message(
+                                    "domainOpFailed",
+                                    &[("error", &err.to_string())],
+                                ));
+                            }
                         } else if let Err(err) = this.core.agent_session_start(&start_id) {
                             this.status_toast = Some(err.to_string());
                         }
@@ -2070,6 +2125,7 @@ mod tests {
         let mut dut = DutConfig {
             id: "dut-media".into(),
             name: "Media DUT".into(),
+            domain_id: None,
             serial: SerialConfig {
                 host: "local".into(),
                 port: "COM1".into(),

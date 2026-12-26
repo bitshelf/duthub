@@ -506,7 +506,7 @@ pub(crate) fn open_legacy_logs(dir: &Dir) -> io::Result<Dir> {
     open_plain_subdir(dir, LEGACY_LOGS_DIR)
 }
 
-fn open_plain_subdir(dir: &Dir, name: &str) -> io::Result<Dir> {
+pub(crate) fn open_plain_subdir(dir: &Dir, name: &str) -> io::Result<Dir> {
     let metadata = dir.symlink_metadata(name)?;
     if !metadata.is_dir() || !plain(&metadata) {
         return Err(ErrorKind::PermissionDenied.into());
@@ -555,7 +555,7 @@ pub fn validate_image_filename(filename: &str) -> io::Result<&str> {
 /// Validate a hidden temporary upload filename (`.upload-<id>.part`) so in-flight
 /// uploads stay invisible to `list_files` and `read_file` while remaining strictly
 /// confined to a single plain component inside `<dut>/image/`.
-fn validate_temp_upload_name(temp_name: &str) -> io::Result<&str> {
+pub(crate) fn validate_temp_upload_name(temp_name: &str) -> io::Result<&str> {
     if temp_name.len() > 128
         || !temp_name.starts_with(".upload-")
         || !Path::new(temp_name)
@@ -836,7 +836,9 @@ struct FileHashManifest {
     files: std::collections::BTreeMap<String, FileHashEntry>,
 }
 
-fn open_hash_manifest(dir: &Dir) -> io::Result<std::collections::BTreeMap<String, FileHashEntry>> {
+pub(crate) fn open_hash_manifest(
+    dir: &Dir,
+) -> io::Result<std::collections::BTreeMap<String, FileHashEntry>> {
     match dir.open(HASH_MANIFEST_FILE) {
         Ok(mut file) => {
             let mut bytes = Vec::new();
@@ -862,6 +864,49 @@ pub fn load_file_hashes(
     open_hash_manifest(&dir)
 }
 
+pub(crate) fn record_hash_manifest(
+    dir: &Dir,
+    file_id: &str,
+    entry: FileHashEntry,
+) -> io::Result<()> {
+    let mut manifest = FileHashManifest {
+        files: open_hash_manifest(dir)?,
+    };
+    manifest.files.insert(file_id.to_owned(), entry);
+    write_hash_manifest(dir, &manifest)
+}
+
+pub(crate) fn remove_hash_manifest(dir: &Dir, file_id: &str) -> io::Result<()> {
+    let mut files = open_hash_manifest(dir)?;
+    if files.remove(file_id).is_none() {
+        return Ok(());
+    }
+    write_hash_manifest(dir, &FileHashManifest { files })
+}
+
+fn write_hash_manifest(dir: &Dir, manifest: &FileHashManifest) -> io::Result<()> {
+    let payload = serde_json::to_vec(manifest)
+        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error.to_string()))?;
+    let tmp_name = format!("{HASH_MANIFEST_TMP}.{}", uuid::Uuid::new_v4().simple());
+    let write_res = (|| {
+        let mut tmp = dir.open_with(
+            &tmp_name,
+            cap_std::fs::OpenOptions::new().create_new(true).write(true),
+        )?;
+        tmp.write_all(&payload)?;
+        tmp.flush()
+    })();
+    if let Err(err) = write_res {
+        let _ = dir.remove_file(&tmp_name);
+        return Err(err);
+    }
+    if let Err(err) = dir.rename(&tmp_name, dir, HASH_MANIFEST_FILE) {
+        let _ = dir.remove_file(&tmp_name);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Persist the SHA-256 digest of one artifact into the per-DUT hash manifest.
 ///
 /// Callers should pass the artifact's current byte size and modification time
@@ -879,26 +924,15 @@ pub fn record_file_hash(
         return Err(ErrorKind::InvalidInput.into());
     }
     let dir = open(root, dut_id, name, false)?;
-    let mut manifest = FileHashManifest {
-        files: open_hash_manifest(&dir)?,
-    };
-    manifest.files.insert(
-        file_id.to_owned(),
+    record_hash_manifest(
+        &dir,
+        file_id,
         FileHashEntry {
             sha256: sha256.to_owned(),
             bytes,
             mtime_unix_ms,
         },
-    );
-    let payload = serde_json::to_vec(&manifest)
-        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error.to_string()))?;
-    {
-        let mut tmp = dir.create(HASH_MANIFEST_TMP)?;
-        tmp.write_all(&payload)?;
-        tmp.flush()?;
-    }
-    dir.rename(HASH_MANIFEST_TMP, &dir, HASH_MANIFEST_FILE)?;
-    Ok(())
+    )
 }
 
 /// Look up a still-valid persisted SHA-256 for an artifact: the manifest entry

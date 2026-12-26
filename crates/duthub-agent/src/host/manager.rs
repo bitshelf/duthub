@@ -105,17 +105,19 @@ pub enum HostError {
 impl std::fmt::Display for HostError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            HostError::AlreadyRunning(dut) => {
+            HostError::AlreadyRunning(domain) => {
                 write!(
                     formatter,
-                    "an agent session is already running for DUT {dut}"
+                    "an agent session is already running for domain {domain}"
                 )
             }
-            HostError::NotRunning(dut) => write!(formatter, "no agent session for DUT {dut}"),
-            HostError::NotReady(dut) => {
+            HostError::NotRunning(domain) => {
+                write!(formatter, "no agent session for domain {domain}")
+            }
+            HostError::NotReady(domain) => {
                 write!(
                     formatter,
-                    "the agent session for DUT {dut} is not ready yet"
+                    "the agent session for domain {domain} is not ready yet"
                 )
             }
             HostError::Invalid(reason) => {

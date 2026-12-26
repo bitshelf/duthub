@@ -684,6 +684,7 @@ mod tests {
         DutConfig {
             id: "dut".into(),
             name: "dut".into(),
+            domain_id: None,
             serial: SerialConfig {
                 host: "local".into(),
                 port: "COM3".into(),

@@ -87,17 +87,75 @@ pub struct DaemonStatusDto {
     pub connected_clients: usize,
 }
 
-/// One Agent session summary displayed in thin clients.
+/// One hosted domain Agent session summary displayed in thin clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSessionSummaryDto {
-    pub dut_id: String,
+    pub domain_id: String,
     pub status: String,
     pub transcript_len: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+}
+
+/// Detailed cgroup-style domain view returned by `domain.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainDetailDto {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    pub path: String,
+    pub depth: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub is_root: bool,
+    #[serde(default)]
+    pub is_isolated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_actions: Option<Vec<String>>,
+    pub effective_actions: Vec<String>,
+    pub direct_dut_ids: Vec<String>,
+    pub effective_dut_ids: Vec<String>,
+    pub child_domain_ids: Vec<String>,
+    pub mcp: DomainMcpStatusDto,
+}
+
+/// Domain MCP endpoint metadata inside [`DomainDetailDto`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainMcpStatusDto {
+    pub enabled: bool,
+    pub loopback_only: bool,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener_id: Option<String>,
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Metadata for one shared firmware image returned by `domain.images_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainImageDto {
+    pub id: String,
+    pub filename: String,
+    pub domain_id: String,
+    pub domain_name: String,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub inherited: bool,
 }
 
 /// One transcript entry streamed or fetched for a DUT Agent session.
@@ -132,6 +190,8 @@ pub struct McpListenerStatusDto {
     pub listener_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dut_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_id: Option<String>,
     pub port: u16,
     pub running: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

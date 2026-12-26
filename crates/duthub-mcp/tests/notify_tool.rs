@@ -18,7 +18,7 @@ use rmcp::transport::streamable_http_client::{
 use serde_json::{Value, json};
 
 use duthub_core::agent_access::{
-    AgentAccessSettings, AgentCredential, AgentListener, DutAction, DutGrant,
+    AgentAccessSettings, AgentCredential, AgentListener, DutAction, EndpointScope,
 };
 use duthub_core::audit::AuditSink;
 use duthub_core::lease::ControlLeaseManager;
@@ -26,7 +26,7 @@ use duthub_mcp::auth_http::AccessContext;
 use duthub_mcp::notify::{NotifyLevel, NotifyOutcome, NotifyRequest, ThrottleReason, UserNotifier};
 use duthub_mcp::server::McpServerCore;
 use duthub_mcp::snapshot::SnapshotState;
-use duthub_mcp::transport::{http_router_on_dut, http_router_on_dut_with_notifier};
+use duthub_mcp::transport::http_router_for_scope;
 use rmcp::ServerHandler;
 
 const NOTIFY: &str = "notify_user";
@@ -69,23 +69,26 @@ fn credential(
     id: &str,
     listener_id: Option<&str>,
     token: &str,
-    grants: Vec<DutGrant>,
+    action_filter: Option<Vec<DutAction>>,
 ) -> AgentCredential {
+    let scope = if listener_id.is_some() {
+        EndpointScope::dut("dut-a")
+    } else {
+        EndpointScope::root_domain()
+    };
     AgentCredential {
         listener_id: listener_id.map(str::to_owned),
         id: id.into(),
         agent_name: format!("agent-{id}"),
         token: token.into(),
         enabled: true,
-        grants,
+        scope,
+        action_filter,
     }
 }
 
-fn read_grant(dut_id: &str) -> DutGrant {
-    DutGrant {
-        dut_id: dut_id.into(),
-        actions: vec![DutAction::Read],
-    }
+fn read_grant(_dut_id: &str) -> Vec<DutAction> {
+    vec![DutAction::Read]
 }
 
 fn access_context(
@@ -107,11 +110,11 @@ fn access_context(
 
 /// Generic (non DUT-bound) listener with a notifier attached.
 fn generic_router(access: Arc<AccessContext>, notifier: Arc<ScriptedNotifier>) -> axum::Router {
-    http_router_on_dut_with_notifier(
+    http_router_for_scope(
         Arc::new(SnapshotState::empty()),
         Some(access),
         None,
-        None,
+        EndpointScope::root_domain(),
         Some(notifier),
     )
 }
@@ -123,11 +126,11 @@ fn bound_router(
     dut_id: &str,
     notifier: Arc<ScriptedNotifier>,
 ) -> axum::Router {
-    http_router_on_dut_with_notifier(
+    http_router_for_scope(
         Arc::new(SnapshotState::empty()),
         Some(access),
         Some(Arc::from(listener_id)),
-        Some(Arc::from(dut_id)),
+        EndpointScope::dut(dut_id),
         Some(notifier),
     )
 }
@@ -190,7 +193,7 @@ async fn unauthenticated_requests_are_rejected_with_401() {
             "cred-a",
             None,
             &token,
-            vec![read_grant("dut-a")],
+            Some(read_grant("dut-a")),
         )],
         Vec::new(),
     );
@@ -231,19 +234,25 @@ async fn endpoint_without_a_notifier_hides_and_rejects_notify_user() {
             "cred-a",
             None,
             &token,
-            vec![read_grant("dut-a")],
+            Some(read_grant("dut-a")),
         )],
         Vec::new(),
     );
-    let router = http_router_on_dut(Arc::new(SnapshotState::empty()), Some(access), None, None);
+    let router = http_router_for_scope(
+        Arc::new(SnapshotState::empty()),
+        Some(access),
+        None,
+        EndpointScope::root_domain(),
+        None,
+    );
     let (client, task) = connect(router, &token).await;
 
     let tools = client.list_all_tools().await.expect("tools/list");
     let names = tool_names(&tools);
     assert_eq!(
         names.len(),
-        14,
-        "no notifier keeps the 14-tool read-only surface: {names:?}"
+        16,
+        "no notifier keeps the 16-tool read-only surface: {names:?}"
     );
     assert!(
         names.iter().any(|name| name == "list_com_ports"),
@@ -275,12 +284,12 @@ async fn dut_bound_endpoint_lists_all_tools_and_queues_a_notice() {
             "cred-session",
             Some("dut-a-mcp"),
             &token,
-            vec![read_grant("dut-a")],
+            Some(read_grant("dut-a")),
         )],
         vec![AgentListener {
             id: "dut-a-mcp".into(),
             port: 0,
-            dut_id: Some("dut-a".into()),
+            scope: EndpointScope::dut("dut-a"),
         }],
     );
     let notifier = ScriptedNotifier::queued();
@@ -289,7 +298,7 @@ async fn dut_bound_endpoint_lists_all_tools_and_queues_a_notice() {
 
     let tools = client.list_all_tools().await.expect("tools/list");
     let names = tool_names(&tools);
-    assert_eq!(names.len(), 23, "{names:?}");
+    assert_eq!(names.len(), 25, "{names:?}");
     assert!(
         names.iter().any(|name| name == "list_com_ports"),
         "{names:?}"
@@ -342,12 +351,15 @@ async fn dut_bound_endpoint_lists_all_tools_and_queues_a_notice() {
 async fn generic_listener_rejects_an_explicit_foreign_dut() {
     let token = duthub_core::agent_access::generate_token();
     let access = access_context(
-        vec![credential(
-            "cred-a",
-            None,
-            &token,
-            vec![read_grant("dut-a")],
-        )],
+        vec![AgentCredential {
+            listener_id: None,
+            id: "cred-a".into(),
+            agent_name: "agent-cred-a".into(),
+            token: token.clone(),
+            enabled: true,
+            scope: EndpointScope::dut("dut-a"),
+            action_filter: Some(vec![DutAction::Read]),
+        }],
         Vec::new(),
     );
     let notifier = ScriptedNotifier::queued();
@@ -384,7 +396,7 @@ async fn generic_listener_rejects_an_explicit_foreign_dut() {
 async fn generic_listener_without_grants_is_rejected() {
     let token = duthub_core::agent_access::generate_token();
     let access = access_context(
-        vec![credential("cred-none", None, &token, Vec::new())],
+        vec![credential("cred-none", None, &token, Some(Vec::new()))],
         Vec::new(),
     );
     let notifier = ScriptedNotifier::queued();
@@ -411,7 +423,7 @@ async fn outcomes_are_reported_verbatim() {
             "cred-a",
             None,
             &token,
-            vec![read_grant("dut-a")],
+            Some(read_grant("dut-a")),
         )],
         Vec::new(),
     );
@@ -466,7 +478,7 @@ async fn invalid_level_and_empty_message_never_reach_the_host() {
             "cred-a",
             None,
             &token,
-            vec![read_grant("dut-a")],
+            Some(read_grant("dut-a")),
         )],
         Vec::new(),
     );
@@ -515,7 +527,7 @@ async fn message_and_title_are_sanitized_and_capped() {
             "cred-a",
             None,
             &token,
-            vec![read_grant("dut-a")],
+            Some(read_grant("dut-a")),
         )],
         Vec::new(),
     );
@@ -634,16 +646,16 @@ async fn notify_user_reports_ui_connected_and_actionable_hints() {
             "cred-a",
             None,
             &token,
-            vec![read_grant("dut-a")],
+            Some(read_grant("dut-a")),
         )],
         Vec::new(),
     );
 
-    let disconnected_router = http_router_on_dut_with_notifier(
+    let disconnected_router = http_router_for_scope(
         Arc::new(SnapshotState::empty()),
         Some(access.clone()),
         None,
-        None,
+        EndpointScope::root_domain(),
         Some(Arc::new(UiTrackedNotifier {
             connected: false,
             outcome: NotifyOutcome::Queued,
@@ -664,11 +676,11 @@ async fn notify_user_reports_ui_connected_and_actionable_hints() {
     client.cancel().await.ok();
     task.abort();
 
-    let dedup_router = http_router_on_dut_with_notifier(
+    let dedup_router = http_router_for_scope(
         Arc::new(SnapshotState::empty()),
         Some(access),
         None,
-        None,
+        EndpointScope::root_domain(),
         Some(Arc::new(UiTrackedNotifier {
             connected: true,
             outcome: NotifyOutcome::Throttled(ThrottleReason::Dedup),

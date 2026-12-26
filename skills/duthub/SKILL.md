@@ -1,6 +1,6 @@
 ---
 name: duthub
-description: "Connect to and debug embedded Linux/Android DUTs hosted on Windows duthub.exe over Streamable HTTP MCP. Use whenever inspecting, troubleshooting, uploading firmware images, flashing, exporting logs, or controlling a DUT via duthub (dut_list, dut_status, serial_read, serial_exec, log_export, dut_control, adb_exec, media_streams, dut_files, notify_user, agent_feedback)."
+description: "Connect to and debug embedded Linux/Android DUTs hosted on Windows duthub.exe over Streamable HTTP MCP. Use whenever discovering device domains, inspecting, troubleshooting, controlling serial consoles, uploading per-DUT or shared domain firmware images, flashing, exporting logs, or controlling a DUT via duthub (domain_list, domain_files, dut_list, dut_status, serial_read, serial_exec, serial_set_baud, log_export, dut_control, dut_node, openocd, hid, adb_exec, media_streams, dut_files, notify_user, agent_feedback)."
 license: Apache-2.0
 compatibility: "Requires HTTP access to a running duthub.exe Streamable HTTP MCP endpoint with a Bearer token (direct LAN HTTP when lanAccess is enabled, or an operator-managed local tunnel). No server-side duthub binary is required."
 metadata:
@@ -13,11 +13,14 @@ metadata:
 ## Connection Model (Single-Binary `duthub.exe` + Streamable HTTP)
 
 - Only the Windows host connected to the boards runs **`duthub.exe`**. Remote Linux clients do **not** install any duthub binary — connect over **Streamable HTTP (`POST /mcp`)** with `Authorization: Bearer <TOKEN>` and `Accept: application/json, text/event-stream`:
-  - Endpoint: `http://127.0.0.1:8797/mcp`. For a DUT's own dedicated endpoint use the address shown on the duthub connection page (`http://<HOST>:<PORT>/mcp`; LAN-reachable by default, or loopback-only when that DUT's switch is ticked). The global endpoint's credentials each list the DUTs they may control.
-- **Token scope**:
-  - A **DUT-dedicated endpoint** token holds **every action for that one DUT** (`read`, `serialWrite`, `adb`, `relay`, `power`, `reset`, `flash`, `capture`) and reaches no other DUT. Enabling that DUT's MCP service is the single switch that grants it.
-  - A **global endpoint** credential reaches whichever DUTs the operator ticked for it; tick all for an administrator. Manage both under **Settings → MCP** in duthub.
-  - Neither works while the MCP master switch is off: every endpoint, dedicated ones included, stops listening.
+  - Built-in **`root` domain endpoint**: `http://127.0.0.1:8797/mcp` (LAN-reachable when `lanAccess` is enabled, or loopback-only when disabled). Covers every non-isolated DUT in the workspace up to `root`'s allowed actions.
+  - Built-in **`isolated` domain** (`隔离域`): top-level sibling of `root` with **no** MCP endpoint, **no** shared images, and **no** domain Agent. DUTs placed in `isolated` are invisible to `root` and every custom domain token; they can only be accessed if the operator explicitly turns on that DUT's single-DUT dedicated endpoint.
+  - **Custom domain endpoints (`dom-*`)**: each cgroup-style **Device Domain** (`Settings → Domains` / `设置 → 设备域` or top-left menu `设备域`) has its own dedicated port (`http://<HOST>:<PORT>/mcp`) and single shared Bearer token covering that domain and all descendant sub-domains.
+  - **Single-DUT dedicated endpoints**: use the address shown on the DUT's Connection page (`http://<HOST>:<PORT>/mcp`; LAN-reachable by default, or loopback-only when that DUT's switch is ticked).
+- **Token scope (Hierarchical Device Domains)**:
+  - **Domain endpoints (`root` / `dom-*`)**: effective permissions are monotonically bounded by ancestor domains (`allowedActions` can only narrow down the tree) across `ALL_DOMAIN_ACTIONS`: `read`, `serialWrite`, `adb`, `relay`, `power`, `reset`, `flash`, `capture`, `probe`, `hid`. Manage domains, hierarchy, shared images, tokens, and loopback toggles under **Settings → Domains** in duthub.
+  - **DUT-dedicated endpoint**: holds the 8 standard actions (`read`, `serialWrite`, `adb`, `relay`, `power`, `reset`, `flash`, `capture`) for that one DUT only and reaches no other DUT or domain write route. Enabling that DUT's MCP service is the single switch that grants it.
+  - None of them work while the MCP master switch (**Settings → MCP**) is off: every endpoint (`root`, custom domain, and DUT-dedicated) stops listening.
 - **Manual takeover**: when the operator takes manual control, every write-class call (`dut_control` reset/relay/power/flash, `serial_exec`, write `adb_exec` such as `shell`/`reboot`/`reboot_loader`/`push`, uploads) is refused until it is released. Read-only tools, read-only `adb_exec` (`logcat`/`pull`), and HDMI snapshot/recording keep working so you can keep watching the board.
 - **Visible input**: every line or key you write is shown to the operator as a `[TX]` line in the duthub terminal and published in the serial stream. `[TX]` lines are this side's own echo: `waitFor` / `expect` never match them, so a board that stays silent cannot end a wait.
 - **HTTP Transport Rules (Avoid Common Pitfalls)**:
@@ -28,7 +31,7 @@ metadata:
 
 ## Mandatory 3-Step Preflight (Never Skip)
 
-1. Call `dut_list` (`{}`) to discover authorized DUTs and inspect each item's **`dutState`**, **`nextActionHint`**, and **`controlStatus`** (`sessionName`, `occupiedSecs`).
+1. Call `domain_list` (`{}`) and `dut_list` (`{}`) to discover visible domains (with shared image upload URLs) and authorized DUTs, inspecting each DUT's **`dutState`**, **`nextActionHint`**, and **`controlStatus`** (`sessionName`, `occupiedSecs`).
 2. Call `dut_status` (`{"dutId": "<id>"}`) before any write, upload, reset, ADB, or flash action to verify **`dutState`**, **`capabilities`** (effective runnable actions = `grant && hardware` wired on the DUT, including `powerKey`), **`grants`** (raw token permissions), **`hardware`** (`hasRelay`, `hasPowerChannel`, `hasResetChannel`, `hasDownloadChannel`, `adbBound`, `boundAdbSerial`), **`flashPresets`**, **`transfer`**, **`logsExport`**, `relay.channels`, `adbSerial`, and `bootModes`.
 3. Branch strictly by **`dutState`** and **`capabilities`** — never retry-loop when blocked, missing a wired relay channel (`RELAY_CHANNEL_NOT_CONFIGURED`), or hitting `ADB_DEVICE_OFFLINE` (check `hostHasUnboundAdbDevices`, send one `notify_user`, and fall back to `serial_exec`).
 
@@ -47,18 +50,22 @@ metadata:
 
 Never try to pass local Linux paths to `flash_update` or send multi-GB images over JSON-RPC. Use duthub's streaming HTTP upload endpoints on the **same MCP port** (requires `capabilities.flash == true`; a credential without it is rejected with `UNAUTHORIZED`):
 
-- **Single-command streaming upload (`curl` — the default for a remote Linux agent)**: `PUT http://<HOST>:<PORT>/dut/<dutId>/image/<filename>` (supports `.img`, `.bin`, `.iso`, optional `X-Content-SHA256: <64-hex>`, optional `?overwrite=true`).
-- **Optional resumable upload (any tus 1.0.0 client, e.g. `ztus`)**: `POST`/`HEAD`/`PATCH`/`DELETE http://<HOST>:<PORT>/dut/<dutId>/transfer` with `Upload-Checksum: sha256 <hex>`. Use it for multi-GB images or an unreliable link; `ztus` is not shipped with duthub, so do not assume it is installed.
-- **Streaming file download (`curl` — mirrored artifacts, screenshots, logs, anything `dut_files` lists)**: `GET http://<HOST>:<PORT>/dut/<dutId>/files/<fileId>` (requires `capabilities.read`; `<fileId>` is the `dut_files` id, e.g. `image/<name>.img`, percent-encode Chinese category segments). Supports single-range `Range: bytes=start-end|start-|-suffix` (206 + `Content-Range`, unsatisfiable → 416), streams with O(1) memory, and always returns `X-Content-SHA256` / `ETag` so multi-range reassembly can be verified.
-- **Concurrent upload & flashing**: You MAY upload a **different** image filename while another image is flashing (`dutState == "flashing"`). Uploading/overwriting the **same** `activeFlashFile` fails closed with `409 FILE_IN_USE`, and flashing a file whose upload is still in progress fails closed with `UPLOAD_IN_PROGRESS`.
+- **Per-DUT streaming upload (`curl` — default for a remote Linux agent)**: `PUT http://<HOST>:<PORT>/dut/<dutId>/image/<filename>` (supports `.img`, `.bin`, `.iso`, optional `X-Content-SHA256: <64-hex>`, optional `?overwrite=true`).
+- **Shared domain streaming upload & download (for flashing multiple DUTs in the same domain tree)**:
+  - Upload: `PUT http://<HOST>:<PORT>/domain/<domainId>/image/<filename>` (requires `flash` grant on that domain; optional `X-Content-SHA256` and `?overwrite=true`).
+  - Resumable upload (tus 1.0.0): `POST`/`HEAD`/`PATCH`/`DELETE http://<HOST>:<PORT>/domain/<domainId>/transfer` (`Upload-Metadata: filename <base64>[,overwrite <base64>,sha256 <base64>]`).
+  - Download: `GET http://<HOST>:<PORT>/domain/<domainId>/image/<filename>` (readable by self and descendant domains; Range-capable streaming with `X-Content-SHA256`).
+- **Optional per-DUT resumable upload (any tus 1.0.0 client, e.g. `ztus`)**: `POST`/`HEAD`/`PATCH`/`DELETE http://<HOST>:<PORT>/dut/<dutId>/transfer` with `Upload-Checksum: sha256 <hex>`. Use it for multi-GB images or an unreliable link; `ztus` is not shipped with duthub, so do not assume it is installed.
+- **Streaming DUT file download (`curl` — mirrored artifacts, screenshots, logs, anything `dut_files` lists)**: `GET http://<HOST>:<PORT>/dut/<dutId>/files/<fileId>` (requires `capabilities.read`; `<fileId>` is the `dut_files` id, e.g. `image/<name>.img`, percent-encode Chinese category segments). Supports single-range `Range: bytes=start-end|start-|-suffix` (206 + `Content-Range`, unsatisfiable → 416), streams with O(1) memory, and always returns `X-Content-SHA256` / `ETag` so multi-range reassembly can be verified.
+- **Concurrent upload & flashing**: You MAY upload a **different** image filename while another image is flashing (`dutState == "flashing"`). Uploading/overwriting the **same** `activeFlashFile` fails closed with `409 FILE_IN_USE` (per-DUT) or `409 IMAGE_IN_USE` (domain shared), and flashing a file whose upload is still in progress fails closed with `UPLOAD_IN_PROGRESS`.
 
 Always execute the full 8-step flash flow (exact copy-paste commands in [`references/recipes.md`](references/recipes.md)):
-1. Preflight `dut_status` (`capabilities.flash`, `bootModes`, `flashPresets`, `transfer`) + `dut_files(category="image")`.
-2. If the image is missing, upload via `curl -T` (`PUT`) with SHA-256 verification (or a tus 1.0.0 client when resumability is needed) and confirm via `dut_files(category="image")`.
+1. Preflight `dut_status` (`capabilities.flash`, `bootModes`, `flashPresets`, `transfer`) + `dut_files(category="image")` (includes inherited shared domain images by default when `includeShared=true`) or `domain_files(domainId="<domainId>", includeAncestors=true)`.
+2. If the image is missing, upload either to the DUT (`PUT /dut/<dutId>/image/<name.img>`) or to a shared domain (`PUT /domain/<domainId>/image/<name.img>`) with SHA-256 verification (or tus 1.0.0 when resumability is needed), then confirm via `dut_files(category="image")` / `domain_files`.
 3. Acquire exclusive lease: `dut_control(action="acquire_lease", sessionName="...", waitMs=15000)`.
 4. Enter Loader/MaskROM per `bootModes` (duthub automatically snapshots the pre-entry device list baseline before `enter_download`, `adb reboot_loader`, and `serial_exec(reboot="download")`): hardware `enter_download` when `bootModes.canEnterDownload == true`; `adb_exec(op="reboot_loader")` only after `adb_list_devices` lists this DUT as `device` (the flag reflects configuration, not presence); otherwise capture a baseline first via `dut_control(action="flash_list", captureBaseline=true)` before the relay-reset + U-Boot recipe (`serial_exec` with `reboot: "reset"`, `keys`, `waitFor`, `thenSend`) from `references/recipes.md`.
 5. Confirm device state: `dut_control(action="flash_list")` (`inLoader == true` or `inMaskrom == true`, verifying `targetLocationId`, `selectionSource`, and `addedDevices`; non-BootROM gadgets such as `2207:5000` are excluded automatically).
-6. Flash: `dut_control(action="flash_update", fileId="image/<name.img>", presetId="<optional>", locationId="<optional-targetLocationId>", leaseId="<leaseId>")` (set MCP HTTP client timeout ≥ 300s). duthub passes the preset's `targetSelectArgs` (e.g. `-s <LocationID>`) whenever a target ID is resolved.
+6. Flash: `dut_control(action="flash_update", fileId="image/<name.img>" | "domain:<domainId>/image/<name.img>" | "<name.img>", presetId="<optional>", locationId="<optional-targetLocationId>", leaseId="<leaseId>")` (set MCP HTTP client timeout ≥ 300s). Bare `<name.img>` resolves nearest-first (DUT private `image/` → legacy bare → ancestor domains → `root`). duthub passes the preset's `targetSelectArgs` (e.g. `-s <LocationID>`) whenever a target ID is resolved.
 7. Reboot & verify: `dut_control(action="flash_reboot")` → verify boot banner with `serial_read(sinceSeq, waitRegex)` and version via `adb_exec(op="shell")`.
 8. Always call `dut_control(action="release_lease", leaseId="<leaseId>")` (on failure/lockout, stop writes and call `notify_user`).
 
@@ -83,11 +90,12 @@ Always execute the full 8-step flash flow (exact copy-paste commands in [`refere
 
 | Tool / Resource | Scope | Purpose |
 |---|---|---|
+| `domain_list` / `domain_files` | `read` | Discover visible cgroup-style domains (`root` + `dom-*`, members, `effectiveActions`, `imageUploadUrl`, `tusUploadUrl`) and list shared images (`domain:<domainId>/image/<file>`, `includeAncestors=true` by default). |
 | `dut_list` / `dut_status` | `read` | Discover DUTs, `dutState`, `capabilities`, `flashPresets`, `transfer`, `logsExport`, `sessionEpoch`, `bootModes`, `relay.keys` (with descriptions), `captures` (with descriptions), lease occupancy. |
 | `serial_read` | `read` | ANSI-free cursor stream (`sinceSeq`, `limit`), newest chunks (`tail=1..=400`), VT100 screen (`mode="screen"`), or read-only wait (`waitFor`, `waitRegex`, `timeoutMs`). |
 | `log_export` | `read` | Snapshot-bounded bulk export of all/filtered archived log segments with SHA-256 (inline ≤256 KiB or single HTTP GET `downloadUrl` / `gzipDownloadUrl`). |
 | `log_segments` / `log_segment_read` | `read` | List and paginate individual persisted serial log segments. |
-| `dut_files` / `dut_file_read` | `read` | Browse and Base64-read DUT folder files; `category`: `image` (includes `image/`, `images/data/`, and root `.img`/`.bin`/`.iso`), `TEST`, `压力&老化`, `串口日志`, `misc`, `feedback`. Each listing entry carries `sha256` once known (upload or first download) plus `mtimeUnixMs`; large files download via `GET /dut/<dutId>/files/<fileId>` (Bearer, Range-capable streaming). |
+| `dut_files` / `dut_file_read` | `read` | Browse and Base64-read DUT folder files; `category`: `image` (includes `image/`, `images/data/`, root `.img`/`.bin`/`.iso`, and inherited shared domain images when `includeShared=true`), `TEST`, `压力&老化`, `串口日志`, `misc`, `feedback`. Each listing entry carries `sha256` once known (upload or first download) plus `mtimeUnixMs`; large files download via `GET /dut/<dutId>/files/<fileId>` (or `/domain/<domainId>/image/<file>` for shared images). |
 | `workspace_list` / `workspace_read_text` | `read` | Browse and UTF-8 read files under the confined virtual workspace root `/` (hides `.duthub` internals, symlinks/junctions, and unauthorized DUT folders; DUT-dedicated endpoints restrict `/` to that DUT's own folder); download files via `GET /workspace/files/<path>` (Bearer, Range-capable streaming). |
 | `list_com_ports` | `read` | Read-only discovery of serial/COM ports with USB metadata, non-destructive status (`free`/`in_use`/`unknown`), and DUT binding/session state. |
 | `adb_list_devices` | `read` | List online ADB devices bound to authorized DUTs; when empty, returns `boundSerials`, `hostHasUnboundAdbDevices`, and `hint`. |
@@ -106,6 +114,7 @@ Always execute the full 8-step flash flow (exact copy-paste commands in [`refere
 | `duthub://dut/{dutId}/serial/tail` | Resource | Latest 150 ANSI-free chunks of live serial output. |
 | `duthub://dut/{dutId}/logs/{segmentId}` | Resource | Archived log segment (ANSI-free, ≤256 KiB; use `log_export` or `log_segment_read` if larger). |
 | `duthub://dut/{dutId}/files/{fileId}` | Resource | Screenshot PNG, ADB pull file, or DUT artifact (≤4 MiB; use `dut_file_read` if larger). |
+| `duthub://domain/{domainId}/image/{filename}` | Resource | Shared domain firmware image metadata/content (≤4 MiB; use `GET /domain/{domainId}/image/{filename}` if larger). |
 | `duthub://workspace/{path}` | Resource | UTF-8 text or binary artifact under virtual workspace root `/` (≤4 MiB; use `workspace_read_text` or HTTP download if larger). |
 
 > **Full parameter schemas, HTTP troubleshooting, and copy-paste recipes**:

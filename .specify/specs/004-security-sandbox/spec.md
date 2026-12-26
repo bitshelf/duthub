@@ -31,9 +31,10 @@
 - Every MCP HTTP listener requires Bearer auth, validates `Host` and rejects browser `Origin` headers, and rate-limits auth failures per source (`AUTH_FAILURE_LIMIT = 60` per `60s`, bounded `MAX_TRACKED_AUTH_SOURCES = 1024`) returning `429` with `Retry-After` `[crates/duthub-mcp/src/auth_http.rs:98-104]`.
 - HTTP requests fail closed with `401` even when `agentAccess.enabled == false`; stdio and in-process GUI use `Principal::LocalAdmin` `[crates/duthub-core/src/agent_access.rs:9-12,80-84]`.
 - Runtime indexes tokens by SHA-256 fingerprint and compares in constant time `[crates/duthub-core/src/agent_access.rs:15-16]`.
-- **Two credential kinds**:
-  - **General endpoint credentials**: scoped by explicit DUT/action grant checkboxes (deny by default).
-  - **DUT-dedicated credentials (`cred-dut-*`)**: daemon-owned; grant realigned on load to `DutAction::DEDICATED_ENDPOINT_ACTIONS` (`read`, `capture`, `serialWrite`, `reset`, `power`, `relay`, `adb`, `flash`).
+- **Scoped credential model (`EndpointScope::{Domain, Dut}`)**:
+  - **Domain credentials (`cred-domain-root`, `cred-domain-*`)**: scoped dynamically against the live `DomainTopology`. Built-in `root` covers all DUTs with `DutAction::ALL_DOMAIN_ACTIONS` (all 10 actions); custom domains cover direct + descendant DUTs and intersect ancestor `allowedActions` monotonically. Moving a DUT or reparenting a domain immediately updates topology and revokes unauthorized active leases.
+  - **DUT-dedicated credentials (`cred-dut-*`)**: daemon-owned; scoped to one DUT with `DutAction::DEDICATED_ENDPOINT_ACTIONS` (`read`, `capture`, `serialWrite`, `reset`, `power`, `relay`, `adb`, `flash`) plus read-only access to ancestor domain shared images.
+  - Legacy manual per-DUT checkbox grant matrices (`DutGrant` / `cred-default-*`) have been removed cleanly.
 - **Control leases** `[crates/duthub-core/src/lease.rs:1-28]`:
   - At most one active lease per DUT (`DEFAULT_LEASE_TTL = 120s`, `QUEUE_CAP = 8`, `WAIT_POLL = 200ms`).
   - Acquiring/taking over increments fencing generation; renewal preserves it; restarts invalidate all leases.

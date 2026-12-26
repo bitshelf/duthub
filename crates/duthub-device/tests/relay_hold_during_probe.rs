@@ -60,6 +60,7 @@ fn dut_with_serial_relay() -> DutConfig {
     DutConfig {
         id: "dut".into(),
         name: "RK3576".into(),
+        domain_id: None,
         serial: SerialConfig {
             host: "local".into(),
             port: "COM3".into(),

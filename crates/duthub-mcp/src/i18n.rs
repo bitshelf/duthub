@@ -73,6 +73,33 @@ pub fn skill_bound_dut_grants(locale: McpLocale, bound_dut: &str, granted: &[&st
     }
 }
 
+/// Scope footer appended to `skill_export` for a read-only domain-bound listener.
+#[must_use]
+pub fn skill_bound_domain_readonly(locale: McpLocale, domain_id: &str) -> String {
+    match locale {
+        McpLocale::ZhCn => format!(
+            "\n> 本端点仅可读设备域 `{domain_id}` 及其子域（仅开放只读权限 `read`，不开放写工具）；跨域写入或访问其他域返回 `LeaseRequired/UNAUTHORIZED`。"
+        ),
+        McpLocale::EnUs => format!(
+            "\n> This endpoint has read-only access to domain `{domain_id}` and its descendants (`read` grant only; write tools are disabled). Cross-domain writes or requests outside this subtree return `LeaseRequired/UNAUTHORIZED`."
+        ),
+    }
+}
+
+/// Scope footer appended to `skill_export` for a domain-bound listener with explicit grants.
+#[must_use]
+pub fn skill_bound_domain_grants(locale: McpLocale, domain_id: &str, granted: &[&str]) -> String {
+    let grants = granted.join("`, `");
+    match locale {
+        McpLocale::ZhCn => format!(
+            "\n> 本端点限定于设备域 `{domain_id}` 及其子域（当前凭据有效权限：`{grants}`）；共享镜像可向本域上传（`PUT /domain/{domain_id}/image/<file>`）并被子域继承读取，写入祖先域或访问其他域返回 `LeaseRequired/UNAUTHORIZED`。"
+        ),
+        McpLocale::EnUs => format!(
+            "\n> This endpoint is scoped to domain `{domain_id}` and its descendants (effective permissions for this credential: `{grants}`). Shared images may be uploaded to this domain (`PUT /domain/{domain_id}/image/<file>`) and inherited by descendants; writes to ancestor domains or requests outside this subtree return `LeaseRequired/UNAUTHORIZED`."
+        ),
+    }
+}
+
 /// Scope caveat for `notify_user` in MCP `initialize.instructions`.
 #[must_use]
 pub const fn notify_user_scope_note(locale: McpLocale) -> &'static str {
@@ -313,6 +340,18 @@ mod tests {
         assert!(zh_grants.contains("`read`, `flash`"), "{zh_grants}");
         assert!(en_grants.contains("`read`, `flash`"), "{en_grants}");
         assert!(en_grants.contains("scoped to DUT `dut-2`"), "{en_grants}");
+
+        let zh_dom_ro = skill_bound_domain_readonly(McpLocale::ZhCn, "dom-rk");
+        let en_dom_ro = skill_bound_domain_readonly(McpLocale::EnUs, "dom-rk");
+        assert!(zh_dom_ro.contains("设备域 `dom-rk`"), "{zh_dom_ro}");
+        assert!(en_dom_ro.contains("domain `dom-rk`"), "{en_dom_ro}");
+
+        let zh_dom = skill_bound_domain_grants(McpLocale::ZhCn, "dom-rk", &["read", "flash"]);
+        let en_dom = skill_bound_domain_grants(McpLocale::EnUs, "dom-rk", &["read", "flash"]);
+        assert!(zh_dom.contains("`read`, `flash`"), "{zh_dom}");
+        assert!(zh_dom.contains("/domain/dom-rk/image/"), "{zh_dom}");
+        assert!(en_dom.contains("scoped to domain `dom-rk`"), "{en_dom}");
+        assert!(en_dom.contains("`read`, `flash`"), "{en_dom}");
     }
 
     #[test]

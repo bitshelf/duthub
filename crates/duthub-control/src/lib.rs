@@ -101,6 +101,7 @@ mod real_probe_tests {
         control.register_dut(DutConfig {
             id: "dut-live-com25".into(),
             name: "COM25 继电器板".into(),
+            domain_id: None,
             serial: SerialConfig {
                 host: "local".into(),
                 port: "COM25".into(),

@@ -16,7 +16,9 @@ use rmcp::transport::streamable_http_client::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use duthub_core::agent_access::{AgentAccessRuntime, AgentAccessSettings, DutAction, DutGrant};
+use duthub_core::agent_access::{
+    AgentAccessRuntime, AgentAccessSettings, DutAction, EndpointScope,
+};
 use duthub_core::audit::AuditSink;
 use duthub_core::lease::{ControlLeaseManager, WriteIdentity};
 use duthub_mcp::auth_http::AccessContext;
@@ -102,6 +104,8 @@ impl McpState for FlashTransferFixture {
         vec![DutSummary {
             dut_id: "dut-2".into(),
             name: "DUT-2".into(),
+            domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+            domain_path: "/".into(),
             source: "demo".into(),
             port: "COM8".into(),
             baud: 115_200,
@@ -112,6 +116,8 @@ impl McpState for FlashTransferFixture {
         (dut_id == "dut-2").then(|| DutInfo {
             dut_id: "dut-2".into(),
             name: "DUT-2".into(),
+            domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+            domain_path: "/".into(),
             source: "demo".into(),
             serial: SerialBindInfo {
                 host: "local".into(),
@@ -423,10 +429,8 @@ async fn streaming_put_tus_h2c_flash_and_log_export_enforce_least_privilege() {
                 agent_name: "ro-bot".into(),
                 token: read_token.clone(),
                 enabled: true,
-                grants: vec![DutGrant {
-                    dut_id: "dut-2".into(),
-                    actions: vec![DutAction::Read],
-                }],
+                scope: EndpointScope::dut("dut-2"),
+                action_filter: Some(vec![DutAction::Read]),
             },
             duthub_core::AgentCredential {
                 listener_id: Some("dut-2-ep".into()),
@@ -434,16 +438,14 @@ async fn streaming_put_tus_h2c_flash_and_log_export_enforce_least_privilege() {
                 agent_name: "flash-bot".into(),
                 token: flash_token.clone(),
                 enabled: true,
-                grants: vec![DutGrant {
-                    dut_id: "dut-2".into(),
-                    actions: vec![DutAction::Read, DutAction::Flash],
-                }],
+                scope: EndpointScope::dut("dut-2"),
+                action_filter: Some(vec![DutAction::Read, DutAction::Flash]),
             },
         ],
         listeners: vec![duthub_core::agent_access::AgentListener {
             id: "dut-2-ep".into(),
             port: 0,
-            dut_id: Some("dut-2".into()),
+            scope: EndpointScope::dut("dut-2"),
         }],
         ..Default::default()
     });
@@ -458,7 +460,7 @@ async fn streaming_put_tus_h2c_flash_and_log_export_enforce_least_privilege() {
         state.clone(),
         Some(ctx),
         Some(Arc::from("dut-2-ep")),
-        Some(Arc::from("dut-2")),
+        EndpointScope::dut("dut-2"),
         Some(notifier.clone()),
     )
     .expect("spawn listener");
@@ -1080,10 +1082,8 @@ async fn flash_update_preflight_and_non_destructive_failure_avoid_false_lock() {
         agent_name: "Flasher".into(),
         token: flash_token.clone(),
         enabled: true,
-        grants: vec![DutGrant {
-            dut_id: "dut-2".into(),
-            actions: vec![DutAction::Read, DutAction::Flash, DutAction::Adb],
-        }],
+        scope: EndpointScope::dut("dut-2"),
+        action_filter: Some(vec![DutAction::Read, DutAction::Flash, DutAction::Adb]),
         listener_id: Some("dut-2-preflight".into()),
     };
     settings.agents.push(cred);
@@ -1092,7 +1092,7 @@ async fn flash_update_preflight_and_non_destructive_failure_avoid_false_lock() {
         .push(duthub_core::agent_access::AgentListener {
             id: "dut-2-preflight".into(),
             port: 0,
-            dut_id: Some("dut-2".into()),
+            scope: EndpointScope::dut("dut-2"),
         });
     let auth = AgentAccessRuntime::from_settings(settings);
     let ctx = Arc::new(AccessContext::new(auth, lease.clone(), audit));
@@ -1104,7 +1104,7 @@ async fn flash_update_preflight_and_non_destructive_failure_avoid_false_lock() {
         state.clone(),
         Some(ctx),
         Some(Arc::from("dut-2-preflight")),
-        Some(Arc::from("dut-2")),
+        EndpointScope::dut("dut-2"),
         Some(Arc::new(RecordingNotifier::default())),
     )
     .expect("spawn listener");
@@ -1280,10 +1280,8 @@ async fn flash_multi_device_excludes_openharmony_gadget_and_locks_new_bootrom_ta
             agent_name: "MultiFlasher".into(),
             token: flash_token.clone(),
             enabled: true,
-            grants: vec![DutGrant {
-                dut_id: "dut-2".into(),
-                actions: vec![DutAction::Read, DutAction::Flash, DutAction::Relay],
-            }],
+            scope: EndpointScope::dut("dut-2"),
+            action_filter: Some(vec![DutAction::Read, DutAction::Flash, DutAction::Relay]),
             listener_id: Some("dut-2-multi".into()),
         });
     settings
@@ -1291,7 +1289,7 @@ async fn flash_multi_device_excludes_openharmony_gadget_and_locks_new_bootrom_ta
         .push(duthub_core::agent_access::AgentListener {
             id: "dut-2-multi".into(),
             port: 0,
-            dut_id: Some("dut-2".into()),
+            scope: EndpointScope::dut("dut-2"),
         });
     let auth = AgentAccessRuntime::from_settings(settings);
     let ctx = Arc::new(AccessContext::new(auth, lease.clone(), audit));
@@ -1303,7 +1301,7 @@ async fn flash_multi_device_excludes_openharmony_gadget_and_locks_new_bootrom_ta
         state.clone(),
         Some(ctx),
         Some(Arc::from("dut-2-multi")),
-        Some(Arc::from("dut-2")),
+        EndpointScope::dut("dut-2"),
         Some(Arc::new(RecordingNotifier::default())),
     )
     .expect("spawn listener");

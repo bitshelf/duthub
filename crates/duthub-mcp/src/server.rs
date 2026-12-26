@@ -32,8 +32,9 @@ use rmcp::{
 };
 
 use duthub_core::Principal;
-use duthub_core::agent_access::DutAction;
+use duthub_core::agent_access::{DutAction, EndpointScope};
 use duthub_core::audit::AuditOutcome;
+use duthub_core::domain::{ISOLATED_DOMAIN_ID, ROOT_DOMAIN_ID};
 use duthub_core::lease::WriteIdentity;
 use duthub_core::media_op::{MediaArtifact, MediaOp, MediaOpReply, RecordingHandle};
 
@@ -166,7 +167,7 @@ pub struct DutControlArgs {
     /// Off duration in ms for `power_cycle` (default 1500, clamped 200..=10000).
     #[serde(default)]
     pub off_ms: Option<u64>,
-    /// Plain image filename inside the DUT directory (or images/data/), required for action == "`flash_update`".
+    /// Firmware image reference for `action == "flash_update"`: `"image/<filename>"` (DUT private), `"domain:<domainId>/image/<filename>"` (ancestor shared), or bare `"<filename>"` (resolved nearest-first).
     #[serde(default)]
     pub file_id: Option<String>,
     /// Optional flash tool preset ID from settings.flashTools[] (defaults to the DUT's bound or first configured preset).
@@ -471,6 +472,24 @@ struct DutFilesArgs {
     /// Optional category filter. Use an exact category name listed in the tool description.
     #[serde(default)]
     category: Option<String>,
+    /// Include inherited shared domain images when listing all files or `category="image"` (default: `true`).
+    #[serde(default)]
+    include_shared: Option<bool>,
+    #[serde(default)]
+    offset: usize,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct DomainFilesArgs {
+    /// Target domain ID (`"root"` or custom `dom-*`). Defaults to the listener's domain.
+    #[serde(default)]
+    domain_id: Option<String>,
+    /// Include shared images inherited from ancestor domains (default: `true`).
+    #[serde(default)]
+    include_ancestors: Option<bool>,
     #[serde(default)]
     offset: usize,
     #[serde(default = "default_limit")]
@@ -1464,8 +1483,8 @@ pub struct McpServerCore {
     access: Option<Arc<AccessContext>>,
     /// Address advertised in the generated skill for this listener.
     listener_endpoint: Option<SocketAddr>,
-    /// DUT bound to a dedicated listener. General listeners have no fixed DUT.
-    listener_dut: Option<Arc<str>>,
+    /// Scope bound to this listener (`Domain` for root/custom domains, `Dut` for single-DUT endpoints).
+    listener_scope: EndpointScope,
     /// Evidence-only server (A2A): tool calls outside [`EVIDENCE_TOOL_NAMES`]
     /// are rejected even when they are otherwise plan-safe reads.
     evidence_scope: bool,
@@ -1489,7 +1508,7 @@ impl std::fmt::Debug for McpServerCore {
         f.debug_struct("McpServerCore")
             .field("has_access", &self.access.is_some())
             .field("listener_endpoint", &self.listener_endpoint)
-            .field("listener_dut", &self.listener_dut)
+            .field("listener_scope", &self.listener_scope)
             .field("evidence_scope", &self.evidence_scope)
             .field("has_notifier", &self.notifier.is_some())
             .finish_non_exhaustive()
@@ -1503,7 +1522,7 @@ impl McpServerCore {
             access,
             workflows: Arc::default(),
             listener_endpoint: None,
-            listener_dut: None,
+            listener_scope: EndpointScope::root_domain(),
             evidence_scope: false,
             notifier: None,
             max_binary_resource_bytes: DEFAULT_MAX_BINARY_RESOURCE_BYTES,
@@ -1518,7 +1537,7 @@ impl McpServerCore {
     /// peer), bound to one DUT, and restricted to [`EVIDENCE_TOOL_NAMES`].
     pub fn for_evidence(state: Arc<dyn McpState>, dut_id: &str) -> Self {
         let mut server = Self::new(state, None);
-        server.listener_dut = Some(Arc::from(dut_id));
+        server.listener_scope = EndpointScope::dut(dut_id);
         server.evidence_scope = true;
         server
     }
@@ -1528,9 +1547,46 @@ impl McpServerCore {
         self
     }
 
-    pub(crate) fn with_listener_dut_arc(mut self, dut_id: Option<Arc<str>>) -> Self {
-        self.listener_dut = dut_id;
+    pub(crate) fn with_listener_scope(mut self, scope: EndpointScope) -> Self {
+        self.listener_scope = scope;
         self
+    }
+
+    fn listener_in_scope_for_dut(&self, dut_id: &str) -> bool {
+        match &self.listener_scope {
+            EndpointScope::Dut { dut_id: bound } => bound == dut_id,
+            EndpointScope::Domain { domain_id } => {
+                let topo = self.state.domain_topology();
+                domain_id != ISOLATED_DOMAIN_ID
+                    && !topo.is_dut_isolated(dut_id)
+                    && (domain_id == ROOT_DOMAIN_ID || topo.domain_contains_dut(domain_id, dut_id))
+            }
+        }
+    }
+
+    fn listener_in_scope_for_domain(&self, domain_id: &str, write: bool) -> bool {
+        if domain_id == ISOLATED_DOMAIN_ID {
+            return false;
+        }
+        let topology = self.state.domain_topology();
+        match &self.listener_scope {
+            EndpointScope::Domain { domain_id: bound } => {
+                bound == ROOT_DOMAIN_ID
+                    || if write {
+                        topology.is_ancestor_or_self(bound, domain_id)
+                    } else {
+                        topology.is_ancestor_or_self(bound, domain_id)
+                            || topology.is_ancestor_or_self(domain_id, bound)
+                    }
+            }
+            EndpointScope::Dut { dut_id } => {
+                !write
+                    && topology
+                        .ancestors_of_dut(dut_id)
+                        .iter()
+                        .any(|ancestor| ancestor == domain_id)
+            }
+        }
     }
 
     /// Attach (or clear) the host notifier for `notify_user`.
@@ -1640,9 +1696,7 @@ impl McpServerCore {
             .list_duts()
             .into_iter()
             .filter(|dut| {
-                self.listener_dut
-                    .as_deref()
-                    .is_none_or(|bound| bound == dut.dut_id)
+                self.listener_in_scope_for_dut(&dut.dut_id)
                     && self.access.as_ref().is_none_or(|access| {
                         access
                             .auth
@@ -1681,31 +1735,68 @@ impl McpServerCore {
     }
 
     fn readable_dut_ids(&self, principal: &Principal) -> Option<std::collections::HashSet<String>> {
-        if let Some(bound) = self.listener_dut.as_deref() {
+        if let EndpointScope::Dut { dut_id: bound } = &self.listener_scope {
             let mut set = std::collections::HashSet::new();
             if self.has_grant(principal, bound, DutAction::Read) {
-                set.insert(bound.to_owned());
+                set.insert(bound.clone());
             }
             return Some(set);
         }
-        if matches!(principal, Principal::LocalAdmin) || self.access.is_none() {
+        if matches!(&self.listener_scope, EndpointScope::Domain { domain_id } if domain_id == ROOT_DOMAIN_ID)
+            && (matches!(principal, Principal::LocalAdmin) || self.access.is_none())
+        {
             return None;
         }
         Some(
             self.state
                 .list_duts()
                 .into_iter()
-                .filter(|dut| self.has_grant(principal, &dut.dut_id, DutAction::Read))
+                .filter(|dut| {
+                    self.listener_in_scope_for_dut(&dut.dut_id)
+                        && self.has_grant(principal, &dut.dut_id, DutAction::Read)
+                })
                 .map(|dut| dut.dut_id)
                 .collect(),
         )
     }
 
+    fn readable_domain_ids(
+        &self,
+        principal: &Principal,
+    ) -> Option<std::collections::HashSet<String>> {
+        if matches!(&self.listener_scope, EndpointScope::Domain { domain_id } if domain_id == ROOT_DOMAIN_ID)
+            && (matches!(principal, Principal::LocalAdmin) || self.access.is_none())
+        {
+            return None;
+        }
+        let topology = self.state.domain_topology();
+        Some(
+            topology
+                .all_domain_ids()
+                .iter()
+                .filter(|dom_id| {
+                    self.listener_in_scope_for_domain(dom_id, false)
+                        && self.access.as_ref().is_none_or(|access| {
+                            access
+                                .auth
+                                .authorize_domain(principal, dom_id, DutAction::Read)
+                                .is_ok()
+                        })
+                })
+                .cloned()
+                .collect(),
+        )
+    }
+
     fn workspace_root_policy(&self) -> duthub_core::workspace_fs::WorkspaceRootPolicy {
-        if self.listener_dut.is_some() {
-            duthub_core::workspace_fs::WorkspaceRootPolicy::DutOwnedOnly
-        } else {
-            duthub_core::workspace_fs::WorkspaceRootPolicy::AllowSharedRoot
+        match &self.listener_scope {
+            EndpointScope::Domain { domain_id } if domain_id == ROOT_DOMAIN_ID => {
+                duthub_core::workspace_fs::WorkspaceRootPolicy::RootDomain
+            }
+            EndpointScope::Domain { .. } => {
+                duthub_core::workspace_fs::WorkspaceRootPolicy::DomainScoped
+            }
+            EndpointScope::Dut { .. } => duthub_core::workspace_fs::WorkspaceRootPolicy::DutScoped,
         }
     }
 
@@ -1735,9 +1826,7 @@ impl McpServerCore {
                 .list_duts()
                 .iter()
                 .filter(|dut| {
-                    self.listener_dut
-                        .as_deref()
-                        .is_none_or(|bound| bound == dut.dut_id)
+                    self.listener_in_scope_for_dut(&dut.dut_id)
                         && access
                             .auth
                             .authorize(principal, &dut.dut_id, DutAction::Read)
@@ -1830,11 +1919,8 @@ impl McpServerCore {
         dut_id: &str,
         action: DutAction,
     ) -> Result<(), rmcp::ErrorData> {
-        // Reject cross-DUT requests without disclosing target existence.
-        if let Some(bound) = self.listener_dut.as_deref()
-            && bound != dut_id
-        {
-            return Err(unauthorized_error(bound, action.as_str()));
+        if !self.listener_in_scope_for_dut(dut_id) {
+            return Err(unauthorized_error(dut_id, action.as_str()));
         }
         let Some(access) = &self.access else {
             return Ok(());
@@ -1856,17 +1942,48 @@ impl McpServerCore {
         Err(unauthorized_error(dut_id, action.as_str()))
     }
 
-    /// Whether the principal holds the grant, without recording a denial.
-    ///
-    /// Status and skill responses probe several actions at once to describe a
-    /// credential. A missing grant there is an answer, not an attempted call,
-    /// so it must never reach the audit log as `grant.deny`.
+    fn has_domain_grant(&self, principal: &Principal, domain_id: &str, action: DutAction) -> bool {
+        let write = action != DutAction::Read;
+        if !self.listener_in_scope_for_domain(domain_id, write) {
+            return false;
+        }
+        let Some(access) = &self.access else {
+            return true;
+        };
+        if matches!(principal, Principal::LocalAdmin) {
+            return true;
+        }
+        access
+            .auth
+            .authorize_domain(principal, domain_id, action)
+            .is_ok()
+    }
+
+    fn authorize_domain(
+        &self,
+        principal: &Principal,
+        domain_id: &str,
+        action: DutAction,
+    ) -> Result<(), rmcp::ErrorData> {
+        if self.has_domain_grant(principal, domain_id, action) {
+            return Ok(());
+        }
+        let subject = format!("domain:{domain_id}");
+        if let Some(access) = &self.access {
+            access.audit.record(
+                "grant.deny",
+                principal.audit_identity().map(|(a, _)| a),
+                principal.audit_identity().map(|(_, c)| c),
+                Some(&subject),
+                duthub_core::audit::AuditOutcome::Denied,
+                Some(&format!("{} not granted", action.as_str())),
+            );
+        }
+        Err(unauthorized_error(&subject, action.as_str()))
+    }
+
     fn has_grant(&self, principal: &Principal, dut_id: &str, action: DutAction) -> bool {
-        if self
-            .listener_dut
-            .as_deref()
-            .is_some_and(|bound| bound != dut_id)
-        {
+        if !self.listener_in_scope_for_dut(dut_id) {
             return false;
         }
         self.access
@@ -1952,9 +2069,9 @@ impl McpServerCore {
         self.authorize(principal, dut_id, DutAction::Read)
     }
 
-    /// Return the default DUT for a dedicated endpoint.
+    /// Return the default DUT for a single-DUT dedicated endpoint.
     fn scoped_dut<'a>(&'a self, requested: Option<&'a str>) -> Option<&'a str> {
-        requested.or(self.listener_dut.as_deref())
+        requested.or_else(|| self.listener_scope.as_dut_id())
     }
 
     /// Ask the host to raise the folder-ownership decision for an ownership
@@ -1997,10 +2114,9 @@ impl McpServerCore {
         )
     }
 
-    /// Listing tools require a read grant for at least one DUT.
-    /// Filter individual DUT results against their own grants.
+    /// Listing tools require read access for at least one DUT or domain.
     fn authorize_any_read(&self, principal: &Principal) -> Result<(), rmcp::ErrorData> {
-        if let Some(bound) = self.listener_dut.as_deref() {
+        if let EndpointScope::Dut { dut_id: bound } = &self.listener_scope {
             return self.authorize(principal, bound, DutAction::Read);
         }
         let Some(access) = &self.access else {
@@ -2012,14 +2128,7 @@ impl McpServerCore {
         let Principal::Agent { credential_id, .. } = principal else {
             return Ok(());
         };
-        // Combine persistent and session-specific grants.
-        // Inactive and unknown credentials cannot use either grant source.
-        let any_read = access.auth.grants_for(credential_id).is_some_and(|grants| {
-            grants
-                .iter()
-                .any(|grant| grant.actions.contains(&DutAction::Read))
-        });
-        if any_read {
+        if access.auth.has_any_read(principal) {
             Ok(())
         } else {
             access.audit.record(
@@ -2040,13 +2149,9 @@ impl McpServerCore {
         principal: &Principal,
         dut_id: &str,
     ) -> Result<(), rmcp::ErrorData> {
-        // The label names a class of grants, so it is spelled out in English
-        // like every other diagnostic instead of borrowing a `DutAction` name.
         const ANY_WRITE: &str = "any-write";
-        if let Some(bound) = self.listener_dut.as_deref()
-            && bound != dut_id
-        {
-            return Err(unauthorized_error(bound, ANY_WRITE));
+        if !self.listener_in_scope_for_dut(dut_id) {
+            return Err(unauthorized_error(dut_id, ANY_WRITE));
         }
         let Some(access) = &self.access else {
             return Ok(());
@@ -2694,9 +2799,7 @@ impl McpServerCore {
             .list_duts()
             .into_iter()
             .filter(|dut| {
-                self.listener_dut
-                    .as_deref()
-                    .is_none_or(|bound| bound == dut.dut_id)
+                self.listener_in_scope_for_dut(&dut.dut_id)
                     && self.access.as_ref().is_none_or(|access| {
                         access
                             .auth
@@ -3332,12 +3435,8 @@ impl McpServerCore {
                     files.retain(|file| file.id.starts_with(&prefix));
                 }
             }
-            let next =
-                (files.len() > args.offset.saturating_add(limit)).then(|| args.offset + limit);
-            let files: Vec<serde_json::Value> = files
+            let mut files: Vec<serde_json::Value> = files
                 .into_iter()
-                .skip(args.offset)
-                .take(limit)
                 .map(|file| {
                     let top_category = file
                         .id
@@ -3356,6 +3455,7 @@ impl McpServerCore {
                                 .then_some(duthub_core::dut_artifacts::IMAGE_DIR)
                         });
                     let mut val = serde_json::to_value(&file).unwrap_or(serde_json::Value::Null);
+                    val["scope"] = serde_json::json!("dut");
                     val["resourceUri"] =
                         serde_json::json!(format!("duthub://dut/{dut_id}/files/{}", file.id));
                     if let Some(cat) = top_category {
@@ -3364,16 +3464,55 @@ impl McpServerCore {
                     val
                 })
                 .collect();
+            let want_shared = args.include_shared.unwrap_or(true)
+                && category_filter
+                    .as_deref()
+                    .is_none_or(|c| c == duthub_core::dut_artifacts::IMAGE_DIR);
+            if want_shared {
+                let topology = self.state.domain_topology();
+                for dom_id in topology.ancestors_of_dut(dut_id) {
+                    if !self.has_domain_grant(&principal.0, &dom_id, DutAction::Read) {
+                        continue;
+                    }
+                    let Some(folder) = self.state.domain_folder_name(&dom_id) else {
+                        continue;
+                    };
+                    if let Ok(entries) =
+                        duthub_core::domain_artifacts::list_domain_images(&root, &dom_id, &folder)
+                    {
+                        for entry in entries {
+                            files.push(serde_json::json!({
+                                "id": entry.id,
+                                "filename": entry.filename,
+                                "bytes": entry.bytes,
+                                "mtimeUnixMs": entry.mtime_unix_ms,
+                                "sha256": entry.sha256,
+                                "category": duthub_core::dut_artifacts::IMAGE_DIR,
+                                "scope": "domain",
+                                "domainId": entry.domain_id,
+                                "domainName": entry.domain_name,
+                                "resourceUri": format!(
+                                    "duthub://domain/{}/image/{}",
+                                    entry.domain_id, entry.filename
+                                ),
+                            }));
+                        }
+                    }
+                }
+            }
+            let next =
+                (files.len() > args.offset.saturating_add(limit)).then(|| args.offset + limit);
+            let files: Vec<serde_json::Value> =
+                files.into_iter().skip(args.offset).take(limit).collect();
             return Ok(Json(serde_json::json!({
                 "files": files,
                 "categories": duthub_core::dut_artifacts::DUT_CATEGORY_DIRS,
                 "nextOffset": next,
             })));
         }
-        // A general listener lists eligible DUTs when no specific DUT was requested.
-        // The credential still needs a read grant.
+        // A general listener lists only DUTs authorized for this principal.
         self.authorize_any_read(&principal.0)?;
-        let mut duts = self.state.list_duts();
+        let mut duts = self.authorized_duts(&principal.0);
         duts.sort_unstable_by(|left, right| left.dut_id.cmp(&right.dut_id));
         let next = (duts.len() > args.offset.saturating_add(limit)).then(|| args.offset + limit);
         let duts: Vec<_> = duts
@@ -3423,7 +3562,131 @@ impl McpServerCore {
     }
 
     #[tool(
-        description = "浏览工作目录（对 Agent 等同于根路径 `/`）下的文件与子目录。严格限制在工作目录内，自动隐藏 `.duthub`/点文件及无权访问的 DUT 目录，并返回 HTTP 下载路径。"
+        description = "List visible cgroup-style DUT domains (including built-in 'root' for all devices), member DUTs, effective actions, and shared image upload HTTP endpoints."
+    )]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "rmcp #[tool] extractor takes CurrentPrincipal by value"
+    )]
+    fn domain_list(
+        &self,
+        principal: CurrentPrincipal,
+    ) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+        self.authorize_any_read(&principal.0)?;
+        let base_url = self.listener_endpoint.map_or_else(
+            || "http://127.0.0.1:8797".to_owned(),
+            |ep| format!("http://{ep}"),
+        );
+        let domains: Vec<serde_json::Value> = self
+            .state
+            .list_domains()
+            .into_iter()
+            .filter(|dom| self.has_domain_grant(&principal.0, &dom.domain_id, DutAction::Read))
+            .map(|mut dom| {
+                // Redact sibling/unrelated DUTs and child domains on ancestor summaries
+                // so scoped credentials only see their own authorized subtree.
+                if !matches!(principal.0, Principal::LocalAdmin) {
+                    dom.direct_dut_ids
+                        .retain(|dut_id| self.has_grant(&principal.0, dut_id, DutAction::Read));
+                    dom.effective_dut_ids
+                        .retain(|dut_id| self.has_grant(&principal.0, dut_id, DutAction::Read));
+                    dom.child_domain_ids.retain(|child_id| {
+                        self.has_domain_grant(&principal.0, child_id, DutAction::Read)
+                    });
+                }
+                let mut val = serde_json::to_value(&dom).unwrap_or(serde_json::Value::Null);
+                val["imageUploadUrl"] = serde_json::json!(format!(
+                    "{base_url}/domain/{}/image/<filename>",
+                    dom.domain_id
+                ));
+                val["tusUploadUrl"] =
+                    serde_json::json!(format!("{base_url}/domain/{}/transfer", dom.domain_id));
+                val
+            })
+            .collect();
+        Ok(Json(serde_json::json!({
+            "scope": self.listener_scope,
+            "domains": domains,
+        })))
+    }
+
+    #[tool(
+        description = "List shared firmware images stored under a domain (and optionally its ancestor domains). Returned fileId values ('domain:<id>/image/<file>') can be passed directly to dut_control(action='flash_update')."
+    )]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "required by rmcp #[tool] extractor signature"
+    )]
+    fn domain_files(
+        &self,
+        Parameters(args): Parameters<DomainFilesArgs>,
+        principal: CurrentPrincipal,
+    ) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+        let topology = self.state.domain_topology();
+        let target_domain = args
+            .domain_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| self.listener_scope.as_domain_id().map(str::to_owned))
+            .or_else(|| {
+                self.listener_scope
+                    .as_dut_id()
+                    .map(|dut| topology.dut_domain(dut).to_owned())
+            })
+            .unwrap_or_else(|| ROOT_DOMAIN_ID.to_owned());
+        self.authorize_domain(&principal.0, &target_domain, DutAction::Read)?;
+        let root = self
+            .state
+            .dut_artifact_root()
+            .ok_or_else(|| state_err("Workspace root directory unavailable"))?;
+        let include_ancestors = args.include_ancestors.unwrap_or(true);
+        let chain: Vec<String> = if include_ancestors {
+            topology.ancestors_of_domain(&target_domain).to_vec()
+        } else {
+            vec![target_domain.clone()]
+        };
+        let mut all_images = Vec::new();
+        for dom_id in chain {
+            if !self.has_domain_grant(&principal.0, &dom_id, DutAction::Read) {
+                continue;
+            }
+            let Some(folder) = self.state.domain_folder_name(&dom_id) else {
+                continue;
+            };
+            if let Ok(entries) =
+                duthub_core::domain_artifacts::list_domain_images(&root, &dom_id, &folder)
+            {
+                for entry in entries {
+                    let mut val = serde_json::to_value(&entry).unwrap_or(serde_json::Value::Null);
+                    val["resourceUri"] = serde_json::json!(format!(
+                        "duthub://domain/{}/image/{}",
+                        entry.domain_id, entry.filename
+                    ));
+                    val["inherited"] = serde_json::json!(entry.domain_id != target_domain);
+                    all_images.push(val);
+                }
+            }
+        }
+        let limit = args.limit.clamp(1, 200);
+        let total = all_images.len();
+        let next = (total > args.offset.saturating_add(limit)).then(|| args.offset + limit);
+        let files: Vec<serde_json::Value> = all_images
+            .into_iter()
+            .skip(args.offset)
+            .take(limit)
+            .collect();
+        Ok(Json(serde_json::json!({
+            "domainId": target_domain,
+            "files": files,
+            "total": total,
+            "nextOffset": next,
+        })))
+    }
+
+    #[tool(
+        description = "浏览工作目录（对 Agent 等同于根路径 `/`）下的文件与子目录。严格限制在工作目录内，自动隐藏 `.duthub`/点文件及无权访问的 DUT/域目录，并返回 HTTP 下载路径。"
     )]
     async fn workspace_list(
         &self,
@@ -3436,6 +3699,7 @@ impl McpServerCore {
             .dut_artifact_root()
             .ok_or_else(|| state_err("Workspace root directory unavailable"))?;
         let allowed_duts = self.readable_dut_ids(&principal.0);
+        let allowed_domains = self.readable_domain_ids(&principal.0);
         let raw_path = args.path.unwrap_or_else(|| "/".to_owned());
         let segments = duthub_core::workspace_fs::parse_virtual_path(&raw_path)
             .map_err(|err| workspace_io_err(&err))?;
@@ -3455,6 +3719,11 @@ impl McpServerCore {
                     max_depth,
                     policy,
                     |id| allowed_duts.as_ref().is_none_or(|set| set.contains(id)),
+                    |dom_id| {
+                        allowed_domains
+                            .as_ref()
+                            .is_none_or(|set| set.contains(dom_id))
+                    },
                 ) {
                     Ok(res) => Ok(res),
                     Err(err) if is_root && err.kind() == std::io::ErrorKind::NotFound => {
@@ -3513,6 +3782,7 @@ impl McpServerCore {
             .dut_artifact_root()
             .ok_or_else(|| state_err("Workspace root directory unavailable"))?;
         let allowed_duts = self.readable_dut_ids(&principal.0);
+        let allowed_domains = self.readable_domain_ids(&principal.0);
         let path = args.path;
         let offset = args.offset;
         let max_bytes = args.max_bytes;
@@ -3526,6 +3796,11 @@ impl McpServerCore {
                 max_bytes,
                 policy,
                 |id| allowed_duts.as_ref().is_none_or(|set| set.contains(id)),
+                |dom_id| {
+                    allowed_domains
+                        .as_ref()
+                        .is_none_or(|set| set.contains(dom_id))
+                },
             )
         })
         .await
@@ -3792,7 +4067,7 @@ impl McpServerCore {
             .map_err(|_| state_err("COM port discovery worker failed"))?
             .map_err(|err| state_err(&err))?;
 
-        let scoped = self.listener_dut.is_some()
+        let scoped = !self.listener_scope.is_root_domain()
             || (self.access.is_some() && !matches!(principal.0, Principal::LocalAdmin));
         let all_duts = self.state.list_duts();
         let readable_duts = self.authorized_duts(&principal.0);
@@ -4315,19 +4590,10 @@ impl McpServerCore {
         let locale = self.state.locale();
         let mut markdown =
             crate::skill::skill_for_endpoint_localized(self.listener_endpoint, locale);
-        if let Some(bound) = self.listener_dut.as_deref() {
-            let all_actions = [
-                DutAction::Read,
-                DutAction::SerialWrite,
-                DutAction::Adb,
-                DutAction::Relay,
-                DutAction::Power,
-                DutAction::Reset,
-                DutAction::Flash,
-                DutAction::Capture,
-            ];
-            let granted: Vec<&'static str> = all_actions
-                .into_iter()
+        if let Some(bound) = self.listener_scope.as_dut_id() {
+            let granted: Vec<&'static str> = DutAction::DEDICATED_ENDPOINT_ACTIONS
+                .iter()
+                .copied()
                 .filter(|action| self.has_grant(&principal.0, bound, *action))
                 .map(DutAction::as_str)
                 .collect();
@@ -4335,6 +4601,19 @@ impl McpServerCore {
                 crate::i18n::skill_bound_dut_readonly(locale, bound)
             } else {
                 crate::i18n::skill_bound_dut_grants(locale, bound, &granted)
+            };
+            let _ = writeln!(markdown, "{note}");
+        } else if let Some(domain_id) = self.listener_scope.as_domain_id() {
+            let granted: Vec<&'static str> = DutAction::ALL_DOMAIN_ACTIONS
+                .iter()
+                .copied()
+                .filter(|action| self.has_domain_grant(&principal.0, domain_id, *action))
+                .map(DutAction::as_str)
+                .collect();
+            let note = if granted.len() == 1 && granted[0] == "read" {
+                crate::i18n::skill_bound_domain_readonly(locale, domain_id)
+            } else {
+                crate::i18n::skill_bound_domain_grants(locale, domain_id, &granted)
             };
             let _ = writeln!(markdown, "{note}");
         }
@@ -4988,63 +5267,127 @@ impl McpServerCore {
                 }
                 "flash_update" => {
                     let Some(fid) = file_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-                        return Err("INVALID_FILE_ID: fileId is required for action=flash_update. Call dut_files(category=\"image\") and pass e.g. \"image/update.img\" or \"update.img\".".into());
+                        return Err("INVALID_FILE_ID: fileId is required for action=flash_update. Call dut_files(category=\"image\") or domain_files() and pass e.g. \"image/update.img\", \"update.img\", or \"domain:<domainId>/image/update.img\".".into());
                     };
-                    // Allow either a plain filename (`update.img`) or canonical `image/<filename>`.
                     // Reject traversal, backslashes, other subdirectories, or non-image extensions
                     // before entering Protected state so bad inputs never hold Protected exclusion.
-                    let valid_image_ref = if let Some((subdir, base)) = fid.split_once('/') {
-                        subdir == duthub_core::dut_artifacts::IMAGE_DIR
-                            && !base.contains('/')
-                            && duthub_core::dut_artifacts::validate_image_filename(base).is_ok()
-                    } else {
-                        duthub_core::dut_artifacts::validate_image_filename(fid).is_ok()
+                    let parsed_ref = match duthub_core::domain_artifacts::parse_image_ref(fid) {
+                        Ok(parsed) => parsed,
+                        Err(err) => {
+                            return Err(ControlExecErr::Msg(format!("INVALID_FILE_ID: {err}")));
+                        }
                     };
-                    if fid.contains('\\') || fid.contains("..") || !valid_image_ref {
+                    let topology = state.domain_topology();
+                    // Check active upload races BEFORE image existence lookup so an in-flight
+                    // staging upload reports UPLOAD_IN_PROGRESS instead of IMAGE_NOT_FOUND.
+                    let pre_busy = access.as_ref().is_some_and(|ctx| match parsed_ref {
+                        duthub_core::domain_artifacts::ImageRef::DomainExplicit {
+                            domain_id,
+                            filename,
+                        } => ctx.is_domain_upload_active(domain_id, filename),
+                        duthub_core::domain_artifacts::ImageRef::DutPrivate(filename) => {
+                            ctx.is_upload_active(&dut_id, filename)
+                        }
+                        duthub_core::domain_artifacts::ImageRef::Bare(filename) => {
+                            ctx.is_upload_active(&dut_id, filename)
+                                || topology
+                                    .ancestors_of_dut(&dut_id)
+                                    .iter()
+                                    .any(|dom_id| ctx.is_domain_upload_active(dom_id, filename))
+                        }
+                    });
+                    if pre_busy {
                         return Err(ControlExecErr::Msg(format!(
-                            "INVALID_FILE_ID: '{fid}' is not a valid DUT image fileId. Pass a plain filename or 'image/<name>' ending with .img/.bin/.iso from dut_files(category=\"image\")."
+                            "UPLOAD_IN_PROGRESS: '{fid}' is currently being uploaded; wait for the upload to complete before flashing it."
                         )));
                     }
-                    // Reject flashing a file whose upload is still in progress (reverse race guard).
-                    let target_basename = fid.rsplit(['/', '\\']).next().unwrap_or(fid);
-                    if access
-                        .as_ref()
-                        .is_some_and(|ctx| ctx.is_upload_active(&dut_id, target_basename))
-                    {
-                        return Err(ControlExecErr::Msg(format!(
-                            "UPLOAD_IN_PROGRESS: '{fid}' is currently being uploaded; wait for the upload to complete before flashing it (other already-uploaded images can be flashed concurrently)."
-                        )));
-                    }
-                    // Pre-check image presence before entering Protected state so missing files
-                    // return actionable guidance and available images without locking the DUT.
+                    // Pre-check private or inherited shared image BEFORE entering Protected state.
+                    let mut resolved_scope: Option<duthub_core::domain_artifacts::ResolvedImage> =
+                        None;
                     if let (Some(root), Some(dut)) =
                         (state.dut_artifact_root(), state.dut_info(&dut_id))
-                        && duthub_core::dut_artifacts::resolve_owned_file(
-                            &root, &dut.dut_id, &dut.name, fid,
-                        )
-                        .is_err()
                     {
-                        let available: Vec<String> = duthub_core::dut_artifacts::list_files(
-                            &root, &dut.dut_id, &dut.name,
-                        )
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|f| {
-                            f.id.starts_with("image/")
-                                || f.id.starts_with("images/data/")
-                                || (!f.id.contains('/')
-                                    && duthub_core::dut_artifacts::is_allowed_image_extension(&f.id))
-                        })
-                        .map(|f| f.id)
-                        .collect();
-                        let list_hint = if available.is_empty() {
-                            "no images currently staged; upload one via PUT /dut/<dutId>/image/<filename> (curl -T) or tus 1.0.0 /dut/<dutId>/transfer (ztus)".to_owned()
-                        } else {
-                            format!("available images: [{}]", available.join(", "))
-                        };
-                        return Err(ControlExecErr::Msg(format!(
-                            "IMAGE_NOT_FOUND: '{fid}' does not exist in DUT folder ({list_hint})."
-                        )));
+                        match duthub_core::domain_artifacts::resolve_dut_or_inherited_image(
+                            &root,
+                            &dut.dut_id,
+                            &dut.name,
+                            &topology,
+                            fid,
+                        ) {
+                            Ok(resolved) => {
+                                let upload_busy =
+                                    access.as_ref().is_some_and(|ctx| match &resolved.scope {
+                                        duthub_core::domain_artifacts::ImageSourceScope::Dut(
+                                            id,
+                                        ) => ctx.is_upload_active(id, &resolved.basename),
+                                        duthub_core::domain_artifacts::ImageSourceScope::Domain {
+                                            domain_id,
+                                            ..
+                                        } => ctx.is_domain_upload_active(
+                                            domain_id,
+                                            &resolved.basename,
+                                        ),
+                                    });
+                                if upload_busy {
+                                    return Err(ControlExecErr::Msg(format!(
+                                        "UPLOAD_IN_PROGRESS: '{}' is currently being uploaded; wait for the upload to complete before flashing it.",
+                                        resolved.canonical_file_id
+                                    )));
+                                }
+                                resolved_scope = Some(resolved);
+                            }
+                            Err(duthub_core::domain_artifacts::ResolveImageError::DomainUnauthorized {
+                                domain_id,
+                                dut_id: target_dut,
+                            }) => {
+                                return Err(ControlExecErr::Msg(format!(
+                                    "DOMAIN_IMAGE_UNAUTHORIZED: domain '{domain_id}' is not an ancestor of DUT '{target_dut}'."
+                                )));
+                            }
+                            Err(err) => {
+                                let mut available: Vec<String> =
+                                    duthub_core::dut_artifacts::list_files(
+                                        &root, &dut.dut_id, &dut.name,
+                                    )
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .filter(|f| {
+                                        f.id.starts_with("image/")
+                                            || f.id.starts_with("images/data/")
+                                            || (!f.id.contains('/')
+                                                && duthub_core::dut_artifacts::is_allowed_image_extension(&f.id))
+                                    })
+                                    .map(|f| f.id)
+                                    .collect();
+                                for dom_id in topology.ancestors_of_dut(&dut_id) {
+                                    if let Some(folder) = state.domain_folder_name(&dom_id)
+                                        && let Ok(imgs) = duthub_core::domain_artifacts::list_domain_images(
+                                            &root, &dom_id, &folder,
+                                        )
+                                    {
+                                        available.extend(imgs.into_iter().map(|img| img.id));
+                                    }
+                                }
+                                let list_hint = if available.is_empty() {
+                                    "no images staged; upload via PUT /dut/<dutId>/image/<file> or PUT /domain/<domainId>/image/<file>".to_owned()
+                                } else {
+                                    format!("available images: [{}]", available.join(", "))
+                                };
+                                return Err(ControlExecErr::Msg(format!(
+                                    "IMAGE_NOT_FOUND: {err} ({list_hint})."
+                                )));
+                            }
+                        }
+                    } else {
+                        let target_basename = fid.rsplit(['/', '\\']).next().unwrap_or(fid);
+                        if access
+                            .as_ref()
+                            .is_some_and(|ctx| ctx.is_upload_active(&dut_id, target_basename))
+                        {
+                            return Err(ControlExecErr::Msg(format!(
+                                "UPLOAD_IN_PROGRESS: '{fid}' is currently being uploaded; wait for the upload to complete before flashing it."
+                            )));
+                        }
                     }
                     let presets = state.flash_presets();
                     let resolved_preset = preset_id
@@ -5127,7 +5470,44 @@ impl McpServerCore {
                             has_baseline,
                         ))));
                     }
+                    // Re-check active uploads immediately before entering Protected to close
+                    // the TOCTOU window during flash_list_for_dut preflight.
+                    let post_busy = access.as_ref().is_some_and(|ctx| {
+                        if let Some(resolved) = resolved_scope.as_ref() {
+                            match &resolved.scope {
+                                duthub_core::domain_artifacts::ImageSourceScope::Dut(id) => {
+                                    ctx.is_upload_active(id, &resolved.basename)
+                                }
+                                duthub_core::domain_artifacts::ImageSourceScope::Domain {
+                                    domain_id,
+                                    ..
+                                } => ctx.is_domain_upload_active(domain_id, &resolved.basename),
+                            }
+                        } else {
+                            match parsed_ref {
+                                duthub_core::domain_artifacts::ImageRef::DomainExplicit {
+                                    domain_id,
+                                    filename,
+                                } => ctx.is_domain_upload_active(domain_id, filename),
+                                duthub_core::domain_artifacts::ImageRef::DutPrivate(filename) => {
+                                    ctx.is_upload_active(&dut_id, filename)
+                                }
+                                duthub_core::domain_artifacts::ImageRef::Bare(filename) => {
+                                    ctx.is_upload_active(&dut_id, filename)
+                                        || topology.ancestors_of_dut(&dut_id).iter().any(|dom_id| {
+                                            ctx.is_domain_upload_active(dom_id, filename)
+                                        })
+                                }
+                            }
+                        }
+                    });
+                    if post_busy {
+                        return Err(ControlExecErr::Msg(format!(
+                            "UPLOAD_IN_PROGRESS: '{fid}' started uploading during preflight; wait for the upload to complete before flashing it."
+                        )));
+                    }
                     let target_location = resolution.target_id.clone();
+                    let target_basename = fid.rsplit(['/', '\\']).next().unwrap_or(fid);
                     let protected = access
                         .as_ref()
                         .and_then(|ctx| {
@@ -7016,10 +7396,12 @@ fn notify_response(outcome: NotifyOutcome, ui_connected: Option<bool>) -> serde_
     payload
 }
 
-/// The 14 read-only Plan tools exposed by every authenticated duthub MCP listener.
+/// The 16 read-only Plan tools exposed by every authenticated duthub MCP listener.
 pub const PLAN_TOOL_NAMES: &[&str] = &[
     "dut_list",
     "dut_status",
+    "domain_list",
+    "domain_files",
     "list_com_ports",
     "serial_read",
     "log_segments",
@@ -7171,7 +7553,7 @@ fn audit_tool_result(result: &Result<CallToolResponse, rmcp::ErrorData>) -> (Aud
     }
 }
 
-/// Read-only Plan surface: the 10 streamlined tools every authenticated listener exposes.
+/// Read-only Plan surface: the 16 streamlined tools every authenticated listener exposes.
 static PLAN_ROUTER: LazyLock<ToolRouter<McpServerCore>> = LazyLock::new(|| {
     let mut router = McpServerCore::tool_router();
     for tool in router.list_all() {
@@ -7182,10 +7564,10 @@ static PLAN_ROUTER: LazyLock<ToolRouter<McpServerCore>> = LazyLock::new(|| {
     router
 });
 
-/// User-configured listener surface: the 14 Plan tools plus the 9
-/// `USER_EXTRA_TOOL_NAMES` interactive/control tools (23 total). Desktop-issued
+/// User-configured listener surface: the 16 Plan tools plus the 9
+/// `USER_EXTRA_TOOL_NAMES` interactive/control tools (25 total). Desktop-issued
 /// Agent sessions, stdio snapshots and A2A endpoints never attach a notifier
-/// and therefore only see the 14 read-only Plan tools (or 5 evidence tools for A2A).
+/// and therefore only see the 16 read-only Plan tools (or 5 evidence tools for A2A).
 static PLAN_ROUTER_WITH_NOTIFY: LazyLock<ToolRouter<McpServerCore>> = LazyLock::new(|| {
     let mut router = McpServerCore::tool_router();
     for tool in router.list_all() {
@@ -7469,6 +7851,12 @@ impl ServerHandler for McpServerCore {
             .with_description("Read a screenshot PNG or artifact strictly inside the DUT folder (up to 4 MiB; use dut_file_read for larger files).")
             .with_mime_type("application/octet-stream"),
             rmcp::model::ResourceTemplate::new(
+                "duthub://domain/{domainId}/image/{filename}",
+                "Domain Shared Firmware Image",
+            )
+            .with_description("Read metadata or small shared image files inside a domain (prefer GET /domain/{domainId}/image/{filename} for large binaries).")
+            .with_mime_type("application/octet-stream"),
+            rmcp::model::ResourceTemplate::new(
                 "duthub://workspace/{path}",
                 "Workspace Virtual Root File",
             )
@@ -7508,6 +7896,75 @@ impl ServerHandler for McpServerCore {
             ])
             .into());
         }
+        if let Some(rest) = uri.strip_prefix("duthub://domain/") {
+            let Some((raw_domain_id, sub)) = rest.split_once('/') else {
+                return Err(rmcp::ErrorData::invalid_params(
+                    "Expected duthub://domain/{domainId}/image/{filename}",
+                    None,
+                ));
+            };
+            let Some(raw_filename) = sub.strip_prefix("image/") else {
+                return Err(rmcp::ErrorData::invalid_params(
+                    "Expected duthub://domain/{domainId}/image/{filename}",
+                    None,
+                ));
+            };
+            let domain_id = decode_virtual_url_path(raw_domain_id)
+                .map_err(|err| rmcp::ErrorData::invalid_params(err.to_string(), None))?;
+            let filename = decode_virtual_url_path(raw_filename)
+                .map_err(|err| rmcp::ErrorData::invalid_params(err.to_string(), None))?;
+            self.authorize_domain(&principal, &domain_id, DutAction::Read)?;
+            let root = self
+                .state
+                .dut_artifact_root()
+                .ok_or_else(|| state_err("Workspace root directory unavailable"))?;
+            let folder = self
+                .state
+                .domain_folder_name(&domain_id)
+                .ok_or_else(|| rmcp::ErrorData::resource_not_found("Unknown domain", None))?;
+            let domain_owned = domain_id.clone();
+            let filename_owned = filename.clone();
+            let max_bin = usize::try_from(self.max_binary_resource_bytes).unwrap_or(usize::MAX);
+            let (mut file, size, _) = tokio::task::spawn_blocking(move || {
+                duthub_core::domain_artifacts::open_domain_image_for_read(
+                    &root,
+                    &domain_owned,
+                    &folder,
+                    &filename_owned,
+                )
+            })
+            .await
+            .map_err(|join| state_err(&format!("domain resource worker failed: {join}")))?
+            .map_err(|err| workspace_io_err(&err))?;
+            if usize::try_from(size).unwrap_or(usize::MAX) > max_bin {
+                return Err(rmcp::ErrorData::invalid_params(
+                    format!(
+                        "Domain image exceeds {max_bin}-byte resource limit; use GET /domain/{domain_id}/image/{filename}"
+                    ),
+                    Some(serde_json::json!({ "code": "RESOURCE_TOO_LARGE" })),
+                ));
+            }
+            let bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+                use std::io::Read as _;
+                let mut buf = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+                std::io::Read::take(
+                    &mut file,
+                    u64::try_from(max_bin).unwrap_or(u64::MAX).saturating_add(1),
+                )
+                .read_to_end(&mut buf)?;
+                Ok(buf)
+            })
+            .await
+            .map_err(|join| state_err(&format!("domain resource read failed: {join}")))?
+            .map_err(|err| workspace_io_err(&err))?;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            return Ok(rmcp::model::ReadResourceResponse::Complete(
+                rmcp::model::ReadResourceResult::new(vec![
+                    rmcp::model::ResourceContents::blob(b64, uri)
+                        .with_mime_type("application/octet-stream"),
+                ]),
+            ));
+        }
         if let Some(rel) = uri.strip_prefix("duthub://workspace/") {
             self.authorize_any_read(&principal)?;
             let root = self
@@ -7515,13 +7972,22 @@ impl ServerHandler for McpServerCore {
                 .dut_artifact_root()
                 .ok_or_else(|| state_err("Workspace root directory unavailable"))?;
             let allowed_duts = self.readable_dut_ids(&principal);
+            let allowed_domains = self.readable_domain_ids(&principal);
             let policy = self.workspace_root_policy();
             let decoded_rel = decode_virtual_url_path(rel).map_err(|err| workspace_io_err(&err))?;
             let max_bin = usize::try_from(self.max_binary_resource_bytes).unwrap_or(usize::MAX);
             let (mut file, canonical, size, _) = tokio::task::spawn_blocking(move || {
-                duthub_core::workspace_fs::open_file(&root, &decoded_rel, policy, |id| {
-                    allowed_duts.as_ref().is_none_or(|set| set.contains(id))
-                })
+                duthub_core::workspace_fs::open_file(
+                    &root,
+                    &decoded_rel,
+                    policy,
+                    |id| allowed_duts.as_ref().is_none_or(|set| set.contains(id)),
+                    |dom_id| {
+                        allowed_domains
+                            .as_ref()
+                            .is_none_or(|set| set.contains(dom_id))
+                    },
+                )
             })
             .await
             .map_err(|join| state_err(&format!("workspace resource worker failed: {join}")))?
@@ -7881,7 +8347,7 @@ Never attempt to access host paths outside duthub's DUT directory or execute Win
             "duthub MCP for remote Linux & local Agents (all JSON arguments use camelCase: dutId, sinceSeq, markLabel, waitForPrompt, fileId, remotePath). Do NOT assume local filesystem access to the Windows host — read all logs, screenshots, recordings, and DUT files strictly via MCP Tools or duthub:// Resources.\n\
 SKILL & REFERENCES: If no local duthub skill is installed, call `skill_export` or read MCP resources `skill://duthub/SKILL.md`, `skill://duthub/references/tools-and-errors.md`, and `skill://duthub/references/recipes.md` for full workflows and error recovery.\n\
 QUICK RECIPES (one-shot, zero guessing):\n\
-1. Discover & inspect: `dut_list` -> `dut_status` {{\"dutId\":\"<id>\"}} (check `dutState`, `capabilities` [effective = grant && hardware configured], `grants`, `hardware`, `flashPresets`, `transfer`, `logsExport`, `relay.channels`, `adbSerial`, `bootModes.recommendedLoaderFlow`).\n\
+1. Discover & inspect: `domain_list` -> `dut_list` -> `dut_status` {{\"dutId\":\"<id>\"}} (check `dutState`, `capabilities` [effective = grant && hardware configured], `grants`, `hardware`, `flashPresets`, `transfer`, `logsExport`, `relay.channels`, `adbSerial`, `bootModes.recommendedLoaderFlow`). Use `domain_files` {{\"domainId\":\"<domainId>\",\"includeAncestors\":true}} to list shared firmware images across a domain and its ancestors.\n\
 2. Live/archived serial, bulk logs & screenshots (Tools OR Resources; ANSI highlight codes stripped automatically):\n\
    - Live tail: resource `duthub://dut/{{dutId}}/serial/tail` OR `serial_read` {{\"dutId\":\"<id>\",\"tail\":100}} (track `sessionEpoch` to detect restarts).\n\
    - Bulk logs: `log_export` {{\"dutId\":\"<id>\"}} (inline if <=256 KiB, or single HTTP GET on `downloadUrl`/`gzipDownloadUrl` with SHA-256); per-segment pagination via `log_segments` + `log_segment_read`. Always save Agent-side downloaded logs and transfer logs under `.duthub/logs/<dutId>/` in your workspace (never repo root or `/tmp`).\n\
@@ -7889,12 +8355,12 @@ QUICK RECIPES (one-shot, zero guessing):\n\
    - Streaming file download: fetch staged images, recordings, screenshots, or any `dut_files` entry via HTTP `GET /dut/{{dutId}}/files/{{fileId}}` (Bearer, supports single-range `Range`, returns `X-Content-SHA256`, percent-encode non-ASCII segments).\n\
    - Workspace virtual `/` files: treat `workDir` strictly as root `/`; call `workspace_list` (`{{\"path\":\"/\"}}`), `workspace_read_text` (`{{\"path\":\"/...\"}}`), or HTTP `GET /workspace/files/<path>` (Bearer). Dot-entries and out-of-root paths are forbidden.\n\
 3. Upload images, control board, ADB debug & flash (user-configured listeners with matching DUT grants):\n\
-   - Image upload (requires `flash` grant): stream `.img`/`.bin`/`.iso` via `PUT /dut/{{dutId}}/image/{{filename}}` (`curl -T`, optional `X-Content-SHA256`) or resumable high-speed tus 1.0.0 `/dut/{{dutId}}/transfer` (`ztus` / `curl`), then verify via `dut_files` {{\"dutId\":\"<id>\",\"category\":\"image\"}}. Uploading a different filename is allowed concurrently while flashing; uploading the same `activeFlashFile` returns `409 FILE_IN_USE`.\n\
+   - Image upload (requires `flash` grant): stream `.img`/`.bin`/`.iso` per-DUT via `PUT /dut/{{dutId}}/image/{{filename}}` (or tus 1.0.0 `/dut/{{dutId}}/transfer`), or shared across a domain tree via `PUT /domain/{{domainId}}/image/{{filename}}` (or tus 1.0.0 `/domain/{{domainId}}/transfer`; downloadable by self and descendants via `GET /domain/{{domainId}}/image/{{filename}}`). Verify via `dut_files` {{\"dutId\":\"<id>\",\"category\":\"image\"}} (includes inherited shared images when `includeShared:true`) or `domain_files`. Uploading a different filename is allowed concurrently while flashing; uploading the same `activeFlashFile` returns `409 FILE_IN_USE` (per-DUT) or `409 IMAGE_IN_USE` (domain shared).\n\
    - Hardware control: `dut_control` {{\"dutId\":\"<id>\",\"action\":\"reset\"|\"power_cycle\"|\"enter_download\"|\"custom_key\"|\"flash_list\"|\"flash_update\"|\"flash_reboot\"}} (check `dut_status.capabilities` and `relay.keys` first; missing channels fail immediately with `RELAY_CHANNEL_NOT_CONFIGURED` listing `configuredChannels`).\n\
    - Multi-Agent arbitration: concurrent calls auto-queue in FIFO order (`waitMs`, default 5000ms). For multi-step atomic flows (enter Loader -> flash -> boot), acquire a session lease via `dut_control` {{\"dutId\":\"<id>\",\"action\":\"acquire_lease\",\"sessionName\":\"...\",\"waitMs\":15000}}, pass `leaseId` to each step, and finish with `release_lease`. If access cannot be acquired (manual takeover, GUI holding control, another Agent busy, protected flash, or missing grant), duthub automatically raises a desktop human-intervention alert explaining why and returns `humanNotified`/`reason`/`holder` in error data (set `notifyOnBlocked: false` to probe silently).\n\
    - Only `reset` wired: `serial_exec` {{\"dutId\":\"<id>\",\"reboot\":\"reset\",\"waitFor\":\"Hit any key\",\"send\":\"\\r\",\"thenSend\":\"rockusb 0 mmc 0\\r\",\"timeoutMs\":15000}} or Linux `{{\"dutId\":\"<id>\",\"text\":\"reboot loader\\r\"}}`.\n\
    - ADB debugging: `adb_exec` {{\"dutId\":\"<id>\",\"op\":\"shell\"|\"reboot\"|\"reboot_loader\"|\"logcat\"|\"push\"|\"pull\"}} (`push`/`pull` strictly fenced inside the DUT folder). On `ADB_DEVICE_OFFLINE` (or empty `adb_list_devices` with `hostHasUnboundAdbDevices: true`), do not retry-loop: notify operator via `notify_user` and fall back to `serial_exec`.\n\
-   - Flashing: check `dut_files(category=\"image\")` (upload first if absent) -> `acquire_lease` -> enter Loader -> confirm via `flash_list` -> `flash_update` (`fileId`: `image/<name>` or `<name>`, optional `presetId` from `dut_status.flashPresets`) -> `flash_reboot` + verify boot -> `release_lease`.\n\
+   - Flashing: check `dut_files(category=\"image\")` or `domain_files` (upload first if absent) -> `acquire_lease` -> enter Loader -> confirm via `flash_list` -> `flash_update` (`fileId`: `image/<name>`, `domain:<domainId>/image/<name>`, or bare `<name>` resolved nearest-first; optional `presetId` from `dut_status.flashPresets`) -> `flash_reboot` + verify boot -> `release_lease`.\n\
 4. Alert desktop user & structured feedback: `notify_user` {{\"message\":\"...\",\"title\":\"...\",\"level\":\"info|warning|error\",\"dutId\":\"<id>\"}}{notify_scope} (check `uiConnected` and stop retrying when `throttled`/`dedup`); `agent_feedback` (check `dut_files(category=\"feedback\")` first to avoid duplicates; one concise 4-part entry per issue, never include secrets or host paths).\n\
 SECURITY: File access is strictly confined inside duthub's work directory; host OS commands and out-of-root paths are forbidden."
         ))
@@ -8007,10 +8473,51 @@ mod scope_tests {
     use super::*;
     use crate::snapshot::SnapshotState;
     use duthub_core::agent_access::{
-        AgentAccessRuntime, AgentAccessSettings, AgentCredential, DutGrant,
+        AgentAccessRuntime, AgentAccessSettings, AgentCredential, EndpointScope,
     };
     use duthub_core::audit::AuditSink;
+    use duthub_core::domain::{DomainTopology, DutDomain};
     use duthub_core::lease::ControlLeaseManager;
+    use duthub_core::model::{
+        AdbConfig, DutA2aConfig, DutConfig, DutMediaConfig, DutsFile, FlashConfig, HidConfig,
+        McpConfig, OpenOcdConfig, RelayConfig, SerialConfig,
+    };
+
+    fn test_topology() -> DomainTopology {
+        let dut = |id: &str, domain_id: Option<&str>| DutConfig {
+            id: id.into(),
+            name: id.into(),
+            domain_id: domain_id.map(str::to_owned),
+            serial: SerialConfig::default(),
+            adb: AdbConfig::default(),
+            relay: RelayConfig::Disabled,
+            mcp: McpConfig::default_http(),
+            a2a: DutA2aConfig::default(),
+            flash: FlashConfig::default(),
+            media: DutMediaConfig::default(),
+            heartbeat: duthub_core::heartbeat::HeartbeatConfig::default(),
+            openocd: OpenOcdConfig::default(),
+            hid: HidConfig::default(),
+        };
+        DomainTopology::from_duts(&DutsFile {
+            version: 1,
+            hosts: Vec::new(),
+            relay_boards: Vec::new(),
+            alerts_by_dut: std::collections::BTreeMap::new(),
+            disabled_mcp_duts: std::collections::BTreeSet::new(),
+            mcp_loopback_only_duts: std::collections::BTreeSet::new(),
+            domains: vec![DutDomain {
+                id: "dom-a".into(),
+                name: "DomainA".into(),
+                parent_id: None,
+                description: String::new(),
+                allowed_actions: None,
+            }],
+            disabled_mcp_domains: std::collections::BTreeSet::new(),
+            mcp_loopback_only_domains: std::collections::BTreeSet::new(),
+            duts: vec![dut("dut-a", Some("dom-a")), dut("dut-b", None)],
+        })
+    }
 
     #[test]
     fn list_and_approval_are_limited_to_granted_duts_and_actions() {
@@ -8024,21 +8531,26 @@ mod scope_tests {
         std::fs::remove_file(&snapshot).unwrap();
         let audit = AuditSink::memory();
         let access = AccessContext::new(
-            AgentAccessRuntime::from_settings(AgentAccessSettings {
-                enabled: true,
-                agents: vec![AgentCredential {
-                    listener_id: None,
-                    id: "fixture".into(),
-                    agent_name: "fixture".into(),
-                    token: "test-only".into(),
+            AgentAccessRuntime::from_settings_and_topology(
+                AgentAccessSettings {
                     enabled: true,
-                    grants: vec![DutGrant {
-                        dut_id: "dut-a".into(),
-                        actions: vec![DutAction::Read, DutAction::SerialWrite, DutAction::Adb],
+                    agents: vec![AgentCredential {
+                        listener_id: None,
+                        id: "fixture".into(),
+                        scope: EndpointScope::domain("dom-a"),
+                        agent_name: "fixture".into(),
+                        token: "test-only".into(),
+                        enabled: true,
+                        action_filter: Some(vec![
+                            DutAction::Read,
+                            DutAction::SerialWrite,
+                            DutAction::Adb,
+                        ]),
                     }],
-                }],
-                ..AgentAccessSettings::default()
-            }),
+                    ..AgentAccessSettings::default()
+                },
+                test_topology(),
+            ),
             Arc::new(ControlLeaseManager::new(None)),
             audit,
         );
@@ -8093,26 +8605,27 @@ mod scope_tests {
         let state = Arc::new(SnapshotState::load(&snapshot));
         std::fs::remove_file(&snapshot).unwrap();
         let access = AccessContext::new(
-            AgentAccessRuntime::from_settings(AgentAccessSettings {
-                enabled: true,
-                agents: vec![AgentCredential {
-                    listener_id: Some("dut-a-mcp".into()),
-                    id: "fixture".into(),
-                    agent_name: "fixture".into(),
-                    token: "test-only".into(),
+            AgentAccessRuntime::from_settings_and_topology(
+                AgentAccessSettings {
                     enabled: true,
-                    grants: vec![DutGrant {
-                        dut_id: "dut-a".into(),
-                        actions: vec![DutAction::Read],
+                    agents: vec![AgentCredential {
+                        listener_id: Some("dut-a-mcp".into()),
+                        id: "fixture".into(),
+                        scope: EndpointScope::dut("dut-a"),
+                        agent_name: "fixture".into(),
+                        token: "test-only".into(),
+                        enabled: true,
+                        action_filter: Some(vec![DutAction::Read]),
                     }],
-                }],
-                ..AgentAccessSettings::default()
-            }),
+                    ..AgentAccessSettings::default()
+                },
+                test_topology(),
+            ),
             Arc::new(ControlLeaseManager::new(None)),
             AuditSink::memory(),
         );
         let server = McpServerCore::new(state, Some(Arc::new(access)))
-            .with_listener_dut_arc(Some(Arc::from("dut-a")));
+            .with_listener_scope(EndpointScope::dut("dut-a"));
         let principal = Principal::Agent {
             agent_name: "fixture".into(),
             credential_id: "fixture".into(),
@@ -8161,6 +8674,7 @@ mod scope_tests {
                 Parameters(DutFilesArgs {
                     dut_id: Some("dut-b".into()),
                     category: None,
+                    include_shared: None,
                     offset: 0,
                     limit: 10,
                 }),
@@ -8178,23 +8692,24 @@ mod scope_tests {
     }
 
     fn overlay_access() -> Arc<AccessContext> {
-        let auth = AgentAccessRuntime::from_settings(AgentAccessSettings::default());
-        auth.set_runtime_listener(
+        let auth = AgentAccessRuntime::from_settings_and_topology(
+            AgentAccessSettings::default(),
+            test_topology(),
+        );
+        auth.set_session_listener(
             duthub_core::agent_access::AgentListener {
                 id: "session-a".into(),
                 port: 0,
-                dut_id: Some("dut-a".into()),
+                scope: EndpointScope::domain("dom-a"),
             },
             AgentCredential {
                 listener_id: Some("session-a".into()),
                 id: "cred-session".into(),
+                scope: EndpointScope::domain("dom-a"),
                 agent_name: "session-agent".into(),
                 token: duthub_core::agent_access::generate_token(),
                 enabled: true,
-                grants: vec![DutGrant {
-                    dut_id: "dut-a".into(),
-                    actions: vec![DutAction::Read],
-                }],
+                action_filter: Some(vec![DutAction::Read]),
             },
         )
         .unwrap();
@@ -8244,10 +8759,11 @@ mod scope_tests {
             agents: vec![AgentCredential {
                 listener_id: None,
                 id: "cred-none".into(),
+                scope: EndpointScope::root_domain(),
                 agent_name: "no-grant".into(),
                 token: duthub_core::agent_access::generate_token(),
                 enabled: true,
-                grants: Vec::new(),
+                action_filter: Some(Vec::new()),
             }],
             ..Default::default()
         });

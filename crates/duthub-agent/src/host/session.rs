@@ -96,8 +96,12 @@ fn now_unix_ms() -> u64 {
     .unwrap_or(u64::MAX)
 }
 
+static NEXT_SESSION_VIEW_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug)]
 pub struct SessionView {
+    /// Monotonically increasing handle distinguishing restarts of the same domain.
+    pub view_id: u64,
     pub status: Mutex<SessionStatus>,
     pub session_id: Mutex<Option<String>>,
     pub port: Mutex<Option<u16>>,
@@ -122,6 +126,7 @@ impl SessionView {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            view_id: NEXT_SESSION_VIEW_ID.fetch_add(1, Ordering::Relaxed),
             status: Mutex::new(SessionStatus::Stopped),
             session_id: Mutex::new(None),
             port: Mutex::new(None),

@@ -99,6 +99,8 @@ impl McpState for SnapshotState {
                 source: d.source.clone(),
                 port: d.serial.port.clone(),
                 baud: d.serial.baud,
+                domain_id: duthub_core::domain::ROOT_DOMAIN_ID.to_owned(),
+                domain_path: "/".to_owned(),
             })
             .collect()
     }
@@ -112,6 +114,8 @@ impl McpState for SnapshotState {
                 dut_id: d.dut_id.clone(),
                 name: d.name.clone(),
                 source: d.source.clone(),
+                domain_id: duthub_core::domain::ROOT_DOMAIN_ID.to_owned(),
+                domain_path: "/".to_owned(),
                 serial: d.serial.clone(),
                 adb_serial: d.adb_serial.clone(),
                 relay: d.relay.clone(),

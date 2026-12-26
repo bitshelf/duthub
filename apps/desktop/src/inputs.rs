@@ -13,7 +13,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AppContext, Context, Div, Entity, InteractiveElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, deferred, div, px,
+    StatefulInteractiveElement, Styled, Subscription, TestSupportExt, Window, deferred, div, px,
 };
 
 use crate::icons::icon;
@@ -160,6 +160,10 @@ pub enum In {
     AgentAccessExtraPort,
     AgentAccessTtl,
     AgentAccessCredName,
+    DomainName,
+    DomainDescription,
+    DomainMcpPort,
+    QuickDomainName,
     DutMcpPort,
     DutA2aPort,
     DutA2aName,
@@ -241,6 +245,10 @@ impl In {
             Self::AgentAccessExtraPort => "aa-extra-port",
             Self::AgentAccessTtl => "aa-ttl",
             Self::AgentAccessCredName => "aa-cred-name",
+            Self::DomainName => "domain-name",
+            Self::DomainDescription => "domain-description",
+            Self::DomainMcpPort => "domain-mcp-port",
+            Self::QuickDomainName => "dut-quick-domain-name",
             Self::DutMcpPort => "dut-mcp-port",
             Self::DutA2aPort => "dut-a2a-port",
             Self::DutA2aName => "dut-a2a-name",
@@ -289,6 +297,9 @@ impl In {
                 | Self::DutStorageGib
                 | Self::AgentAccessPort
                 | Self::AgentAccessTtl
+                | Self::DomainDescription
+                | Self::DomainMcpPort
+                | Self::QuickDomainName
                 | Self::DutMcpPort
                 | Self::DutA2aPort
                 | Self::DutA2aName
@@ -846,6 +857,7 @@ pub fn select_field<T: 'static>(
     container = container.child(
         div()
             .id(SharedString::from(format!("{key}-btn")))
+            .test_support()
             .on_click(cx.listener(move |this, _ev, _win, cx| {
                 let cur = inputs_ref(this).open_dd.as_deref() == Some(btn_key.as_ref());
                 inputs_mut(this).open_dd = (!cur).then(|| btn_key.to_string());
@@ -896,6 +908,7 @@ pub fn select_field<T: 'static>(
             list = list.child(
                 div()
                     .id(SharedString::from(format!("{key}-opt-{index}")))
+                    .test_support()
                     .on_click(cx.listener(move |this, _ev, window, cx| {
                         inputs_mut(this).open_dd = None;
                         on_change(this, index, window, cx);

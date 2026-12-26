@@ -13,7 +13,9 @@ use std::time::Duration;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 
 use duthub_core::Principal;
-use duthub_core::agent_access::{AgentAccessRuntime, AgentAccessSettings, DutAction, DutGrant};
+use duthub_core::agent_access::{
+    AgentAccessRuntime, AgentAccessSettings, DutAction, EndpointScope,
+};
 use duthub_core::audit::AuditSink;
 use duthub_core::lease::{ControlLeaseManager, LeaseHolder, WriteIdentity};
 
@@ -81,6 +83,8 @@ impl McpState for RecordingState {
             DutSummary {
                 dut_id: "dut-a".into(),
                 name: "Alpha".into(),
+                domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+                domain_path: "/".into(),
                 source: "idle".into(),
                 port: "COM30".into(),
                 baud: 115_200,
@@ -88,6 +92,8 @@ impl McpState for RecordingState {
             DutSummary {
                 dut_id: "dut-b".into(),
                 name: "Beta".into(),
+                domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+                domain_path: "/".into(),
                 source: "idle".into(),
                 port: "COM31".into(),
                 baud: 115_200,
@@ -105,6 +111,8 @@ impl McpState for RecordingState {
             return Some(DutInfo {
                 dut_id: dut_id.to_owned(),
                 name: name.into(),
+                domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+                domain_path: "/".into(),
                 source: "idle".into(),
                 serial: SerialBindInfo {
                     host: "local".into(),
@@ -123,6 +131,8 @@ impl McpState for RecordingState {
             return Some(DutInfo {
                 dut_id: dut_id.to_owned(),
                 name: "OtherDut".into(),
+                domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+                domain_path: "/".into(),
                 source: "idle".into(),
                 serial: SerialBindInfo::default(),
                 adb_serial: None,
@@ -306,10 +316,8 @@ fn access_ctx(auth_enabled: bool, ttl: Duration) -> (AccessContext, String) {
                 agent_name: "bot".into(),
                 token: token.clone(),
                 enabled: true,
-                grants: vec![DutGrant {
-                    dut_id: "dut-1".into(),
-                    actions: vec![DutAction::Read, DutAction::SerialWrite],
-                }],
+                scope: EndpointScope::dut("dut-1"),
+                action_filter: Some(vec![DutAction::Read, DutAction::SerialWrite]),
             },
             duthub_core::AgentCredential {
                 listener_id: None,
@@ -317,10 +325,8 @@ fn access_ctx(auth_enabled: bool, ttl: Duration) -> (AccessContext, String) {
                 agent_name: "intruder".into(),
                 token: intruder_token,
                 enabled: true,
-                grants: vec![DutGrant {
-                    dut_id: "dut-1".into(),
-                    actions: vec![DutAction::Read, DutAction::SerialWrite],
-                }],
+                scope: EndpointScope::dut("dut-1"),
+                action_filter: Some(vec![DutAction::Read, DutAction::SerialWrite]),
             },
         ],
         ..Default::default()
@@ -814,13 +820,19 @@ async fn credentials_are_isolated_across_loopback_listeners() {
         .push(duthub_core::agent_access::AgentListener {
             id: "lab".into(),
             port: lab_address.port(),
-            dut_id: None,
+            scope: EndpointScope::root_domain(),
         });
     ctx.auth.update(settings);
     let state = RecordingState::new(ctx.lease.clone());
     let ctx = Arc::new(ctx);
     for (listener, id) in [(primary, None), (lab, Some(Arc::from("lab")))] {
-        let router = duthub_mcp::transport::http_router_on(state.clone(), Some(ctx.clone()), id);
+        let router = duthub_mcp::transport::http_router_for_scope(
+            state.clone(),
+            Some(ctx.clone()),
+            id,
+            EndpointScope::root_domain(),
+            None,
+        );
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     }
     let initialize = serde_json::json!({
@@ -1032,15 +1044,13 @@ async fn dut_bound_listener_http_scope_and_default_dut() {
             agent_name: "bot".into(),
             token: token.clone(),
             enabled: true,
-            grants: vec![DutGrant {
-                dut_id: "dut-a".into(),
-                actions: vec![DutAction::Read],
-            }],
+            scope: EndpointScope::dut("dut-a"),
+            action_filter: Some(vec![DutAction::Read]),
         }],
         listeners: vec![duthub_core::agent_access::AgentListener {
             id: "dut-a-mcp".into(),
             port: 0,
-            dut_id: Some("dut-a".into()),
+            scope: EndpointScope::dut("dut-a"),
         }],
         ..Default::default()
     });
@@ -1069,11 +1079,12 @@ async fn dut_bound_listener_http_scope_and_default_dut() {
         .write_all(b"beta")
         .unwrap();
 
-    let router = duthub_mcp::transport::http_router_on_dut(
+    let router = duthub_mcp::transport::http_router_for_scope(
         state,
         Some(Arc::new(ctx)),
         Some(Arc::<str>::from("dut-a-mcp")),
-        Some(Arc::<str>::from("dut-a")),
+        EndpointScope::dut("dut-a"),
+        None,
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
@@ -1160,7 +1171,8 @@ async fn skill_export_requires_a_read_grant_over_http() {
                 agent_name: "no-grant".into(),
                 token: denied_token.clone(),
                 enabled: true,
-                grants: Vec::new(),
+                scope: EndpointScope::root_domain(),
+                action_filter: Some(Vec::new()),
             },
             duthub_core::AgentCredential {
                 listener_id: None,
@@ -1168,10 +1180,8 @@ async fn skill_export_requires_a_read_grant_over_http() {
                 agent_name: "reader".into(),
                 token: allowed_token.clone(),
                 enabled: true,
-                grants: vec![DutGrant {
-                    dut_id: "dut-1".into(),
-                    actions: vec![DutAction::Read],
-                }],
+                scope: EndpointScope::dut("dut-1"),
+                action_filter: Some(vec![DutAction::Read]),
             },
         ],
         ..Default::default()
@@ -1275,10 +1285,8 @@ async fn lan_wildcard_listener_allows_lan_and_configured_hosts_and_blocks_foreig
             agent_name: "lan-bot".into(),
             token: token.clone(),
             enabled: true,
-            grants: vec![DutGrant {
-                dut_id: "dut-a".into(),
-                actions: vec![DutAction::Read],
-            }],
+            scope: EndpointScope::dut("dut-a"),
+            action_filter: Some(vec![DutAction::Read]),
         }],
         ..Default::default()
     });
@@ -1294,7 +1302,7 @@ async fn lan_wildcard_listener_allows_lan_and_configured_hosts_and_blocks_foreig
         RecordingState::new(ctx.lease.clone()),
         Some(ctx),
         None,
-        None,
+        EndpointScope::root_domain(),
         None,
     )
     .expect("spawn wildcard LAN HTTP listener");

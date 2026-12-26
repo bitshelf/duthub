@@ -23,7 +23,7 @@ use rmcp::transport::streamable_http_client::{
 };
 use serde_json::{Value, json};
 
-use duthub_core::agent_access::{AgentAccessSettings, AgentCredential, DutAction, DutGrant};
+use duthub_core::agent_access::{AgentAccessSettings, AgentCredential, DutAction, EndpointScope};
 use duthub_core::audit::AuditSink;
 use duthub_core::lease::ControlLeaseManager;
 use duthub_core::media_op::{MediaArtifact, MediaOp, MediaOpReply, MediaOpRequest, OpReceiver};
@@ -37,7 +37,7 @@ use duthub_mcp::state::{
     AdbDeviceDto, ApprovalErr, ApprovalIssueResult, DutInfo, DutSummary, LogReadResult, McpState,
     ProcessResultDto, SerialBindInfo,
 };
-use duthub_mcp::transport::http_router_on_dut;
+use duthub_mcp::transport::http_router_for_scope;
 
 // ── fake state source ───────────────────────────────────────────────────────
 
@@ -192,6 +192,8 @@ impl McpState for FakeState {
         vec![DutSummary {
             dut_id: "dut-a".into(),
             name: "Alpha".into(),
+            domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+            domain_path: "/".into(),
             source: "idle".into(),
             port: "COM30".into(),
             baud: 115_200,
@@ -202,6 +204,8 @@ impl McpState for FakeState {
         (dut_id == "dut-a").then(|| DutInfo {
             dut_id: "dut-a".into(),
             name: "Alpha".into(),
+            domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+            domain_path: "/".into(),
             source: "idle".into(),
             serial: SerialBindInfo {
                 host: "local".into(),
@@ -331,10 +335,8 @@ fn credential(id: &str, token: &str, actions: Vec<DutAction>) -> AgentCredential
         agent_name: format!("agent-{id}"),
         token: token.into(),
         enabled: true,
-        grants: vec![DutGrant {
-            dut_id: "dut-a".into(),
-            actions,
-        }],
+        scope: EndpointScope::dut("dut-a"),
+        action_filter: Some(actions),
     }
 }
 
@@ -344,7 +346,8 @@ async fn start(
     bound_dut: Option<&str>,
     token: &str,
 ) -> Harness {
-    let router = http_router_on_dut(state, Some(access), None, bound_dut.map(Arc::from));
+    let scope = bound_dut.map_or_else(EndpointScope::root_domain, EndpointScope::dut);
+    let router = http_router_for_scope(state, Some(access), None, scope, None);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind loopback");

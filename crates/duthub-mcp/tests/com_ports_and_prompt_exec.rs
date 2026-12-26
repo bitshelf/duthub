@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use duthub_core::agent_access::{
-    AgentAccessRuntime, AgentAccessSettings, AgentCredential, AgentListener, DutAction, DutGrant,
+    AgentAccessRuntime, AgentAccessSettings, AgentCredential, AgentListener, DutAction,
+    EndpointScope,
 };
 use duthub_core::audit::AuditSink;
 use duthub_core::lease::{ControlLeaseManager, LeaseHolder, WriteIdentity};
@@ -19,7 +20,7 @@ use duthub_mcp::state::{
     AdbDeviceDto, ApprovalErr, ApprovalIssueResult, ControlStatusDto, DutInfo, DutSummary,
     LeaseGrantDto, LogLineDto, LogReadResult, McpState, ProcessResultDto, SerialBindInfo,
 };
-use duthub_mcp::transport::http_router_on_dut_with_notifier;
+use duthub_mcp::transport::http_router_for_scope;
 use rmcp::model::{CallToolRequestParams, ClientConfig};
 use rmcp::service::{RunningService, serve_client};
 use rmcp::transport::streamable_http_client::{
@@ -139,6 +140,8 @@ impl McpState for MockComAndConsoleState {
             DutSummary {
                 dut_id: "dut-a".into(),
                 name: "Alpha".into(),
+                domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+                domain_path: "/".into(),
                 source: "device".into(),
                 port: "COM10".into(),
                 baud: 115_200,
@@ -146,6 +149,8 @@ impl McpState for MockComAndConsoleState {
             DutSummary {
                 dut_id: "dut-b".into(),
                 name: "Beta".into(),
+                domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+                domain_path: "/".into(),
                 source: "idle".into(),
                 port: "COM11".into(),
                 baud: 115_200,
@@ -162,6 +167,8 @@ impl McpState for MockComAndConsoleState {
         Some(DutInfo {
             dut_id: dut_id.into(),
             name: name.into(),
+            domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+            domain_path: "/".into(),
             source: source.into(),
             serial: SerialBindInfo {
                 host: "local".into(),
@@ -552,16 +559,8 @@ async fn list_com_ports_admin_and_dut_scoped_isolation() {
                     agent_name: "agent-global".into(),
                     token: global_token.clone(),
                     enabled: true,
-                    grants: vec![
-                        DutGrant {
-                            dut_id: "dut-a".into(),
-                            actions: vec![DutAction::Read],
-                        },
-                        DutGrant {
-                            dut_id: "dut-b".into(),
-                            actions: vec![DutAction::Read],
-                        },
-                    ],
+                    scope: EndpointScope::root_domain(),
+                    action_filter: Some(vec![DutAction::Read]),
                 },
                 AgentCredential {
                     id: "cred-a".into(),
@@ -569,27 +568,25 @@ async fn list_com_ports_admin_and_dut_scoped_isolation() {
                     agent_name: "agent-a".into(),
                     token: scoped_token.clone(),
                     enabled: true,
-                    grants: vec![DutGrant {
-                        dut_id: "dut-a".into(),
-                        actions: vec![DutAction::Read],
-                    }],
+                    scope: EndpointScope::dut("dut-a"),
+                    action_filter: Some(vec![DutAction::Read]),
                 },
             ],
             listeners: vec![AgentListener {
                 id: "dut-a-mcp".into(),
                 port: 0,
-                dut_id: Some("dut-a".into()),
+                scope: EndpointScope::dut("dut-a"),
             }],
             ..Default::default()
         }),
         leases,
         AuditSink::memory(),
     ));
-    let global_router = http_router_on_dut_with_notifier(
+    let global_router = http_router_for_scope(
         state.clone(),
         Some(access.clone()),
         None,
-        None,
+        EndpointScope::root_domain(),
         Some(Arc::new(NoopNotifier)),
     );
     let (global_client, global_task) = connect_router(global_router, &global_token).await;
@@ -608,11 +605,11 @@ async fn list_com_ports_admin_and_dut_scoped_isolation() {
     global_task.abort();
 
     // 3. DUT-scoped credential sees only COM10 (bound to dut-a), never COM11 or COM99.
-    let scoped_router = http_router_on_dut_with_notifier(
+    let scoped_router = http_router_for_scope(
         state.clone(),
         Some(access),
         Some(Arc::from("dut-a-mcp")),
-        Some(Arc::from("dut-a")),
+        EndpointScope::dut("dut-a"),
         Some(Arc::new(NoopNotifier)),
     );
     let (scoped_client, scoped_task) = connect_router(scoped_router, &scoped_token).await;
@@ -667,10 +664,8 @@ fn build_rw_access(
                 agent_name: agent_name.into(),
                 token: token.into(),
                 enabled: true,
-                grants: vec![DutGrant {
-                    dut_id: "dut-a".into(),
-                    actions: vec![DutAction::Read, DutAction::SerialWrite],
-                }],
+                scope: EndpointScope::dut("dut-a"),
+                action_filter: Some(vec![DutAction::Read, DutAction::SerialWrite]),
             }],
             ..Default::default()
         }),
@@ -690,11 +685,11 @@ async fn connect_rw_agent(
 ) {
     let token = duthub_core::agent_access::generate_token();
     let access = build_rw_access(leases, cred_id, agent_name, &token);
-    let router = http_router_on_dut_with_notifier(
+    let router = http_router_for_scope(
         state,
         Some(access),
         None,
-        None,
+        EndpointScope::root_domain(),
         Some(Arc::new(NoopNotifier)),
     );
     connect_router(router, &token).await
@@ -1204,21 +1199,19 @@ async fn serial_set_baud_temporary_override_verify_rollback_and_telemetry() {
                 agent_name: "agent-baud".into(),
                 token: token.clone(),
                 enabled: true,
-                grants: vec![DutGrant {
-                    dut_id: "dut-a".into(),
-                    actions: vec![DutAction::Read, DutAction::SerialWrite],
-                }],
+                scope: EndpointScope::dut("dut-a"),
+                action_filter: Some(vec![DutAction::Read, DutAction::SerialWrite]),
             }],
             ..AgentAccessSettings::default()
         }),
         leases,
         AuditSink::memory(),
     ));
-    let router = http_router_on_dut_with_notifier(
+    let router = http_router_for_scope(
         state.clone(),
         Some(access),
         None,
-        None,
+        EndpointScope::root_domain(),
         Some(Arc::new(NoopNotifier)),
     );
     let (client, task) = connect_router(router, &token).await;

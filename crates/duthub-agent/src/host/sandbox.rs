@@ -1,6 +1,6 @@
-//! Per-DUT Agent directory layout and unified MXC sandbox preparation.
+//! Per-domain Agent directory layout and unified MXC sandbox preparation.
 //!
-//! Directory tree: `<work_dir>/agent/dut/<hex(dut_id)>/`
+//! Directory tree: `<work_dir>/agent/domain/<hex(domain_id)>/`
 //! - `goose/`          -> `GOOSE_PATH_ROOT` (`config/`, `data/sessions/`)
 //! - `sandbox/`        -> container working directory and primary writable cell
 //! - `sandbox/tmp/`    -> child `TEMP` / `TMP` (never inherits host `%TEMP%`)
@@ -48,7 +48,7 @@ pub enum SandboxError {
 impl std::fmt::Display for SandboxError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SandboxError::InvalidDutId => write!(formatter, "DUT id is empty"),
+            SandboxError::InvalidDutId => write!(formatter, "domain id is empty"),
             SandboxError::Io(error) => write!(formatter, "Agent sandbox directory error: {error}"),
         }
     }
@@ -56,12 +56,12 @@ impl std::fmt::Display for SandboxError {
 
 impl std::error::Error for SandboxError {}
 
-/// Create and validate the per-DUT directory layout via `cap-std`.
-pub fn prepare(work_dir: &Path, dut_id: &str) -> Result<AgentPaths, SandboxError> {
-    if dut_id.trim().is_empty() {
+/// Create and validate the per-domain directory layout via `cap-std`.
+pub fn prepare(work_dir: &Path, domain_id: &str) -> Result<AgentPaths, SandboxError> {
+    if domain_id.trim().is_empty() {
         return Err(SandboxError::InvalidDutId);
     }
-    let dut_dir = store::agent_dut_dir(work_dir, dut_id)
+    let dut_dir = store::agent_domain_dir(work_dir, domain_id)
         .map_err(|error| SandboxError::Io(error.to_string()))?;
     let sandbox = store::ensure_agent_dir(&dut_dir, &["sandbox"])
         .map_err(|error| SandboxError::Io(error.to_string()))?;
@@ -112,7 +112,7 @@ pub fn prepare_agent_sandbox(
             status.summary()
         ));
     }
-    let cell = CellSpec::for_dut(work_dir, dut_id)
+    let cell = CellSpec::for_domain(work_dir, dut_id)
         .map_err(|error| format!("invalid Agent sandbox cell: {error}"))?;
     if cell.root() != paths.sandbox {
         return Err(format!(
@@ -178,15 +178,15 @@ mod tests {
     }
 
     #[test]
-    fn prepares_versioned_per_dut_layout() {
+    fn prepares_versioned_per_domain_layout() {
         let work = temp_work_dir("layout");
-        let paths = prepare(&work, "dut-A").unwrap();
+        let paths = prepare(&work, "dom-A").unwrap();
         assert!(paths.sandbox.is_dir());
         assert!(paths.goose_root.is_dir());
         assert!(paths.temp.is_dir());
         assert_eq!(paths.temp, paths.sandbox.join("tmp"));
-        let key = store::agent_dut_key("dut-A").unwrap();
-        assert!(paths.dut_dir.ends_with(format!("agent/dut/{key}")));
+        let key = store::agent_domain_key("dom-A").unwrap();
+        assert!(paths.dut_dir.ends_with(format!("agent/domain/{key}")));
         assert!(paths.transcript.ends_with("transcript.jsonl"));
         assert!(paths.session_id.ends_with("session-id"));
         assert!(paths.resume.ends_with("resume.json"));

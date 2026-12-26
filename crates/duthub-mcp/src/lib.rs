@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth_http;
+pub(crate) mod domain_transfer;
 pub mod http_transfer;
 pub mod i18n;
 pub mod keys;

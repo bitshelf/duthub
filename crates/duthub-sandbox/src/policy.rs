@@ -560,6 +560,47 @@ impl CellSpec {
         })
     }
 
+    /// Canonical per-domain cell under `<work_dir>/agent/domain/<hex>/sandbox`.
+    pub fn for_domain(work_dir: &Path, domain_id: &str) -> Result<Self, SandboxError> {
+        let trimmed = domain_id.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > DUT_ID_MAX_CHARS {
+            return Err(SandboxError::PolicyRejected(format!(
+                "domain id is empty or exceeds {DUT_ID_MAX_CHARS} characters"
+            )));
+        }
+        let work_dir = strip_verbatim(work_dir);
+        if !work_dir.is_absolute() {
+            return Err(SandboxError::PolicyRejected(format!(
+                "work_dir must be absolute: {}",
+                work_dir.display()
+            )));
+        }
+        let dut_key =
+            trimmed
+                .bytes()
+                .fold(String::with_capacity(trimmed.len() * 2), |mut out, byte| {
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "{byte:02x}");
+                    out
+                });
+        let scope = if dut_key.len() + "dom-".len() <= SCOPE_MAX_CHARS {
+            format!("dom-{dut_key}")
+        } else {
+            format!("dom-{:016x}", fnv1a(&dut_key))
+        };
+        let root = work_dir
+            .join("agent")
+            .join("domain")
+            .join(&dut_key)
+            .join("sandbox");
+        Ok(Self {
+            scope,
+            work_dir,
+            dut_key,
+            root,
+        })
+    }
+
     #[must_use]
     pub fn scope(&self) -> &str {
         &self.scope
@@ -667,16 +708,18 @@ impl CellSpec {
                 }
             }
         }
-        let dut_parent = self.work_dir.join("agent").join("dut");
-        let own_dut_dir = self.root.parent().unwrap_or(&self.root);
-        if let Ok(entries) = std::fs::read_dir(&dut_parent) {
-            for entry in entries.flatten() {
-                let path = strip_verbatim(&entry.path());
-                if path == own_dut_dir {
-                    continue;
-                }
-                if path.is_dir() && !is_excluded_ancestor(&path, allowed_exe_dir.as_deref()) {
-                    paths.push(path);
+        let own_cell_dir = strip_verbatim(self.root.parent().unwrap_or(&self.root));
+        for container in ["dut", "domain"] {
+            let parent = self.work_dir.join("agent").join(container);
+            if let Ok(entries) = std::fs::read_dir(&parent) {
+                for entry in entries.flatten() {
+                    let path = strip_verbatim(&entry.path());
+                    if path == own_cell_dir {
+                        continue;
+                    }
+                    if path.is_dir() && !is_excluded_ancestor(&path, allowed_exe_dir.as_deref()) {
+                        paths.push(path);
+                    }
                 }
             }
         }
@@ -716,12 +759,13 @@ fn host_config_dir() -> Option<PathBuf> {
 
 fn work_dir_of(root: &Path) -> Option<PathBuf> {
     let sandbox = root;
-    let dut_key = sandbox.parent()?;
-    let dut = dut_key.parent()?;
-    let agent = dut.parent()?;
+    let cell_key = sandbox.parent()?;
+    let container = cell_key.parent()?;
+    let agent = container.parent()?;
     let work_dir = agent.parent()?;
+    let container_name = container.file_name()?;
     if sandbox.file_name()? != "sandbox"
-        || dut.file_name()? != "dut"
+        || (container_name != "dut" && container_name != "domain")
         || agent.file_name()? != "agent"
     {
         return None;
@@ -1291,5 +1335,48 @@ mod tests {
         ] {
             assert!(value(secret).is_none(), "{secret} must not leak");
         }
+    }
+
+    #[test]
+    fn domain_cell_excludes_sibling_domain_and_dut_dirs_and_roundtrips() {
+        let root = std::env::temp_dir().join(format!(
+            "duthub-policy-domain-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let dom_a = CellSpec::for_domain(&root, "dom-a").unwrap();
+        let dom_b = CellSpec::for_domain(&root, "dom-b").unwrap();
+        let dut_1 = CellSpec::for_dut(&root, "dut-1").unwrap();
+        std::fs::create_dir_all(dom_a.root()).unwrap();
+        std::fs::create_dir_all(dom_b.root()).unwrap();
+        std::fs::create_dir_all(dut_1.root()).unwrap();
+
+        let protected = dom_a.protected_paths();
+        let first_domain_parent = strip_verbatim(dom_a.root().parent().unwrap());
+        let second_domain_parent = strip_verbatim(dom_b.root().parent().unwrap());
+        let dut_1_parent = strip_verbatim(dut_1.root().parent().unwrap());
+        assert!(
+            protected.contains(&second_domain_parent),
+            "domain cell must deny sibling domain dir"
+        );
+        assert!(
+            protected.contains(&dut_1_parent),
+            "domain cell must deny DUT agent dir"
+        );
+        assert!(
+            !protected.contains(&first_domain_parent),
+            "domain cell must not deny its own dir"
+        );
+
+        let dut_protected = dut_1.protected_paths();
+        assert!(
+            dut_protected.contains(&first_domain_parent),
+            "DUT cell must deny domain agent dirs"
+        );
+
+        // CellSpec::new must accept domain cell roots produced by for_domain.
+        let rebuilt = CellSpec::new(dom_a.root(), dom_a.scope()).unwrap();
+        assert_eq!(rebuilt.work_dir(), dom_a.work_dir());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

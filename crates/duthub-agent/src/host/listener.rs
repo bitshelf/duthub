@@ -1,15 +1,15 @@
-//! For each session, configure the MCP listener to function as a loopback mechanism (W2).
+//! For each hosted domain Agent session, configure a read-only loopback MCP listener.
 //!
-//! Bind an ephemeral port on `127.0.0.1:0`, derive ID `session-<uuid>`, and set `listener_dut =
-//! Some(dut)`. Keep the listener in the [`AgentAccessRuntime`] overlay and scope its credential to
-//! read access for that DUT. `AuthSvc` uses `authenticate_internal` for an overlay listener ID.
+//! Bind an ephemeral port on `127.0.0.1:0`, derive ID `session-<uuid>`, and set
+//! `listener_scope = EndpointScope::Domain { domain_id }`. Keep the listener in the
+//! [`AgentAccessRuntime`] overlay and restrict its credential with `action_filter = [read]`.
 //! Revocation removes the overlay entry and signals shutdown without joining on the UI thread.
 
 use std::fmt;
 use std::sync::Arc;
 
 use duthub_core::agent_access::{
-    AgentAccessRuntime, AgentCredential, AgentListener, DutAction, DutGrant,
+    AgentAccessRuntime, AgentCredential, AgentListener, DutAction, EndpointScope,
 };
 use duthub_mcp::auth_http::AccessContext;
 use duthub_mcp::state::McpState;
@@ -65,16 +65,16 @@ impl fmt::Display for ListenerError {
 
 impl std::error::Error for ListenerError {}
 
-/// Issue a read-only per-session loopback MCP listener scoped to `dut_id`.
+/// Issue a read-only per-session loopback MCP listener scoped to `domain_id`.
 pub fn issue(
     state: Arc<dyn McpState>,
     access: Arc<AccessContext>,
     auth: Arc<AgentAccessRuntime>,
-    dut_id: &str,
+    domain_id: &str,
 ) -> Result<SessionListener, ListenerError> {
-    let dut_id = dut_id.trim();
-    if dut_id.is_empty() {
-        return Err(ListenerError::Invalid("DUT id is empty".into()));
+    let domain_id = domain_id.trim();
+    if domain_id.is_empty() {
+        return Err(ListenerError::Invalid("domain id is empty".into()));
     }
     if !Arc::ptr_eq(&auth, &access.auth) {
         return Err(ListenerError::Invalid(
@@ -88,34 +88,27 @@ pub fn issue(
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
+    let scope = EndpointScope::domain(domain_id);
     let listener = AgentListener {
         id: id.clone(),
         port: 0,
-        dut_id: Some(dut_id.to_owned()),
+        scope: scope.clone(),
     };
     let credential_id = format!("cred-session-{uuid}");
     let credential = AgentCredential {
         id: credential_id.clone(),
         listener_id: Some(id.clone()),
+        scope: scope.clone(),
         agent_name: "duthub-agent".into(),
         token: token.clone(),
         enabled: true,
-        grants: vec![DutGrant {
-            dut_id: dut_id.to_owned(),
-            actions: vec![DutAction::Read],
-        }],
+        action_filter: Some(vec![DutAction::Read]),
     };
     auth.set_session_listener(listener, credential)
         .map_err(|error| ListenerError::Auth(error.message()))?;
 
     let listener_id: Arc<str> = Arc::from(id.as_str());
-    let scoped_dut: Arc<str> = Arc::from(dut_id);
-    let handle = match spawn_http_listener_loopback(
-        state,
-        Some(access),
-        Some(listener_id),
-        Some(scoped_dut),
-    ) {
+    let handle = match spawn_http_listener_loopback(state, Some(access), Some(listener_id), scope) {
         Ok(handle) => handle,
         Err(error) => {
             let _ = auth.remove_runtime_listener(&id);

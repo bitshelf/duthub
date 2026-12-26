@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use duthub_core::agent_access::{
-    AgentAccessRuntime, AgentAccessSettings, AgentCredential, DutAction, DutGrant, generate_token,
+    AgentAccessRuntime, AgentAccessSettings, AgentCredential, DutAction, EndpointScope,
+    generate_token,
 };
 use duthub_core::audit::AuditSink;
 use duthub_core::lease::ControlLeaseManager;
@@ -41,6 +42,8 @@ impl McpState for WorkspaceFixtureState {
             DutSummary {
                 dut_id: DUT_ALLOWED_ID.into(),
                 name: DUT_ALLOWED_NAME.into(),
+                domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+                domain_path: "/".into(),
                 source: "fixture".into(),
                 port: "COM10".into(),
                 baud: 115_200,
@@ -48,6 +51,8 @@ impl McpState for WorkspaceFixtureState {
             DutSummary {
                 dut_id: DUT_OTHER_ID.into(),
                 name: DUT_OTHER_NAME.into(),
+                domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+                domain_path: "/".into(),
                 source: "fixture".into(),
                 port: "COM11".into(),
                 baud: 115_200,
@@ -64,6 +69,8 @@ impl McpState for WorkspaceFixtureState {
         Some(DutInfo {
             dut_id: dut_id.to_owned(),
             name: name.into(),
+            domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+            domain_path: "/".into(),
             source: "fixture".into(),
             serial: SerialBindInfo::default(),
             adb_serial: None,
@@ -203,10 +210,8 @@ fn spawn_fixture(work: &Path) -> (ListenerHandle, String, FixtureTokens) {
                 agent_name: "ws-reader".into(),
                 token: reader.clone(),
                 enabled: true,
-                grants: vec![DutGrant {
-                    dut_id: DUT_ALLOWED_ID.into(),
-                    actions: vec![DutAction::Read],
-                }],
+                scope: EndpointScope::dut(DUT_ALLOWED_ID),
+                action_filter: Some(vec![DutAction::Read]),
             },
             AgentCredential {
                 id: "cred-ws-empty".into(),
@@ -214,7 +219,8 @@ fn spawn_fixture(work: &Path) -> (ListenerHandle, String, FixtureTokens) {
                 agent_name: "ws-empty".into(),
                 token: no_grants.clone(),
                 enabled: true,
-                grants: Vec::new(),
+                scope: EndpointScope::root_domain(),
+                action_filter: Some(Vec::new()),
             },
         ],
         ..Default::default()
@@ -227,8 +233,13 @@ fn spawn_fixture(work: &Path) -> (ListenerHandle, String, FixtureTokens) {
     let state = Arc::new(WorkspaceFixtureState {
         artifact_root: work.to_path_buf(),
     });
-    let handle = spawn_http_listener_loopback(state, Some(Arc::new(access)), None, None)
-        .expect("spawn loopback listener");
+    let handle = spawn_http_listener_loopback(
+        state,
+        Some(Arc::new(access)),
+        None,
+        EndpointScope::root_domain(),
+    )
+    .expect("spawn loopback listener");
     let base = format!("http://{}", handle.endpoint);
     let tokens = FixtureTokens { reader, no_grants };
     (handle, base, tokens)
@@ -562,7 +573,7 @@ async fn dut_dedicated_listener_confines_workspace_to_bound_dut_only() {
         listeners: vec![duthub_core::agent_access::AgentListener {
             id: listener_id.into(),
             port: 0,
-            dut_id: Some(DUT_ALLOWED_ID.into()),
+            scope: EndpointScope::dut(DUT_ALLOWED_ID),
         }],
         agents: vec![AgentCredential {
             id: "cred-dut-allowed".into(),
@@ -570,7 +581,8 @@ async fn dut_dedicated_listener_confines_workspace_to_bound_dut_only() {
             agent_name: "dut-allowed".into(),
             token: token.clone(),
             enabled: true,
-            grants: vec![DutGrant::dut_endpoint(DUT_ALLOWED_ID)],
+            scope: EndpointScope::dut(DUT_ALLOWED_ID),
+            action_filter: None,
         }],
         ..Default::default()
     });
@@ -586,7 +598,7 @@ async fn dut_dedicated_listener_confines_workspace_to_bound_dut_only() {
         state,
         Some(Arc::new(access)),
         Some(Arc::from(listener_id)),
-        Some(Arc::from(DUT_ALLOWED_ID)),
+        EndpointScope::dut(DUT_ALLOWED_ID),
     )
     .expect("spawn DUT-dedicated loopback listener");
     let base = format!("http://{}", handle.endpoint);

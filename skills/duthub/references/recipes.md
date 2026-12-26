@@ -15,6 +15,10 @@ NO_PROXY=<LAN-IP> curl -s -D - -X POST 'http://<LAN-IP>:<PORT>/mcp' \
 ## 1. Preflight Check
 
 ```json
+// Tool: domain_list (discover visible domains, members, effectiveActions, and shared image upload URLs)
+{}
+```
+```json
 // Tool: dut_list
 {}
 ```
@@ -276,3 +280,45 @@ Prefer `dut_node` recipes over manually coordinating COM ports and relay channel
 // Tool: hid (inject keyboard chord or text via bound USB HID device)
 {"dutId": "<id>", "op": "key_chord", "keys": ["ctrl", "alt", "del"]}
 ```
+
+## 12. Domain Discovery, Shared Firmware Upload & Flashing Across a Domain
+
+Use shared domain images under `<workDir>/domains/<name>/image/` to upload a firmware image once and flash multiple DUTs inside that domain and its descendant sub-domains:
+
+1. Inspect visible domains and shared images (including ancestor domains):
+```json
+// Tool: domain_list
+{}
+```
+```json
+// Tool: domain_files
+{"domainId": "<domainId>", "includeAncestors": true}
+```
+2. Upload the shared image once via streaming `PUT` (requires `flash` grant on `<domainId>`):
+```bash
+SHA=$(sha256sum update.img | awk '{print $1}')
+NO_PROXY=<LAN-IP> curl -fS -T update.img \
+  -H 'Authorization: Bearer <TOKEN>' \
+  -H "X-Content-SHA256: $SHA" \
+  'http://<LAN-IP>:<PORT>/domain/<domainId>/image/update.img'
+```
+*(Append `?overwrite=true` to replace an existing shared image. For resumable multi-GB uploads, use tus 1.0.0 at `http://<LAN-IP>:<PORT>/domain/<domainId>/transfer` with `Upload-Metadata: filename <base64>[,overwrite <base64>,sha256 <base64>]`.)*
+3. Download a shared image (allowed for the domain itself and all descendants with `read` grant):
+```bash
+NO_PROXY=<LAN-IP> curl -fS -D - \
+  -H 'Authorization: Bearer <TOKEN>' \
+  'http://<LAN-IP>:<PORT>/domain/<domainId>/image/update.img' \
+  -o .duthub/logs/<domainId>-update.img
+```
+4. Flash a DUT inside `<domainId>` (or a child domain) after acquiring a lease and entering Loader/MaskROM:
+```json
+// Tool: dut_control (explicit canonical reference from domain_files / dut_files)
+{
+  "dutId": "<dutId>",
+  "action": "flash_update",
+  "fileId": "domain:<domainId>/image/update.img",
+  "locationId": "<optional-targetLocationId>",
+  "leaseId": "<leaseId>"
+}
+```
+*(Passing a bare filename such as `"update.img"` resolves nearest-first: DUT private `image/` → legacy bare → own domain → ancestor domains → `root`.)*

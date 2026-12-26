@@ -201,6 +201,7 @@ fn control_entry_lease_admission_gates_agent_actions() {
     control.register_dut(DutConfig {
         id: "dut-a".into(),
         name: "Prototype".into(),
+        domain_id: None,
         serial: SerialConfig {
             host: "local".into(),
             port: "COM3".into(),

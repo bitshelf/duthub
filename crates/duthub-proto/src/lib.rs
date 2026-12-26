@@ -245,6 +245,28 @@ pub enum Method {
     #[serde(rename = "provider.key_delete")]
     ProviderKeyDelete,
 
+    // Domains (cgroup-style hierarchy)
+    #[serde(rename = "domain.list")]
+    DomainList,
+    #[serde(rename = "domain.upsert")]
+    DomainUpsert,
+    #[serde(rename = "domain.delete")]
+    DomainDelete,
+    #[serde(rename = "domain.move")]
+    DomainMove,
+    #[serde(rename = "domain.assign_dut")]
+    DomainAssignDut,
+    #[serde(rename = "domain.set_mcp")]
+    DomainSetMcp,
+    #[serde(rename = "domain.images_list")]
+    DomainImagesList,
+    #[serde(rename = "domain.image_import")]
+    DomainImageImport,
+    #[serde(rename = "domain.image_delete")]
+    DomainImageDelete,
+    #[serde(rename = "domain.takeover_dir")]
+    DomainTakeoverDir,
+
     // MCP & A2A
     #[serde(rename = "mcp.status")]
     McpStatus,
@@ -252,12 +274,8 @@ pub enum Method {
     McpExportConfig,
     #[serde(rename = "mcp.export_skill")]
     McpExportSkill,
-    #[serde(rename = "mcp.credential_upsert")]
-    McpCredentialUpsert,
     #[serde(rename = "mcp.credential_rotate")]
     McpCredentialRotate,
-    #[serde(rename = "mcp.credential_delete")]
-    McpCredentialDelete,
     #[serde(rename = "a2a.status")]
     A2aStatus,
     #[serde(rename = "a2a.get_token")]
@@ -426,7 +444,7 @@ pub enum ServerEvent {
         source: AlertSource,
     },
     Agent {
-        dut_id: String,
+        domain_id: String,
         status: String,
         detail: String,
     },
@@ -445,7 +463,7 @@ pub enum ServerEvent {
         screen: duthub_core::ipc::ScreenSnapshot,
     },
     AgentTranscript {
-        dut_id: String,
+        domain_id: String,
         entries: Vec<dto::TranscriptEntryDto>,
     },
     LeaseChanged {

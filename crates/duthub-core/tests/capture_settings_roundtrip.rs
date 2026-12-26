@@ -195,9 +195,6 @@ fn save_load_keeps_idle_secs() {
 
 #[test]
 fn newer_action_grants_load_and_are_not_written_back() {
-    // `capture` is known to this build; `futureAction` stands in for an action
-    // a newer build might add. The latter must not fail the parse and must not
-    // survive into the re-serialized document.
     let raw = serde_json::json!({
         "version": 1,
         "appearance": { "theme": "dark", "language": "zh-CN", "platform": "windows" },
@@ -206,21 +203,22 @@ fn newer_action_grants_load_and_are_not_written_back() {
             "enabled": true,
             "agents": [{
                 "id": "cred-downgrade",
+                "scope": { "kind": "domain", "domainId": "root" },
                 "agentName": "Agent",
                 "token": "dth-abcdef",
-                "grants": [{ "dutId": "dut-1", "actions": ["read", "capture", "futureAction"] }]
+                "actionFilter": ["read", "capture", "futureAction"]
             }]
         }
     });
     let settings: SettingsFile = serde_json::from_value(raw.clone()).unwrap();
     assert_eq!(
-        settings.agent_access.agents[0].grants[0].actions,
-        vec![DutAction::Read, DutAction::Capture]
+        settings.agent_access.agents[0].action_filter.as_deref(),
+        Some(&[DutAction::Read, DutAction::Capture][..])
     );
 
     let re = serde_json::to_value(&settings).unwrap();
     assert_eq!(
-        re["agentAccess"]["agents"][0]["grants"][0]["actions"],
+        re["agentAccess"]["agents"][0]["actionFilter"],
         serde_json::json!(["read", "capture"]),
         "unknown actions must be filtered out on load and never written back"
     );
@@ -231,16 +229,13 @@ fn newer_action_grants_load_and_are_not_written_back() {
         "serialized output must not contain unknown actions"
     );
 
-    // The load path (not just serde) must accept the file instead of treating
-    // it as corrupt and renaming it aside (pitfall: a downgrade would lose the
-    // whole configuration).
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("settings.json"), raw.to_string()).unwrap();
     let loaded =
         duthub_core::store::load_settings(dir.path()).expect("newer configuration must load");
     assert_eq!(
-        loaded.agent_access.agents[0].grants[0].actions,
-        vec![DutAction::Read, DutAction::Capture]
+        loaded.agent_access.agents[0].action_filter.as_deref(),
+        Some(&[DutAction::Read, DutAction::Capture][..])
     );
     let backups: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()

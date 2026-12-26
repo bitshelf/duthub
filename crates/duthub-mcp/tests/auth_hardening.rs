@@ -22,7 +22,7 @@ use serde_json::json;
 
 use duthub_core::Principal;
 use duthub_core::agent_access::{
-    AgentAccessSettings, AgentCredential, DutAction, DutGrant, generate_token,
+    AgentAccessSettings, AgentCredential, DutAction, EndpointScope, generate_token,
 };
 use duthub_core::audit::AuditSink;
 use duthub_core::lease::ControlLeaseManager;
@@ -32,21 +32,21 @@ use duthub_mcp::server::McpServerCore;
 use duthub_mcp::snapshot::SnapshotState;
 use duthub_mcp::transport::{ListenerHandle, spawn_http_listener_loopback};
 
-fn credential(id: &str, token: &str, enabled: bool, grants: Vec<DutGrant>) -> AgentCredential {
+fn credential(
+    id: &str,
+    token: &str,
+    enabled: bool,
+    scope: EndpointScope,
+    action_filter: Option<Vec<DutAction>>,
+) -> AgentCredential {
     AgentCredential {
         id: id.into(),
         listener_id: None,
         agent_name: format!("agent-{id}"),
         token: token.into(),
         enabled,
-        grants,
-    }
-}
-
-fn read_grant(dut_id: &str) -> DutGrant {
-    DutGrant {
-        dut_id: dut_id.into(),
-        actions: vec![DutAction::Read],
+        scope,
+        action_filter,
     }
 }
 
@@ -85,7 +85,8 @@ fn snapshot_state() -> Arc<SnapshotState> {
 }
 
 fn spawn(state: Arc<SnapshotState>, access: Arc<AccessContext>) -> ListenerHandle {
-    spawn_http_listener_loopback(state, Some(access), None, None).expect("spawn loopback listener")
+    spawn_http_listener_loopback(state, Some(access), None, EndpointScope::root_domain())
+        .expect("spawn loopback listener")
 }
 
 fn initialize_body() -> String {
@@ -160,7 +161,13 @@ async fn tool_error(
 #[tokio::test]
 async fn zero_grant_general_token_cannot_read_files_or_logs() {
     let token = generate_token();
-    let ctx = access_context(vec![credential("cred-zero", &token, true, Vec::new())]);
+    let ctx = access_context(vec![credential(
+        "cred-zero",
+        &token,
+        true,
+        EndpointScope::root_domain(),
+        Some(Vec::new()),
+    )]);
     let handle = spawn(snapshot_state(), ctx);
     let client = connect(handle.endpoint, &token).await;
 
@@ -187,7 +194,8 @@ fn disabling_a_credential_after_a_successful_auth_is_rejected() {
         "cred-a",
         &token,
         true,
-        vec![read_grant("dut-a")],
+        EndpointScope::dut("dut-a"),
+        Some(vec![DutAction::Read]),
     )]);
     let handle = spawn(snapshot_state(), ctx.clone());
     let endpoint = handle.endpoint;
@@ -217,7 +225,8 @@ fn repeated_bad_tokens_trip_429_and_aggregate_auth_fail_audit() {
         "cred-a",
         &good,
         true,
-        vec![read_grant("dut-a")],
+        EndpointScope::dut("dut-a"),
+        Some(vec![DutAction::Read]),
     )]);
     let audit = ctx.audit.clone();
     let handle = spawn(snapshot_state(), ctx);

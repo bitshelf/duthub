@@ -15,8 +15,8 @@ use rmcp::transport::streamable_http_client::{
 use serde_json::json;
 
 use duthub_core::agent_access::{
-    AgentAccessRuntime, AgentAccessSettings, AgentCredential, AgentListener, DutAction, DutGrant,
-    generate_token,
+    AgentAccessRuntime, AgentAccessSettings, AgentCredential, AgentListener, DutAction,
+    EndpointScope, generate_token,
 };
 use duthub_core::audit::AuditSink;
 use duthub_core::lease::{ControlLeaseManager, LeaseHolder, WriteIdentity};
@@ -144,6 +144,8 @@ impl McpState for InteractiveTestState {
         vec![DutSummary {
             dut_id: TEST_DUT_ID.into(),
             name: TEST_DUT_NAME.into(),
+            domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+            domain_path: "/".into(),
             source: "device".into(),
             port: "COM8".into(),
             baud: 1_500_000,
@@ -157,6 +159,8 @@ impl McpState for InteractiveTestState {
         Some(DutInfo {
             dut_id: TEST_DUT_ID.into(),
             name: TEST_DUT_NAME.into(),
+            domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+            domain_path: "/".into(),
             source: "device".into(),
             serial: SerialBindInfo {
                 host: "local".into(),
@@ -717,15 +721,13 @@ async fn mcp_file_fence_blocks_traversal_junctions_and_outside_writes() {
             agent_name: "fence-tester".into(),
             token: token.clone(),
             enabled: true,
-            grants: vec![DutGrant {
-                dut_id: TEST_DUT_ID.into(),
-                actions: vec![DutAction::Read],
-            }],
+            scope: EndpointScope::dut(TEST_DUT_ID),
+            action_filter: Some(vec![DutAction::Read]),
         }],
         listeners: vec![AgentListener {
             id: "listener-dut".into(),
             port: 0,
-            dut_id: Some(TEST_DUT_ID.into()),
+            scope: EndpointScope::dut(TEST_DUT_ID),
         }],
         ..Default::default()
     });
@@ -736,7 +738,7 @@ async fn mcp_file_fence_blocks_traversal_junctions_and_outside_writes() {
         state,
         Some(access),
         Some(Arc::from("listener-dut")),
-        Some(Arc::from(TEST_DUT_ID)),
+        EndpointScope::dut(TEST_DUT_ID),
         Some(Arc::new(NoopNotifier)),
     )
     .unwrap();
@@ -920,10 +922,8 @@ async fn read_only_status_probes_leave_no_denials_in_the_audit_log() {
             agent_name: "readonly-agent".into(),
             token: readonly_token.clone(),
             enabled: true,
-            grants: vec![DutGrant {
-                dut_id: TEST_DUT_ID.into(),
-                actions: vec![DutAction::Read],
-            }],
+            scope: EndpointScope::dut(TEST_DUT_ID),
+            action_filter: Some(vec![DutAction::Read]),
         }],
         ..Default::default()
     });
@@ -935,7 +935,7 @@ async fn read_only_status_probes_leave_no_denials_in_the_audit_log() {
         state,
         Some(access),
         None,
-        None,
+        EndpointScope::root_domain(),
         Some(Arc::new(NoopNotifier)),
     )
     .unwrap();
@@ -1047,10 +1047,8 @@ async fn mcp_board_control_reset_loader_and_manual_takeover() {
                 agent_name: "readonly-agent".into(),
                 token: readonly_token.clone(),
                 enabled: true,
-                grants: vec![DutGrant {
-                    dut_id: TEST_DUT_ID.into(),
-                    actions: vec![DutAction::Read],
-                }],
+                scope: EndpointScope::dut(TEST_DUT_ID),
+                action_filter: Some(vec![DutAction::Read]),
             },
             AgentCredential {
                 id: "cred-rw".into(),
@@ -1058,15 +1056,13 @@ async fn mcp_board_control_reset_loader_and_manual_takeover() {
                 agent_name: "control-agent".into(),
                 token: control_token.clone(),
                 enabled: true,
-                grants: vec![DutGrant {
-                    dut_id: TEST_DUT_ID.into(),
-                    actions: vec![
-                        DutAction::Read,
-                        DutAction::SerialWrite,
-                        DutAction::Reset,
-                        DutAction::Relay,
-                    ],
-                }],
+                scope: EndpointScope::dut(TEST_DUT_ID),
+                action_filter: Some(vec![
+                    DutAction::Read,
+                    DutAction::SerialWrite,
+                    DutAction::Reset,
+                    DutAction::Relay,
+                ]),
             },
         ],
         ..Default::default()
@@ -1078,7 +1074,7 @@ async fn mcp_board_control_reset_loader_and_manual_takeover() {
         state.clone(),
         Some(access),
         None,
-        None,
+        EndpointScope::root_domain(),
         Some(Arc::new(NoopNotifier)),
     )
     .unwrap();
@@ -1261,7 +1257,8 @@ async fn manual_takeover_leaves_a_full_grant_dut_endpoint_token_read_only() {
             agent_name: "endpoint-agent".into(),
             token: token.clone(),
             enabled: true,
-            grants: vec![DutGrant::dut_endpoint(TEST_DUT_ID)],
+            scope: EndpointScope::dut(TEST_DUT_ID),
+            action_filter: None,
         }],
         ..Default::default()
     });
@@ -1272,7 +1269,7 @@ async fn manual_takeover_leaves_a_full_grant_dut_endpoint_token_read_only() {
         state.clone(),
         Some(access),
         None,
-        None,
+        EndpointScope::root_domain(),
         Some(Arc::new(NoopNotifier)),
     )
     .unwrap();
@@ -1448,15 +1445,13 @@ async fn serial_exec_repeats_keys_through_a_reset_until_the_prompt_appears() {
             agent_name: "control-agent".into(),
             token: token.clone(),
             enabled: true,
-            grants: vec![DutGrant {
-                dut_id: TEST_DUT_ID.into(),
-                actions: vec![
-                    DutAction::Read,
-                    DutAction::SerialWrite,
-                    DutAction::Reset,
-                    DutAction::Power,
-                ],
-            }],
+            scope: EndpointScope::dut(TEST_DUT_ID),
+            action_filter: Some(vec![
+                DutAction::Read,
+                DutAction::SerialWrite,
+                DutAction::Reset,
+                DutAction::Power,
+            ]),
         }],
         ..Default::default()
     });
@@ -1467,7 +1462,7 @@ async fn serial_exec_repeats_keys_through_a_reset_until_the_prompt_appears() {
         state.clone(),
         Some(access),
         None,
-        None,
+        EndpointScope::root_domain(),
         Some(Arc::new(NoopNotifier)),
     )
     .unwrap();
@@ -1631,10 +1626,8 @@ async fn serial_exec_reboot_triggers_drive_their_channel_and_need_their_grant() 
         agent_name: format!("agent-{id}"),
         token: token.to_owned(),
         enabled: true,
-        grants: vec![DutGrant {
-            dut_id: TEST_DUT_ID.into(),
-            actions,
-        }],
+        scope: EndpointScope::dut(TEST_DUT_ID),
+        action_filter: Some(actions),
     };
     let auth = AgentAccessRuntime::from_settings(AgentAccessSettings {
         enabled: true,
@@ -1665,7 +1658,7 @@ async fn serial_exec_reboot_triggers_drive_their_channel_and_need_their_grant() 
         state.clone(),
         Some(access),
         None,
-        None,
+        EndpointScope::root_domain(),
         Some(Arc::new(NoopNotifier)),
     )
     .unwrap();
@@ -1870,10 +1863,8 @@ async fn serial_exec_does_not_match_its_own_tx_annotations() {
             agent_name: "control-agent".into(),
             token: token.clone(),
             enabled: true,
-            grants: vec![DutGrant {
-                dut_id: TEST_DUT_ID.into(),
-                actions: vec![DutAction::Read, DutAction::SerialWrite],
-            }],
+            scope: EndpointScope::dut(TEST_DUT_ID),
+            action_filter: Some(vec![DutAction::Read, DutAction::SerialWrite]),
         }],
         ..Default::default()
     });
@@ -1884,7 +1875,7 @@ async fn serial_exec_does_not_match_its_own_tx_annotations() {
         state.clone(),
         Some(access),
         None,
-        None,
+        EndpointScope::root_domain(),
         Some(Arc::new(NoopNotifier)),
     )
     .unwrap();
@@ -2038,10 +2029,8 @@ async fn mcp_http_concurrent_stress_and_oversized_body_defense() {
             agent_name: "stress-client".into(),
             token: token.clone(),
             enabled: true,
-            grants: vec![DutGrant {
-                dut_id: TEST_DUT_ID.into(),
-                actions: vec![DutAction::Read],
-            }],
+            scope: EndpointScope::dut(TEST_DUT_ID),
+            action_filter: Some(vec![DutAction::Read]),
         }],
         ..Default::default()
     });
@@ -2052,7 +2041,7 @@ async fn mcp_http_concurrent_stress_and_oversized_body_defense() {
         state,
         Some(access),
         None,
-        None,
+        EndpointScope::root_domain(),
         Some(Arc::new(NoopNotifier)),
     )
     .unwrap();
@@ -2163,10 +2152,8 @@ async fn mcp_adb_and_flash_respect_grants_and_file_fence() {
                 agent_name: "readonly".into(),
                 token: ro_token.clone(),
                 enabled: true,
-                grants: vec![DutGrant {
-                    dut_id: TEST_DUT_ID.into(),
-                    actions: vec![DutAction::Read],
-                }],
+                scope: EndpointScope::dut(TEST_DUT_ID),
+                action_filter: Some(vec![DutAction::Read]),
             },
             AgentCredential {
                 id: "cred-ops".into(),
@@ -2174,10 +2161,8 @@ async fn mcp_adb_and_flash_respect_grants_and_file_fence() {
                 agent_name: "flash-and-adb".into(),
                 token: ops_token.clone(),
                 enabled: true,
-                grants: vec![DutGrant {
-                    dut_id: TEST_DUT_ID.into(),
-                    actions: vec![DutAction::Read, DutAction::Adb, DutAction::Flash],
-                }],
+                scope: EndpointScope::dut(TEST_DUT_ID),
+                action_filter: Some(vec![DutAction::Read, DutAction::Adb, DutAction::Flash]),
             },
         ],
         ..Default::default()
@@ -2189,7 +2174,7 @@ async fn mcp_adb_and_flash_respect_grants_and_file_fence() {
         state.clone(),
         Some(access),
         None,
-        None,
+        EndpointScope::root_domain(),
         Some(Arc::new(NoopNotifier)),
     )
     .unwrap();
@@ -2411,16 +2396,14 @@ async fn mcp_multi_agent_arbitration_and_human_intervention_alerts() {
                 agent_name: "agent-alpha".into(),
                 token: token_a.clone(),
                 enabled: true,
-                grants: vec![DutGrant {
-                    dut_id: TEST_DUT_ID.into(),
-                    actions: vec![
-                        DutAction::Read,
-                        DutAction::SerialWrite,
-                        DutAction::Reset,
-                        DutAction::Adb,
-                        DutAction::Flash,
-                    ],
-                }],
+                scope: EndpointScope::dut(TEST_DUT_ID),
+                action_filter: Some(vec![
+                    DutAction::Read,
+                    DutAction::SerialWrite,
+                    DutAction::Reset,
+                    DutAction::Adb,
+                    DutAction::Flash,
+                ]),
             },
             AgentCredential {
                 id: "cred-beta".into(),
@@ -2428,15 +2411,13 @@ async fn mcp_multi_agent_arbitration_and_human_intervention_alerts() {
                 agent_name: "agent-beta".into(),
                 token: token_b.clone(),
                 enabled: true,
-                grants: vec![DutGrant {
-                    dut_id: TEST_DUT_ID.into(),
-                    actions: vec![
-                        DutAction::Read,
-                        DutAction::SerialWrite,
-                        DutAction::Reset,
-                        DutAction::Adb,
-                    ],
-                }],
+                scope: EndpointScope::dut(TEST_DUT_ID),
+                action_filter: Some(vec![
+                    DutAction::Read,
+                    DutAction::SerialWrite,
+                    DutAction::Reset,
+                    DutAction::Adb,
+                ]),
             },
             AgentCredential {
                 id: "cred-gamma-ro".into(),
@@ -2444,10 +2425,8 @@ async fn mcp_multi_agent_arbitration_and_human_intervention_alerts() {
                 agent_name: "agent-gamma".into(),
                 token: token_ro.clone(),
                 enabled: true,
-                grants: vec![DutGrant {
-                    dut_id: TEST_DUT_ID.into(),
-                    actions: vec![DutAction::Read],
-                }],
+                scope: EndpointScope::dut(TEST_DUT_ID),
+                action_filter: Some(vec![DutAction::Read]),
             },
         ],
         ..Default::default()
@@ -2459,7 +2438,7 @@ async fn mcp_multi_agent_arbitration_and_human_intervention_alerts() {
         state.clone(),
         Some(access),
         None,
-        None,
+        EndpointScope::root_domain(),
         Some(notifier.clone()),
     )
     .unwrap();
@@ -2612,8 +2591,8 @@ async fn mcp_multi_agent_arbitration_and_human_intervention_alerts() {
             ),
             (
                 "需要人工介入：Agent 权限不足",
-                "缺少对应的 DUT 授权",
-                "设置 → MCP → 凭据",
+                "缺少对应的域或 DUT 授权",
+                "设置 → 设备域",
             ),
         ),
         (
@@ -2630,8 +2609,8 @@ async fn mcp_multi_agent_arbitration_and_human_intervention_alerts() {
             ),
             (
                 "Human intervention: Agent permission denied",
-                "lacks the required DUT grant",
-                "Settings → MCP → Credentials",
+                "lacks the required domain or DUT grant",
+                "Settings → Domains",
             ),
         ),
     ] {
@@ -2802,10 +2781,12 @@ async fn dut_state_screen_wait_and_logical_keys_work_end_to_end() {
             agent_name: "agent-rw".into(),
             token: token_rw.clone(),
             enabled: true,
-            grants: vec![DutGrant {
-                dut_id: TEST_DUT_ID.into(),
-                actions: vec![DutAction::Read, DutAction::SerialWrite, DutAction::Reset],
-            }],
+            scope: EndpointScope::dut(TEST_DUT_ID),
+            action_filter: Some(vec![
+                DutAction::Read,
+                DutAction::SerialWrite,
+                DutAction::Reset,
+            ]),
         }],
         ..Default::default()
     });
@@ -2816,7 +2797,7 @@ async fn dut_state_screen_wait_and_logical_keys_work_end_to_end() {
         state.clone(),
         Some(access),
         None,
-        None,
+        EndpointScope::root_domain(),
         Some(notifier),
     )
     .unwrap();
@@ -3109,10 +3090,8 @@ async fn dut_control_power_cycle_without_power_channel_reports_structured_config
             agent_name: "ctrl-agent".into(),
             token: token.clone(),
             enabled: true,
-            grants: vec![DutGrant {
-                dut_id: TEST_DUT_ID.into(),
-                actions: vec![DutAction::Read, DutAction::Power, DutAction::Reset],
-            }],
+            scope: EndpointScope::dut(TEST_DUT_ID),
+            action_filter: Some(vec![DutAction::Read, DutAction::Power, DutAction::Reset]),
         }],
         ..Default::default()
     });
@@ -3123,7 +3102,7 @@ async fn dut_control_power_cycle_without_power_channel_reports_structured_config
         state,
         Some(access),
         None,
-        None,
+        EndpointScope::root_domain(),
         Some(Arc::new(NoopNotifier)),
     )
     .unwrap();
@@ -3174,6 +3153,8 @@ impl McpState for MultiDutAdbState {
             DutSummary {
                 dut_id: "dut-a".into(),
                 name: "RK3576-A".into(),
+                domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+                domain_path: "/".into(),
                 source: "device".into(),
                 port: "COM8".into(),
                 baud: 1_500_000,
@@ -3181,6 +3162,8 @@ impl McpState for MultiDutAdbState {
             DutSummary {
                 dut_id: "dut-b".into(),
                 name: "RK3576-B".into(),
+                domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+                domain_path: "/".into(),
                 source: "device".into(),
                 port: "COM9".into(),
                 baud: 1_500_000,
@@ -3197,6 +3180,8 @@ impl McpState for MultiDutAdbState {
         Some(DutInfo {
             dut_id: dut_id.into(),
             name: name.into(),
+            domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+            domain_path: "/".into(),
             source: "device".into(),
             serial: SerialBindInfo {
                 host: "local".into(),
@@ -3382,10 +3367,8 @@ async fn adb_diagnostics_preserve_multi_dut_isolation_and_surface_unbound_hint()
             agent_name: "dut-a-agent".into(),
             token: token.clone(),
             enabled: true,
-            grants: vec![DutGrant {
-                dut_id: "dut-a".into(),
-                actions: vec![DutAction::Read, DutAction::Adb],
-            }],
+            scope: EndpointScope::dut("dut-a"),
+            action_filter: Some(vec![DutAction::Read, DutAction::Adb]),
         }],
         ..Default::default()
     });
@@ -3396,7 +3379,7 @@ async fn adb_diagnostics_preserve_multi_dut_isolation_and_surface_unbound_hint()
         state.clone(),
         Some(access),
         None,
-        None,
+        EndpointScope::root_domain(),
         Some(Arc::new(NoopNotifier)),
     )
     .unwrap();

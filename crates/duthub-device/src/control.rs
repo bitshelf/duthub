@@ -1390,6 +1390,7 @@ mod tests {
         DutConfig {
             id: id.into(),
             name: "RK3576".into(),
+            domain_id: None,
             serial: SerialConfig {
                 host: "local".into(),
                 port: "COM3".into(),

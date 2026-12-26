@@ -1,7 +1,7 @@
 {
   "mcpBlockedUnauthorizedTitle": "Human intervention: Agent permission denied",
-  "mcpBlockedUnauthorizedDetail": "Agent '{requester}' cannot run '{action}' on {dut}: the credential lacks the required DUT grant. Manage grants under Settings → MCP → Credentials.",
-  "mcpBlockedUnauthorizedAction": "Tick the required action for this credential under Settings → MCP → Credentials, or use the token of this DUT's dedicated endpoint, which holds every action for its DUT while that endpoint is enabled.",
+  "mcpBlockedUnauthorizedDetail": "Agent '{requester}' cannot run '{action}' on {dut}: the credential lacks the required domain or DUT grant. Manage domain permissions and tokens under Settings → Domains.",
+  "mcpBlockedUnauthorizedAction": "Adjust allowed actions for the owning domain under Settings → Domains (or use a token covering that domain), or switch to the token of this DUT's dedicated endpoint, which holds all standard actions for its DUT while enabled.",
   "mcpBlockedManualTakeoverTitle": "Human intervention: Manual takeover active",
   "mcpBlockedManualTakeoverDetail": "Agent '{requester}' cannot run '{action}' on {dut}: manual takeover mode is active. Click 'Release manual control' when ready to resume Agents.",
   "mcpBlockedManualTakeoverAction": "Wait for the human operator to click 'Release manual control' in duthub.",

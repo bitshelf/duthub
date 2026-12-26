@@ -217,12 +217,22 @@ mod tests {
         );
         assert!(md.contains("127.0.0.1:8797/mcp"));
         assert!(md.contains("`dutState`"));
+        assert!(md.contains("`domain_list`"));
+        assert!(md.contains("`domain_files`"));
+        assert!(md.contains("/domain/"));
+        assert!(md.contains("domain:<domainId>/image/"));
         assert!(md.contains("`serial_read`"));
         assert!(md.contains("`serial_exec`"));
+        assert!(md.contains("`flash_update`"));
         assert!(md.contains("`log_segment_read`"));
         assert!(md.contains("`agent_feedback`"));
         assert!(md.contains("`PLAN_MODE_ONLY`"));
         assert!(md.contains("duthub://dut/{dutId}/serial/screen"));
+        assert!(md.contains("duthub://domain/{domainId}/image/{filename}"));
+        assert!(
+            !md.contains("Settings → MCP → Credentials"),
+            "SKILL.md must not reference removed Credentials UI"
+        );
         for tool in [
             "serial_write",
             "control_power",

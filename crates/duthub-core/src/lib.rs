@@ -12,6 +12,8 @@ pub mod alerts;
 pub mod approval;
 pub mod audit;
 pub mod backend;
+pub mod domain;
+pub mod domain_artifacts;
 pub mod dut_artifacts;
 pub mod dut_quota;
 pub mod error;
@@ -33,7 +35,7 @@ pub mod workspace_fs;
 
 pub use agent_access::{
     AgentAccessRuntime, AgentAccessSettings, AgentCredential, AgentListener, AuthError, DutAction,
-    DutGrant, Principal, RuntimeListener,
+    EndpointScope, Principal, RuntimeListener,
 };
 pub use agent_config::{
     AGENT_BINDINGS_FILE_NAME, AGENT_BINDINGS_FILE_VERSION, AGENTS_FILE_NAME, AGENTS_FILE_VERSION,
@@ -51,6 +53,11 @@ pub use audit::{AuditEvent, AuditOutcome, AuditSink};
 pub use backend::{
     AdbDevice, BaudSwitchOutcome, ControlBackend, ControlTarget, DutId, ProcessResult,
     SerialPortInfo, SerialPortKind, SerialPortStatus,
+};
+pub use domain::{
+    DOMAIN_ID_PREFIX, DeletedDomainReport, DomainError, DomainTopology, DutDomain,
+    MAX_DOMAIN_DEPTH, ROOT_DOMAIN_ID, generate_domain_id, validate_domain_id, validate_domain_name,
+    validate_domains,
 };
 pub use error::{DeviceError, DeviceResult};
 pub use heartbeat::{HeartbeatAlert, HeartbeatConfig, HeartbeatState, SysInfo};

@@ -11,6 +11,7 @@ pub mod boot_learning;
 pub mod cleanup;
 pub mod config;
 pub mod core;
+pub mod domain_ops;
 pub mod hold_lease;
 pub mod mcp_host;
 pub mod ops;
@@ -21,6 +22,7 @@ pub use core::{
     BootLearnError, DAEMON_EVENT_CAPACITY, DaemonCore, DaemonError, DaemonEvent, DaemonOptions,
     DaemonStatus, SCHEDULER_INTERVAL, TakeoverDirError, ToolStatusSnapshot, TranscriptEventEntry,
 };
+pub use domain_ops::{DomainDetail, DomainImageInfo, DomainMcpStatus};
 pub use duthub_device::{LineEnding, SerialLogOptions, SessionKind};
 pub use duthub_mcp::state::McpState;
 pub use hold_lease::{HoldError, HoldLeaseManager};

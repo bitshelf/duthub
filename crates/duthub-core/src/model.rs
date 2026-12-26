@@ -1386,6 +1386,15 @@ pub struct DutsFile {
     /// global `agentAccess.lanAccess` master switch is enabled.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub mcp_loopback_only_duts: std::collections::BTreeSet<String>,
+    /// Saved custom DUT domains (hierarchical cgroup-like tree rooted at built-in `"root"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<crate::domain::DutDomain>,
+    /// Saved custom domains whose dedicated MCP listener is disabled.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub disabled_mcp_domains: std::collections::BTreeSet<String>,
+    /// Saved custom domains whose dedicated MCP listener binds loopback only.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub mcp_loopback_only_domains: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub duts: Vec<DutConfig>,
 }
@@ -1553,6 +1562,9 @@ pub struct AdbDeviceInfo {
 pub struct DutConfig {
     pub id: String,
     pub name: String,
+    /// Owning custom domain ID (`None` or `Some("root")` places the DUT directly in `root`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_id: Option<String>,
     pub serial: SerialConfig,
     #[serde(default)]
     pub adb: AdbConfig,
@@ -1681,6 +1693,23 @@ pub struct SerialConfig {
     /// caused by baud-rate mismatches. Defaults to `true` (omitted when `true`).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub garble_guard: bool,
+}
+
+impl Default for SerialConfig {
+    fn default() -> Self {
+        Self {
+            host: "local".into(),
+            port: String::new(),
+            baud: default_baud(),
+            format: default_format(),
+            disable_log_persistence: false,
+            reference_log: None,
+            split_logs: false,
+            reference_similarity: None,
+            highlight_agent_commands: true,
+            garble_guard: true,
+        }
+    }
 }
 
 /// Minimum supported serial baud rate.
@@ -1930,7 +1959,8 @@ pub enum McpConfig {
 }
 
 impl McpConfig {
-    fn default_http() -> Self {
+    #[must_use]
+    pub fn default_http() -> Self {
         McpConfig::StreamableHttp { url: String::new() }
     }
 }
@@ -2679,6 +2709,9 @@ mod tests {
             alerts_by_dut: std::collections::BTreeMap::new(),
             disabled_mcp_duts: std::collections::BTreeSet::new(),
             mcp_loopback_only_duts: std::collections::BTreeSet::new(),
+            domains: Vec::new(),
+            disabled_mcp_domains: std::collections::BTreeSet::new(),
+            mcp_loopback_only_domains: std::collections::BTreeSet::new(),
             duts: Vec::new(),
         };
         let raw = serde_json::to_value(&file).unwrap();

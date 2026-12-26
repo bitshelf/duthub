@@ -170,11 +170,11 @@ fn invalid_schema_fails_closed_without_silent_default() {
 }
 
 #[test]
-fn per_dut_bindings_default_to_goose_and_roundtrip() {
+fn per_domain_bindings_default_to_goose_and_roundtrip() {
     let dir = temp_dir("bindings");
     let mut bindings = load_agent_bindings(&dir).unwrap();
-    assert_eq!(bindings.agent_id_for("dut-a"), DEFAULT_AGENT_ID);
-    bindings.set_agent_id("dut-a", "acme");
+    assert_eq!(bindings.agent_id_for_domain("dom-a"), DEFAULT_AGENT_ID);
+    bindings.set_domain_agent_id("dom-a", "acme");
     save_agent_bindings_atomic(&dir, &bindings).unwrap();
     assert!(agent_bindings_path(&dir).is_file());
     assert!(
@@ -184,13 +184,12 @@ fn per_dut_bindings_default_to_goose_and_roundtrip() {
     );
 
     let loaded = load_agent_bindings(&dir).unwrap();
-    assert_eq!(loaded.agent_id_for("dut-a"), "acme");
-    assert_eq!(loaded.agent_id_for("dut-b"), DEFAULT_AGENT_ID);
+    assert_eq!(loaded.agent_id_for_domain("dom-a"), "acme");
+    assert_eq!(loaded.agent_id_for_domain("dom-b"), DEFAULT_AGENT_ID);
     assert_eq!(loaded, bindings);
 
-    // Removing a DUT removes only its own binding.
     let mut pruned = loaded;
-    pruned.remove_dut("dut-a");
+    pruned.remove_domain("dom-a");
     assert_eq!(pruned, AgentBindingsFile::default());
     let _ = std::fs::remove_dir_all(&dir);
 }

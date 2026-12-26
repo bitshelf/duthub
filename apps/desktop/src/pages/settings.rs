@@ -3,21 +3,20 @@
 //! MCP Access (LAN `0.0.0.0` + real server LAN IP, Bearer credential grant matrix, `.mcp.json` &
 //! `SKILL.md` export), A2A global & peer management, Global Alerts suppression, and Config Import/Export.
 
-use duthub_core::agent_access::{AgentCredential, AgentListener, DutAction, DutGrant};
 use duthub_core::alerts::AlertSource;
+use duthub_core::domain::ROOT_DOMAIN_ID;
 use duthub_core::model::{A2aConfig, A2aPeer, QuickCommand};
-use duthub_proto::dto::ExportedClientConfigDto;
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AppContext, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
+    AppContext, Context, Div, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window,
+    div, px,
 };
 
 use crate::components::{
-    BtnVariant, btn, chip, copy_text, field, icon_btn, panel_head, pill, subtle, toggle,
+    BtnVariant, btn, copy_text, field, icon_btn, panel_head, pill, subtle, toggle,
 };
 use crate::i18n::{self, Lang};
 use crate::inputs::In;
@@ -25,20 +24,9 @@ use crate::theme::{MONO_FONT, Palette};
 use crate::workbench::Workbench;
 
 use super::{
-    alert_source_label_key, config_block, detected_lan_ip, listener_endpoint_label, setting_row,
-    settings_panel, settings_panel_with_header,
+    alert_source_label_key, detected_lan_ip, setting_row, settings_panel,
+    settings_panel_with_header,
 };
-
-const GRANT_ACTIONS: [(DutAction, &str); 8] = [
-    (DutAction::Read, "agentAccessGrantRead"),
-    (DutAction::Capture, "agentAccessGrantCapture"),
-    (DutAction::SerialWrite, "agentAccessGrantSerialWrite"),
-    (DutAction::Reset, "agentAccessGrantReset"),
-    (DutAction::Power, "agentAccessGrantPower"),
-    (DutAction::Relay, "agentAccessGrantRelay"),
-    (DutAction::Adb, "agentAccessGrantAdb"),
-    (DutAction::Flash, "agentAccessGrantFlash"),
-];
 
 /// Render the full General Settings page (`ConfigPage::Settings` parity).
 pub fn render_settings(
@@ -427,7 +415,7 @@ pub fn render_mcp_settings(
             ),
         )
         .child(mcp_service_panel(w, p, window, cx))
-        .child(mcp_credentials_panel(w, p, window, cx))
+        .child(mcp_domains_summary_panel(w, p, cx))
 }
 
 fn mcp_service_panel(
@@ -444,26 +432,9 @@ fn mcp_service_panel(
     };
     let port_val = w.settings_input_value(In::AgentAccessPort);
     let ttl_val = w.settings_input_value(In::AgentAccessTtl);
-    let extra_port = w.settings_input_value(In::AgentAccessExtraPort);
-
     let port_field =
         w.settings_text_field(In::AgentAccessPort, &port_val, "8797", true, p, window, cx);
     let ttl_field = w.settings_text_field(In::AgentAccessTtl, &ttl_val, "120", true, p, window, cx);
-    let extra_field = w.settings_text_field(
-        In::AgentAccessExtraPort,
-        &extra_port,
-        "8788",
-        true,
-        p,
-        window,
-        cx,
-    );
-
-    let generic_listeners: Vec<&AgentListener> = access
-        .listeners
-        .iter()
-        .filter(|l| l.dut_id.is_none())
-        .collect();
     let bind_errors: Vec<(u16, String)> = w.mcp_status.as_ref().map_or_default(|s| {
         s.listeners
             .iter()
@@ -607,91 +578,11 @@ fn mcp_service_panel(
                         }),
                     ),
                 ),
-        )
-        .child(
-            div()
-                .pt(px(12.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight(600.0))
-                                .text_color(p.text)
-                                .child(i18n::label("mcpExtraPort")),
-                        )
-                        .child(div().w(px(110.)).child(extra_field))
-                        .child(
-                            btn(
-                                "aa-add-listener",
-                                i18n::label("mcpAddListener"),
-                                BtnVariant::Tiny,
-                                p,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let raw = this.settings_input_value(In::AgentAccessExtraPort);
-                                let Ok(port @ 1..=u16::MAX) = raw.trim().parse::<u16>() else {
-                                    this.status_toast =
-                                        Some(i18n::label("mcpListenerInvalidPort").to_owned());
-                                    cx.notify();
-                                    return;
-                                };
-                                if crate::workbench::mcp_port_configured(
-                                    &this.settings,
-                                    &this.duts,
-                                    port,
-                                    None,
-                                ) || !this
-                                    .mcp_port_is_free(port, !this.settings.agent_access.lan_access)
-                                {
-                                    this.status_toast =
-                                        Some(i18n::label("mcpListenerPortInUse").to_owned());
-                                    cx.notify();
-                                    return;
-                                }
-                                let mut next = this.settings.clone();
-                                next.agent_access.listeners.push(AgentListener {
-                                    id: format!(
-                                        "mcp-{}",
-                                        &uuid::Uuid::new_v4().simple().to_string()[..6]
-                                    ),
-                                    port,
-                                    dut_id: None,
-                                });
-                                this.persist_settings(next);
-                                this.form.drafts.remove(&In::AgentAccessExtraPort);
-                                this.form.reset_field(In::AgentAccessExtraPort);
-                                this.refresh_mcp();
-                                cx.notify();
-                            })),
-                        ),
-                )
-                .children(generic_listeners.iter().map(|listener| {
-                    let id = listener.id.clone();
-                    setting_row(
-                        &listener_endpoint_label(listener.port, lan_ip.as_deref()),
-                        "",
-                        icon_btn(format!("aa-remove-listener-{id}"), "trash", p).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                let mut next = this.settings.clone();
-                                next.agent_access.listeners.retain(|l| l.id != id);
-                                this.persist_settings(next);
-                                this.refresh_mcp();
-                                cx.notify();
-                            }),
-                        ),
-                        p,
-                    )
-                })),
         );
 
     let skill_btn = btn("settings-mcp-export-skill", "SKILL.md", BtnVariant::Tiny, p).on_click(
         cx.listener(|this, _, _, cx| {
-            if let Ok(md) = this.core.mcp_export_skill(None) {
+            if let Ok(md) = this.core.mcp_export_skill(None, None) {
                 copy_text(cx, &md);
                 this.status_toast = Some(i18n::label("mcpSkillCopied").to_owned());
             }
@@ -709,532 +600,201 @@ fn mcp_service_panel(
     settings_panel_with_header(header, body, p)
 }
 
-fn mcp_credentials_panel(
+fn mcp_domains_summary_panel(
     w: &mut Workbench,
     p: &'static Palette,
-    window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> Div {
-    let access = w.settings.agent_access.clone();
-    let lan_ip = if access.lan_access && access.enabled {
-        detected_lan_ip(w)
-    } else {
-        None
-    };
-    let cred_name = w.settings_input_value(In::AgentAccessCredName);
-    let cred_field = w.settings_text_field(
-        In::AgentAccessCredName,
-        &cred_name,
-        i18n::label("agentAccessCredNamePlaceholder"),
-        false,
-        p,
-        window,
-        cx,
-    );
+    if !w.settings_ui.domains_loaded && !w.settings_ui.domains_loading {
+        w.spawn_refresh_domains(cx);
+    }
+    let domains = w.settings_ui.domains_cache.clone();
+    let expanded = w.settings_ui.expanded_domain_mcp_config.clone();
 
-    let generic_listeners: Vec<&AgentListener> = access
-        .listeners
-        .iter()
-        .filter(|l| l.dut_id.is_none())
-        .collect();
-    let endpoints: Vec<(Option<String>, u16)> = std::iter::once((None, access.http_port))
-        .chain(
-            generic_listeners
-                .iter()
-                .map(|l| (Some(l.id.clone()), l.port)),
-        )
-        .collect();
-    let selected_idx = endpoints
-        .iter()
-        .position(|(id, _)| *id == w.settings_ui.agent_credential_listener)
-        .unwrap_or(0);
-    let listener_options: Vec<(String, usize)> = endpoints
-        .iter()
-        .enumerate()
-        .map(|(i, (_, port))| (listener_endpoint_label(*port, lan_ip.as_deref()), i))
-        .collect();
-    let endpoint_ids: Vec<Option<String>> = endpoints.iter().map(|(id, _)| id.clone()).collect();
-    let listener_select = w.settings_select_field(
-        "aa-credential-listener",
-        listener_endpoint_label(endpoints[selected_idx].1, lan_ip.as_deref()),
-        listener_options,
-        Some(selected_idx),
-        std::sync::Arc::new(move |this, idx, _, cx| {
-            if let Some(id) = endpoint_ids.get(idx) {
-                this.settings_ui.agent_credential_listener.clone_from(id);
-            }
-            cx.notify();
-        }),
-        p,
-        cx,
-    );
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(subtle(i18n::label("mcpDomainsSummaryHint"), p));
 
-    let duts_list: Vec<(String, String)> = w
-        .duts
-        .iter()
-        .map(|d| (d.id.clone(), d.name.clone()))
-        .collect();
-    let generic_creds: Vec<AgentCredential> = access
-        .agents
-        .iter()
-        .filter(|cred| access.is_generic_credential(cred))
-        .cloned()
-        .collect();
-    let can_revoke = generic_creds.len() > 1;
-    let show_endpoint_tag = !generic_listeners.is_empty();
-    let expanded_id = w.settings_ui.expanded_global_mcp_cred.clone();
-
-    let mut cards = Vec::with_capacity(generic_creds.len());
-    for cred in &generic_creds {
-        let endpoint = show_endpoint_tag.then(|| {
-            let port = match cred.listener_id.as_deref() {
-                None => access.http_port,
-                Some(id) => access
-                    .listeners
-                    .iter()
-                    .find(|l| l.id == id)
-                    .map_or(access.http_port, |l| l.port),
-            };
-            listener_endpoint_label(port, lan_ip.as_deref())
-        });
-        let expanded = expanded_id.as_deref() == Some(cred.id.as_str());
-        let expanded_export = if expanded {
-            w.ensure_global_mcp_export_cached(&cred.id)
+    for dom in domains.iter().filter(|d| !d.is_isolated) {
+        let dom_id = dom.id.clone();
+        let dom_title = if dom.is_root {
+            i18n::label("rootDomainName").to_owned()
         } else {
-            None
+            dom.name.clone()
         };
-        cards.push(aa_credential_card(
-            cred,
-            endpoint,
-            can_revoke,
-            expanded,
-            expanded_export.as_ref(),
-            &duts_list,
-            p,
-            cx,
-        ));
-    }
+        let is_expanded = expanded.as_deref() == Some(dom.id.as_str());
+        let export_dto = is_expanded
+            .then(|| w.ensure_domain_mcp_export_cached(&dom.id))
+            .flatten();
+        let cred_id = dom.mcp.credential_id.clone();
+        let export_id = dom.id.clone();
+        let open_id = dom.id.clone();
 
-    let body = div()
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(10.))
-                .pb(px(6.))
-                .child(div().w(px(220.)).child(cred_field))
-                .when(!generic_listeners.is_empty(), |el| {
-                    el.child(div().min_w(px(160.)).child(listener_select))
-                })
-                .child(
-                    btn(
-                        "aa-add-cred",
-                        i18n::label("agentAccessGenerateAdd"),
-                        BtnVariant::TinyPrimary,
-                        p,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.create_agent_credential(cx);
-                        cx.notify();
-                    })),
-                ),
-        )
-        .children(cards);
-
-    settings_panel(
-        "shield",
-        i18n::label("agentAccessCredentialsSection"),
-        None,
-        body,
-        p,
-    )
-}
-
-fn grant_check(id: impl Into<SharedString>, checked: bool, p: &'static Palette) -> Stateful<Div> {
-    div()
-        .id(id.into())
-        .size(px(16.))
-        .rounded(px(4.))
-        .border_1()
-        .border_color(if checked { p.accent } else { p.border })
-        .bg(if checked { p.accent } else { p.bg })
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_color(p.accent_contrast)
-        .text_size(px(11.))
-        .cursor_pointer()
-        .hover(|s| s.border_color(p.accent))
-        .when(checked, |el| el.child("✓"))
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "credential card renders per-credential metadata, toggle/copy/export actions, and grant matrix"
-)]
-fn aa_credential_card(
-    cred: &AgentCredential,
-    endpoint: Option<String>,
-    can_revoke: bool,
-    expanded: bool,
-    expanded_export: Option<&ExportedClientConfigDto>,
-    duts_list: &[(String, String)],
-    p: &'static Palette,
-    cx: &mut Context<Workbench>,
-) -> Div {
-    let cred_id = cred.id.clone();
-    let mut card = div()
-        .mt(px(8.))
-        .rounded(px(10.))
-        .border_1()
-        .border_color(p.line)
-        .bg(p.surface)
-        .px(px(12.))
-        .py(px(10.))
-        .flex()
-        .flex_col()
-        .gap(px(6.));
-
-    let toggle_cred = cred.clone();
-    let copy_cfg_id = cred_id.clone();
-    let preview_id = cred_id.clone();
-    let copy_token_id = cred_id.clone();
-    let rotate_id = cred_id.clone();
-    let revoke_id = cred_id.clone();
-
-    let mut top_row = div().flex().flex_wrap().items_center().gap(px(8.)).child(
-        div()
-            .text_size(px(12.5))
-            .font_weight(FontWeight(600.0))
-            .text_color(p.text)
-            .child(SharedString::from(cred.agent_name.clone())),
-    );
-    if let Some(ep) = endpoint {
-        top_row = top_row.child(subtle(&ep, p));
-    }
-    top_row = top_row
-        .child(
-            chip(
-                format!("aa-cred-toggle-{cred_id}"),
-                i18n::label(if cred.enabled {
-                    "agentAccessEnabled"
-                } else {
-                    "agentAccessDisabled"
-                }),
-                p,
-            )
-            .when(cred.enabled, |el| el.text_color(p.accent))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                let mut updated = toggle_cred.clone();
-                updated.enabled = !updated.enabled;
-                let _ = this.core.mcp_credential_upsert(&updated);
-                this.refresh_config();
-                this.refresh_mcp();
-                cx.notify();
-            })),
-        )
-        .child(div().flex_1())
-        .child(
-            btn(
-                format!("aa-cred-copy-cfg-{cred_id}"),
-                i18n::label("mcpCopyConfig"),
-                BtnVariant::TinyPrimary,
-                p,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if let Ok(dto) = this.core.mcp_export_config_for_credential(&copy_cfg_id) {
-                    copy_text(cx, &dto.config_json);
-                    this.status_toast = Some(i18n::label("mcpConfigCopied").to_owned());
-                }
-                cx.notify();
-            })),
-        )
-        .child(
-            btn(
-                format!("aa-cred-preview-{cred_id}"),
-                ".mcp.json",
-                BtnVariant::Tiny,
-                p,
-            )
-            .child(
-                crate::icons::kit_icon(if expanded {
-                    "chevron-down"
-                } else {
-                    "chevron-right"
-                })
-                .size(px(14.))
-                .text_color(p.muted),
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.settings_ui.expanded_global_mcp_cred = (!expanded).then(|| preview_id.clone());
-                cx.notify();
-            })),
-        )
-        .child(
-            chip(
-                format!("aa-cred-copy-{cred_id}"),
-                i18n::label("mcpCopyToken"),
-                p,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if let Ok(dto) = this.core.mcp_export_config_for_credential(&copy_token_id)
-                    && !dto.token.trim().is_empty()
-                {
-                    copy_text(cx, &dto.token);
-                    this.status_toast = Some(i18n::label("tokenCopied").to_owned());
-                } else {
-                    this.status_toast = Some(i18n::label("mcpCredentialMissing").to_owned());
-                }
-                cx.notify();
-            })),
-        )
-        .child(
-            chip(
-                format!("aa-cred-rotate-{cred_id}"),
-                i18n::label("mcpRegenerateToken"),
-                p,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if let Ok(tok) = this.core.mcp_credential_rotate(&rotate_id) {
-                    copy_text(cx, &tok);
-                    this.refresh_config();
-                    this.refresh_mcp();
-                    this.status_toast = Some(i18n::label("tokenCopied").to_owned());
-                }
-                cx.notify();
-            })),
-        )
-        .when(can_revoke, |el| {
-            el.child(
-                chip(
-                    format!("aa-cred-revoke-{cred_id}"),
-                    i18n::label("agentAccessRevoke"),
-                    p,
-                )
-                .text_color(p.red)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let _ = this.core.mcp_credential_delete(&revoke_id);
-                    if this.settings_ui.expanded_global_mcp_cred.as_deref()
-                        == Some(revoke_id.as_str())
-                    {
-                        this.settings_ui.expanded_global_mcp_cred = None;
-                    }
-                    this.refresh_config();
-                    this.refresh_mcp();
-                    cx.notify();
-                })),
-            )
-        });
-    card = card.child(top_row);
-
-    if let Some(export) = expanded_export {
-        card = card.child(config_block(
-            format!("aa-cred-cfg-block-{cred_id}"),
-            None,
-            &export.config_json,
-            i18n::label("mcpCopyConfig"),
-            i18n::label("mcpConfigCopied"),
-            p,
-            cx,
-        ));
-    }
-
-    if duts_list.is_empty() {
-        card = card.child(subtle(i18n::label("agentAccessNoSavedDuts"), p));
-    } else {
-        let all_dut_ids: Vec<String> = duts_list.iter().map(|(id, _)| id.clone()).collect();
-        let all_duts_selected =
-            !all_dut_ids.is_empty() && all_dut_ids.iter().all(|id| all_actions_granted(cred, id));
-        let mut matrix = div().flex().flex_col().mt(px(2.));
-        let mut header = div().flex().items_center().gap(px(4.)).py(px(2.));
-        header = header
+        let mut card = div()
+            .p(px(10.))
+            .rounded(px(6.))
+            .bg(p.bg)
+            .border_1()
+            .border_color(p.line)
+            .flex()
+            .flex_col()
+            .gap(px(6.))
             .child(
                 div()
-                    .w(px(110.))
-                    .flex_none()
-                    .text_size(px(10.5))
-                    .text_color(p.faint)
-                    .child(i18n::label("agentAccessDutActionHeader")),
-            )
-            .child(
-                div()
-                    .w(px(64.))
-                    .flex_none()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .justify_center()
-                    .gap(px(4.))
+                    .justify_between()
+                    .gap(px(8.))
                     .child(
-                        grant_check(format!("aa-g-all-{cred_id}"), all_duts_selected, p).on_click(
-                            cx.listener({
-                                let updated = cred.clone();
-                                let dut_ids = all_dut_ids;
-                                move |this, _, _, cx| {
-                                    let mut next_cred = updated.clone();
-                                    toggle_all_duts_grants(&mut next_cred, &dut_ids);
-                                    let _ = this.core.mcp_credential_upsert(&next_cred);
-                                    this.refresh_config();
-                                    this.refresh_mcp();
-                                    cx.notify();
-                                }
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(dom_title),
+                            )
+                            .child(pill(
+                                if dom.mcp.running {
+                                    "running"
+                                } else {
+                                    "stopped"
+                                },
+                                p,
+                            ))
+                            .when_some(dom.mcp.url.as_ref(), |d, u| {
+                                d.child(
+                                    div()
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(11.))
+                                        .text_color(p.muted)
+                                        .child(u.clone()),
+                                )
                             }),
-                        ),
                     )
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .text_color(p.faint)
-                            .child(i18n::label("mcpSelectAll")),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .when_some(cred_id, |d, cid| {
+                                let clear_id = dom.id.clone();
+                                d.child(
+                                    btn(
+                                        format!("mcp-sum-rotate-{dom_id}"),
+                                        i18n::label("domainMcpRotateToken"),
+                                        BtnVariant::Tiny,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            match this.core.mcp_credential_rotate(&cid) {
+                                                Ok(tok) => {
+                                                    this.settings_ui
+                                                        .domain_mcp_export_cache
+                                                        .remove(&clear_id);
+                                                    copy_text(cx, &tok);
+                                                    this.status_toast = Some(
+                                                        i18n::label("domainMcpTokenRotated")
+                                                            .to_owned(),
+                                                    );
+                                                    this.refresh_config();
+                                                    this.spawn_refresh_domains(cx);
+                                                    this.refresh_mcp();
+                                                }
+                                                Err(err) => {
+                                                    this.status_toast = Some(i18n::message(
+                                                        "domainOpFailed",
+                                                        &[("error", &err.to_string())],
+                                                    ));
+                                                }
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            })
+                            .child(
+                                btn(
+                                    format!("mcp-sum-export-{dom_id}"),
+                                    i18n::label("domainMcpExportConfig"),
+                                    BtnVariant::Tiny,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        let expanding = !is_expanded;
+                                        this.settings_ui.expanded_domain_mcp_config =
+                                            expanding.then(|| export_id.clone());
+                                        if expanding
+                                            && let Some(dto) =
+                                                this.ensure_domain_mcp_export_cached(&export_id)
+                                        {
+                                            copy_text(cx, &dto.config_json);
+                                            this.status_toast = Some(
+                                                i18n::label("domainMcpConfigCopied").to_owned(),
+                                            );
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .when(dom_id != ROOT_DOMAIN_ID, |d| {
+                                d.child(
+                                    btn(
+                                        format!("mcp-sum-open-{dom_id}"),
+                                        i18n::label("mcpOpenDomainsPage"),
+                                        BtnVariant::Tiny,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.select_domain(&open_id, cx);
+                                            this.settings_overlay = Some(
+                                                crate::settings_overlay::SettingsPage::Domains,
+                                            );
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            }),
                     ),
             );
-        for (_, label_key) in GRANT_ACTIONS {
-            header = header.child(
+        if let Some(dto) = export_dto {
+            card = card.child(
                 div()
-                    .w(px(56.))
-                    .flex_none()
-                    .text_size(px(10.5))
-                    .text_color(p.faint)
-                    .child(i18n::label(label_key)),
+                    .p(px(8.))
+                    .rounded(px(5.))
+                    .bg(p.term)
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.))
+                    .text_color(p.term_fg)
+                    .child(dto.config_json),
             );
         }
-        matrix = matrix.child(header);
-        for (dut_id, dut_name) in duts_list {
-            let mut row = div()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .py(px(3.))
-                .border_t_1()
-                .border_color(p.line);
-            let row_all_selected = all_actions_granted(cred, dut_id);
-            let updated_row = cred.clone();
-            let target_row_dut = dut_id.clone();
-            row = row
-                .child(
-                    div()
-                        .w(px(110.))
-                        .flex_none()
-                        .text_size(px(11.5))
-                        .text_color(p.text)
-                        .child(SharedString::from(dut_name.clone())),
-                )
-                .child(
-                    div().w(px(64.)).flex_none().flex().justify_center().child(
-                        grant_check(format!("aa-g-{cred_id}-{dut_id}-all"), row_all_selected, p)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let mut next_cred = updated_row.clone();
-                                toggle_dut_all_grants(&mut next_cred, &target_row_dut);
-                                let _ = this.core.mcp_credential_upsert(&next_cred);
-                                this.refresh_config();
-                                this.refresh_mcp();
-                                cx.notify();
-                            })),
-                    ),
-                );
-            let granted = |action: DutAction| {
-                cred.grants
-                    .iter()
-                    .find(|g| g.dut_id == *dut_id)
-                    .is_some_and(|g| g.actions.contains(&action))
-            };
-            for (action, _) in GRANT_ACTIONS {
-                let updated = cred.clone();
-                let target_dut = dut_id.clone();
-                row = row.child(
-                    div().w(px(56.)).flex_none().flex().justify_center().child(
-                        grant_check(
-                            format!("aa-g-{}-{}-{}", cred_id, dut_id, action.as_str()),
-                            granted(action),
-                            p,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let mut next_cred = updated.clone();
-                            toggle_grant_action(&mut next_cred, &target_dut, action);
-                            let _ = this.core.mcp_credential_upsert(&next_cred);
-                            this.refresh_config();
-                            this.refresh_mcp();
-                            cx.notify();
-                        })),
-                    ),
-                );
-            }
-            matrix = matrix.child(row);
-        }
-        card = card.child(matrix);
+        body = body.child(card);
     }
 
-    card
-}
-
-fn all_actions_granted(cred: &AgentCredential, dut_id: &str) -> bool {
-    cred.grants
-        .iter()
-        .find(|g| g.dut_id == dut_id)
-        .is_some_and(|g| {
-            GRANT_ACTIONS
-                .iter()
-                .all(|(action, _)| g.actions.contains(action))
-        })
-}
-
-fn toggle_dut_all_grants(cred: &mut AgentCredential, dut_id: &str) {
-    if all_actions_granted(cred, dut_id) {
-        cred.grants.retain(|g| g.dut_id != dut_id);
-        return;
-    }
-    let full_actions: Vec<DutAction> = GRANT_ACTIONS.iter().map(|(a, _)| *a).collect();
-    if let Some(grant) = cred.grants.iter_mut().find(|g| g.dut_id == dut_id) {
-        grant.actions = full_actions;
-    } else {
-        cred.grants.push(DutGrant {
-            dut_id: dut_id.to_owned(),
-            actions: full_actions,
-        });
-    }
-}
-
-fn toggle_all_duts_grants(cred: &mut AgentCredential, dut_ids: &[String]) {
-    if dut_ids.is_empty() {
-        return;
-    }
-    let all_selected = dut_ids.iter().all(|id| all_actions_granted(cred, id));
-    if all_selected {
-        cred.grants
-            .retain(|g| !dut_ids.iter().any(|id| id == &g.dut_id));
-        return;
-    }
-    let full_actions: Vec<DutAction> = GRANT_ACTIONS.iter().map(|(a, _)| *a).collect();
-    for dut_id in dut_ids {
-        if let Some(grant) = cred.grants.iter_mut().find(|g| g.dut_id == *dut_id) {
-            grant.actions.clone_from(&full_actions);
-        } else {
-            cred.grants.push(DutGrant {
-                dut_id: dut_id.clone(),
-                actions: full_actions.clone(),
-            });
-        }
-    }
-}
-
-fn toggle_grant_action(cred: &mut AgentCredential, dut_id: &str, action: DutAction) {
-    if let Some(grant) = cred.grants.iter_mut().find(|g| g.dut_id == dut_id) {
-        if let Some(pos) = grant.actions.iter().position(|a| *a == action) {
-            grant.actions.remove(pos);
-        } else {
-            grant.actions.push(action);
-        }
-        if grant.actions.is_empty() {
-            cred.grants.retain(|g| g.dut_id != dut_id);
-        }
-    } else {
-        cred.grants.push(DutGrant {
-            dut_id: dut_id.to_owned(),
-            actions: vec![action],
-        });
-    }
+    let header = panel_head("layers", i18n::label("mcpDomainsSummaryTitle"), p).child(
+        btn(
+            "mcp-open-domains-btn",
+            i18n::label("mcpOpenDomainsPage"),
+            BtnVariant::TinyPrimary,
+            p,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.open_settings_page(crate::settings_overlay::SettingsPage::Domains);
+            this.spawn_refresh_domains(cx);
+            cx.notify();
+        })),
+    );
+    settings_panel_with_header(header, body, p)
 }
 
 fn a2a_panel(
@@ -1698,89 +1258,5 @@ impl Workbench {
         self.form.reset_field(In::AgentAccessTtl);
         self.refresh_mcp();
         self.status_toast = Some(i18n::label("agentAccessSaved").to_owned());
-    }
-
-    pub(crate) fn create_agent_credential(&mut self, cx: &mut Context<Self>) {
-        let name = self
-            .settings_input_value(In::AgentAccessCredName)
-            .trim()
-            .to_owned();
-        let agent_name = if name.is_empty() {
-            format!("Agent {}", self.settings.agent_access.agents.len() + 1)
-        } else {
-            name
-        };
-        let cred = AgentCredential {
-            id: format!("cred-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
-            listener_id: self.settings_ui.agent_credential_listener.clone(),
-            agent_name,
-            token: String::new(),
-            enabled: true,
-            grants: Vec::new(),
-        };
-        match self.core.mcp_credential_upsert(&cred) {
-            Ok(tok) => {
-                if !tok.is_empty() {
-                    copy_text(cx, &tok);
-                }
-                self.form.drafts.remove(&In::AgentAccessCredName);
-                self.form.reset_field(In::AgentAccessCredName);
-                self.refresh_config();
-                self.refresh_mcp();
-                self.status_toast = Some(i18n::label("tokenCopied").to_owned());
-            }
-            Err(err) => {
-                self.status_toast = Some(format!("Credential create failed: {err}"));
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn empty_cred() -> AgentCredential {
-        AgentCredential {
-            id: "cred-test".into(),
-            listener_id: None,
-            agent_name: "Default".into(),
-            token: String::new(),
-            enabled: true,
-            grants: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn toggle_dut_all_grants_fills_partial_then_clears() {
-        let mut cred = empty_cred();
-        toggle_grant_action(&mut cred, "dut-1", DutAction::Read);
-        assert!(!all_actions_granted(&cred, "dut-1"));
-
-        toggle_dut_all_grants(&mut cred, "dut-1");
-        assert!(all_actions_granted(&cred, "dut-1"));
-        assert_eq!(cred.grants[0].actions.len(), GRANT_ACTIONS.len());
-
-        toggle_dut_all_grants(&mut cred, "dut-1");
-        assert!(!all_actions_granted(&cred, "dut-1"));
-        assert_eq!(cred.grants, Vec::new());
-    }
-
-    #[test]
-    fn toggle_all_duts_grants_fills_and_clears_listed_duts_only() {
-        let mut cred = empty_cred();
-        toggle_dut_all_grants(&mut cred, "dut-other");
-        toggle_grant_action(&mut cred, "dut-a", DutAction::Read);
-
-        let listed = vec!["dut-a".to_owned(), "dut-b".to_owned()];
-        toggle_all_duts_grants(&mut cred, &listed);
-        assert!(all_actions_granted(&cred, "dut-a"));
-        assert!(all_actions_granted(&cred, "dut-b"));
-        assert!(all_actions_granted(&cred, "dut-other"));
-
-        toggle_all_duts_grants(&mut cred, &listed);
-        assert!(!all_actions_granted(&cred, "dut-a"));
-        assert!(!all_actions_granted(&cred, "dut-b"));
-        assert!(all_actions_granted(&cred, "dut-other"));
     }
 }

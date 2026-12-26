@@ -14,9 +14,9 @@ use crate::i18n;
 use crate::icons::icon;
 use crate::inputs::{In, MediaField};
 use crate::pages::{
-    render_agent_settings, render_flash_tools, render_mcp_settings, render_relay_boards,
-    render_serial_settings, render_settings, render_tool_downloads, render_usb_debug, setting_row,
-    settings_panel, tool_install_controls,
+    render_agent_settings, render_domains_page, render_flash_tools, render_mcp_settings,
+    render_relay_boards, render_serial_settings, render_settings, render_tool_downloads,
+    render_usb_debug, setting_row, settings_panel, tool_install_controls,
 };
 use crate::remote_ui::{AuthKindChoice, HostFormDraft, auth_badge, shell_badge};
 use crate::settings_search;
@@ -26,6 +26,7 @@ use crate::workbench::Workbench;
 /// Navigation pages inside the Settings overlay sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsPage {
+    Domains,
     Agent,
     Mcp,
     Flash,
@@ -49,6 +50,7 @@ pub fn render_settings_overlay(
 ) -> impl IntoElement {
     let query = w.settings_search.trim().to_owned();
     let nav_items: &[(&'static str, SettingsPage)] = &[
+        ("nav-domains", SettingsPage::Domains),
         ("nav-agent", SettingsPage::Agent),
         ("nav-mcp", SettingsPage::Mcp),
         ("nav-flash", SettingsPage::Flash),
@@ -206,6 +208,7 @@ pub fn render_settings_overlay(
 
     let target_info = w.core.target();
     let content = match page {
+        SettingsPage::Domains => render_domains_page(w, p, window, cx).into_any_element(),
         SettingsPage::Agent => render_agent_settings(w, p, window, cx).into_any_element(),
         SettingsPage::Mcp => render_mcp_settings(w, p, window, cx).into_any_element(),
         SettingsPage::Flash => render_flash_tools(w, p, cx).into_any_element(),

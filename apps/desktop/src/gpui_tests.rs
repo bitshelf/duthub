@@ -36,6 +36,7 @@ fn sample_dut(id: &str, name: &str) -> DutConfig {
     DutConfig {
         id: id.to_owned(),
         name: name.to_owned(),
+        domain_id: None,
         serial: SerialConfig {
             host: "local".to_owned(),
             port: "DEMO".to_owned(),
@@ -762,7 +763,7 @@ fn connection_mcp_panel_hides_port_endpoint_and_token_rows_and_regenerates_port(
             .push(duthub_core::agent_access::AgentListener {
                 id: "listener-dut-a".to_owned(),
                 port: 8799,
-                dut_id: Some("dut-a".to_owned()),
+                scope: duthub_core::agent_access::EndpointScope::dut("dut-a"),
             });
         wb.conn.dut_mcp_export_cache.insert(
             "dut-a".to_owned(),
@@ -1858,5 +1859,231 @@ fn side_shell_drag_selection_auto_scrolls_and_copies_across_screens(cx: &mut Tes
             })
             .expect("extracted multi-screen shell text");
         assert!(text.lines().count() > 15);
+    });
+}
+
+fn sample_domain_dto(
+    id: &str,
+    name: &str,
+    parent_id: Option<&str>,
+    path: &str,
+    is_root: bool,
+    is_isolated: bool,
+) -> duthub_proto::dto::DomainDetailDto {
+    duthub_proto::dto::DomainDetailDto {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        parent_id: parent_id.map(str::to_owned),
+        path: path.to_owned(),
+        depth: usize::from(parent_id.is_some()),
+        description: String::new(),
+        is_root,
+        is_isolated,
+        allowed_actions: None,
+        effective_actions: if is_isolated {
+            Vec::new()
+        } else {
+            vec!["read".to_owned(), "flash".to_owned()]
+        },
+        direct_dut_ids: Vec::new(),
+        effective_dut_ids: Vec::new(),
+        child_domain_ids: Vec::new(),
+        mcp: duthub_proto::dto::DomainMcpStatusDto {
+            enabled: !is_isolated,
+            loopback_only: true,
+            port: if is_root { 8797 } else { 8810 },
+            credential_id: None,
+            listener_id: None,
+            running: false,
+            url: (!is_isolated).then(|| format!("http://127.0.0.1:8810/{id}/mcp")),
+            error: None,
+        },
+    }
+}
+
+#[gpui_kit::test]
+fn workspace_menu_exposes_domains_entry_and_opens_domains_page(cx: &mut TestAppContext) {
+    let harness = open_test_workbench(cx);
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("tb-menu", cx);
+        window.render_frame(cx);
+        let menu_item = window.find("menu-domains");
+        assert!(menu_item.visible());
+        window.click("menu-domains", cx);
+        window.render_frame(cx);
+    })
+    .expect("click menu-domains");
+
+    harness.workbench.read_with(cx, |wb, _| {
+        assert_eq!(wb.settings_overlay, Some(SettingsPage::Domains));
+    });
+}
+
+#[gpui_kit::test]
+fn connection_mcp_panel_shows_domain_join_when_toggle_on_and_off(cx: &mut TestAppContext) {
+    let harness = open_test_workbench(cx);
+
+    harness.workbench.update(cx, |wb, cx| {
+        let mut dut = sample_dut("dut-a", "Board Alpha");
+        dut.domain_id = Some(duthub_core::domain::ISOLATED_DOMAIN_ID.to_owned());
+        wb.duts = vec![dut];
+        wb.duts_file.disabled_mcp_duts.insert("dut-a".to_owned());
+        wb.selected_dut_id = Some("dut-a".to_owned());
+        wb.settings_ui.domains_loaded = true;
+        wb.settings_ui.domains_cache = vec![
+            sample_domain_dto("root", "Global Domain", None, "/", true, false),
+            sample_domain_dto("isolated", "Isolated", None, "/isolated", false, true),
+        ];
+        wb.conn
+            .collapsed_panels
+            .entry("dut-a".to_owned())
+            .or_default()
+            .insert("serialBinding");
+        wb.toggle_connection_dock(cx);
+        cx.notify();
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // Domain join controls stay visible even when single-DUT dedicated MCP toggle is OFF.
+        assert!(window.find("dut-domain-select-btn").visible());
+        assert!(window.find("dut-domain-quick-create").visible());
+        assert!(window.find("dut-domain-manage").visible());
+        assert!(window.find("dut-domain-isolated-hint").visible());
+        assert!(window.try_find("dut-agent-isolated-hint").is_some());
+        assert!(window.try_find("toggle-agent-session-details").is_none());
+        assert!(window.try_find("dut-mcp-loopback-toggle").is_none());
+
+        // Quick-create expands inline input + confirm/cancel buttons.
+        window.click("dut-domain-quick-create", cx);
+        window.render_frame(cx);
+        assert!(window.find("dut-quick-domain-name").visible());
+        assert!(window.find("dut-domain-quick-confirm").visible());
+        assert!(window.find("dut-domain-quick-cancel").visible());
+    })
+    .expect("verify mcp_panel when toggle OFF");
+
+    // Re-enable dedicated MCP toggle and dynamically add a new custom domain.
+    harness.workbench.update(cx, |wb, cx| {
+        wb.duts_file.disabled_mcp_duts.clear();
+        wb.settings_ui.domains_cache.push(sample_domain_dto(
+            "dom-lab-a",
+            "Lab A",
+            Some("root"),
+            "/Lab A",
+            false,
+            false,
+        ));
+        if let Some(d) = wb.duts.first_mut() {
+            d.domain_id = Some("dom-lab-a".to_owned());
+        }
+        wb.conn.editing_dut = None;
+        wb.conn.quick_domain_creating = false;
+        cx.notify();
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("dut-domain-select-btn").visible());
+        assert!(window.try_find("dut-domain-isolated-hint").is_none());
+        assert!(window.find("dut-mcp-loopback-toggle").visible());
+        window.click("dut-domain-select-btn", cx);
+        window.render_frame(cx);
+        assert!(window.find("dut-domain-select-opt-0").visible());
+        assert!(window.find("dut-domain-select-opt-1").visible());
+        assert!(window.find("dut-domain-select-opt-2").visible());
+    })
+    .expect("verify mcp_panel when toggle ON with dynamic domain");
+}
+
+#[gpui_kit::test]
+fn select_domain_resets_drafts_and_clears_images_for_isolated(cx: &mut TestAppContext) {
+    let harness = open_test_workbench(cx);
+    harness.workbench.update(cx, |wb, cx| {
+        let mut custom =
+            sample_domain_dto("dom-1", "Lab One", Some("root"), "/Lab One", false, false);
+        custom.allowed_actions = Some(vec!["read".to_owned()]);
+        wb.settings_ui.domains_cache = vec![
+            sample_domain_dto("root", "Global Domain", None, "/", true, false),
+            custom,
+            sample_domain_dto("isolated", "Isolated", None, "/isolated", false, true),
+        ];
+        wb.form
+            .drafts
+            .insert(crate::inputs::In::DomainName, "stale-name".to_owned());
+        wb.form.drafts.insert(
+            crate::inputs::In::DomainDescription,
+            "stale-desc".to_owned(),
+        );
+        wb.form
+            .drafts
+            .insert(crate::inputs::In::DomainMcpPort, "9999".to_owned());
+
+        wb.select_domain("dom-1", cx);
+        assert_eq!(wb.settings_ui.selected_domain_id.as_deref(), Some("dom-1"));
+        assert_eq!(wb.settings_ui.domain_draft_parent.as_deref(), Some("root"));
+        assert_eq!(
+            wb.settings_ui.domain_draft_actions,
+            Some(vec!["read".to_owned()])
+        );
+        assert!(!wb.form.drafts.contains_key(&crate::inputs::In::DomainName));
+        assert!(
+            !wb.form
+                .drafts
+                .contains_key(&crate::inputs::In::DomainDescription)
+        );
+        assert!(
+            !wb.form
+                .drafts
+                .contains_key(&crate::inputs::In::DomainMcpPort)
+        );
+
+        wb.settings_ui
+            .domain_images_cache
+            .push(duthub_proto::dto::DomainImageDto {
+                id: "domain:dom-1/image/fw.img".to_owned(),
+                filename: "fw.img".to_owned(),
+                domain_id: "dom-1".to_owned(),
+                domain_name: "Lab One".to_owned(),
+                bytes: 128,
+                sha256: None,
+                mtime_unix_ms: None,
+                inherited: false,
+            });
+        wb.settings_ui.domain_images_for = Some("dom-1".to_owned());
+        wb.select_domain(duthub_core::domain::ISOLATED_DOMAIN_ID, cx);
+        assert_eq!(
+            wb.settings_ui.domain_images_cache,
+            [] as [duthub_proto::dto::DomainImageDto; 0]
+        );
+        assert!(wb.settings_ui.domain_images_for.is_none());
+        assert!(wb.settings_ui.domain_images_loading.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn target_switch_resets_domain_caches_and_quick_create_state(cx: &mut TestAppContext) {
+    let harness = open_test_workbench(cx);
+    harness.workbench.update(cx, |wb, _| {
+        wb.settings_ui.domains_loaded = true;
+        wb.settings_ui.domains_loading = true;
+        let prev_gen = wb.settings_ui.domains_refresh_gen;
+        wb.settings_ui
+            .domains_cache
+            .push(sample_domain_dto("root", "Global", None, "/", true, false));
+        wb.conn.quick_domain_creating = true;
+
+        wb.settings_ui.reset_for_target_switch();
+        wb.conn.reset_for_target_switch();
+
+        assert!(!wb.settings_ui.domains_loaded);
+        assert!(!wb.settings_ui.domains_loading);
+        assert_eq!(
+            wb.settings_ui.domains_cache,
+            [] as [duthub_proto::dto::DomainDetailDto; 0]
+        );
+        assert_eq!(wb.settings_ui.domains_refresh_gen, prev_gen.wrapping_add(1));
+        assert!(!wb.conn.quick_domain_creating);
     });
 }

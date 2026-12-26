@@ -99,6 +99,7 @@ fn com8_reset_boot_live() {
     control.register_dut(duthub_core::model::DutConfig {
         id: "dut-live-com25".into(),
         name: "COM25 Relay Board".into(),
+        domain_id: None,
         serial: duthub_core::model::SerialConfig {
             host: "local".into(),
             port: RELAY_PORT.into(),

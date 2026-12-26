@@ -271,6 +271,8 @@ impl ConfigStore {
         base_revision: Option<u64>,
     ) -> Result<(ConfigRevisions, Vec<ResourceConflict>), ConfigError> {
         duts.migrate_usb_relays();
+        duthub_core::domain::validate_domains(&duts)
+            .map_err(|err| ConfigError::Invalid(err.to_string()))?;
         let mut guard = write_unpoisoned(&self.inner);
         if let Some(expected) = base_revision
             && guard.revisions.duts != expected
@@ -314,6 +316,8 @@ impl ConfigStore {
         } else {
             next.duts.push(dut);
         }
+        duthub_core::domain::validate_domains(&next)
+            .map_err(|err| ConfigError::Invalid(err.to_string()))?;
         let conflicts = validate_node_resources(&next);
         save_duts_atomic(&self.config_dir, &next).map_err(|e| ConfigError::Io(e.to_string()))?;
         guard.duts = next;
@@ -415,6 +419,36 @@ impl ConfigStore {
         Ok(guard.revisions)
     }
 
+    /// Optimistic-concurrency mutation hook for domain and topology operations.
+    pub fn update_duts_with_revision<F>(
+        &self,
+        base_revision: Option<u64>,
+        mutate: F,
+    ) -> Result<ConfigRevisions, ConfigError>
+    where
+        F: FnOnce(&mut DutsFile) -> Result<(), ConfigError>,
+    {
+        let mut guard = write_unpoisoned(&self.inner);
+        if let Some(expected) = base_revision
+            && guard.revisions.duts != expected
+        {
+            return Err(ConfigError::Conflict {
+                kind: ConfigKind::Duts,
+                expected,
+                actual: guard.revisions.duts,
+            });
+        }
+        let mut next = guard.duts.clone();
+        mutate(&mut next)?;
+        duthub_core::domain::validate_domains(&next)
+            .map_err(|err| ConfigError::Invalid(err.to_string()))?;
+        save_duts_atomic(&self.config_dir, &next).map_err(|e| ConfigError::Io(e.to_string()))?;
+        guard.duts = next;
+        guard.revisions.duts += 1;
+        guard.revisions.overall += 1;
+        Ok(guard.revisions)
+    }
+
     /// Commit `agents.json` after verifying `base_revision`.
     pub fn commit_agents(
         &self,
@@ -444,6 +478,14 @@ impl ConfigStore {
         bindings: AgentBindingsFile,
         base_revision: Option<u64>,
     ) -> Result<ConfigRevisions, ConfigError> {
+        let isolated = duthub_core::domain::ISOLATED_DOMAIN_ID;
+        if bindings.bindings.keys().any(|k| k.trim() == isolated)
+            || bindings.is_domain_enabled(isolated)
+        {
+            return Err(ConfigError::Invalid(
+                "built-in isolated domain does not support hosted Agent bindings".to_owned(),
+            ));
+        }
         let mut guard = write_unpoisoned(&self.inner);
         if let Some(expected) = base_revision
             && guard.revisions.bindings != expected
@@ -462,11 +504,11 @@ impl ConfigStore {
         Ok(guard.revisions)
     }
 
-    /// Remove any per-DUT agent binding entry (best-effort cleanup on DUT deletion).
-    pub fn remove_dut_binding(&self, dut_id: &str) -> Result<(), ConfigError> {
+    /// Remove any per-domain agent binding entry (best-effort cleanup on domain deletion).
+    pub fn remove_domain_binding(&self, domain_id: &str) -> Result<(), ConfigError> {
         let mut guard = write_unpoisoned(&self.inner);
         let mut next = guard.bindings.clone();
-        if !next.remove_dut(dut_id) {
+        if !next.remove_domain(domain_id) {
             return Ok(());
         }
         save_agent_bindings_atomic(&self.work_dir, &next)

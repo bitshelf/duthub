@@ -601,27 +601,39 @@ impl McpState for RuntimeMcpState {
     }
 
     fn list_duts(&self) -> Vec<DutSummary> {
+        let topology = self.domain_topology();
         let guard = lock_unpoisoned(&self.snapshot);
         guard
             .duts
             .iter()
-            .map(|d| DutSummary {
-                dut_id: d.dut_id.clone(),
-                name: d.name.clone(),
-                source: d.source.clone(),
-                port: d.serial.port.clone(),
-                baud: d.serial.baud,
+            .map(|d| {
+                let domain_id = topology.dut_domain(&d.dut_id).to_owned();
+                let domain_path = topology.domain_path_display(&domain_id);
+                DutSummary {
+                    dut_id: d.dut_id.clone(),
+                    name: d.name.clone(),
+                    source: d.source.clone(),
+                    port: d.serial.port.clone(),
+                    baud: d.serial.baud,
+                    domain_id,
+                    domain_path,
+                }
             })
             .collect()
     }
 
     fn dut_info(&self, dut_id: &str) -> Option<DutInfo> {
+        let topology = self.domain_topology();
         let guard = lock_unpoisoned(&self.snapshot);
         let d = guard.duts.iter().find(|d| d.dut_id == dut_id)?;
+        let domain_id = topology.dut_domain(&d.dut_id).to_owned();
+        let domain_path = topology.domain_path_display(&domain_id);
         Some(DutInfo {
             dut_id: d.dut_id.clone(),
             name: d.name.clone(),
             source: d.source.clone(),
+            domain_id,
+            domain_path,
             serial: d.serial.clone(),
             adb_serial: d.adb_serial.clone(),
             relay: d.relay.clone(),
@@ -629,6 +641,36 @@ impl McpState for RuntimeMcpState {
             mcp_label: d.mcp_label.clone(),
             session_lines: d.lines.last().map(|l| l.seq),
         })
+    }
+
+    fn list_domains(&self) -> Vec<duthub_mcp::state::DomainSummaryDto> {
+        let topology = self.domain_topology();
+        topology
+            .all_domain_ids()
+            .iter()
+            .map(|id| duthub_mcp::state::DomainSummaryDto {
+                domain_id: id.clone(),
+                name: topology.domain_display_name(id).to_owned(),
+                parent_id: topology.parent_of(id).map(str::to_owned),
+                path: topology.domain_path_display(id),
+                description: topology
+                    .domain(id)
+                    .map_or_default(|d| d.description.clone()),
+                direct_dut_ids: topology.direct_dut_ids(id).iter().cloned().collect(),
+                effective_dut_ids: topology.effective_dut_ids(id).iter().cloned().collect(),
+                child_domain_ids: topology.child_domain_ids(id).to_vec(),
+                effective_actions: topology
+                    .effective_actions(id)
+                    .iter()
+                    .map(|a| a.as_str().to_owned())
+                    .collect(),
+            })
+            .collect()
+    }
+
+    fn domain_topology(&self) -> duthub_core::domain::DomainTopology {
+        let duts = self.config.duts();
+        duthub_core::domain::DomainTopology::from_duts(&duts)
     }
 
     fn serial_read(&self, dut_id: &str, since_seq: u64, limit: usize) -> Option<LogReadResult> {
@@ -1323,9 +1365,16 @@ impl McpState for RuntimeMcpState {
         let dut = self
             .dut_info(dut_id)
             .ok_or_else(|| "DUT not found".to_string())?;
-        let verified_image =
-            duthub_core::dut_artifacts::resolve_owned_file(&root, &dut.dut_id, &dut.name, file_id)
-                .map_err(|err| format!("file fence rejected firmware image: {err}"))?;
+        let topology = self.domain_topology();
+        let resolved = duthub_core::domain_artifacts::resolve_dut_or_inherited_image(
+            &root,
+            &dut.dut_id,
+            &dut.name,
+            &topology,
+            file_id,
+        )
+        .map_err(|err| format!("file fence rejected firmware image: {err}"))?;
+        let verified_image = resolved.path;
         let preset = self.resolve_flash_preset(Some(dut_id), preset_id)?;
         let mark_suffix = target_id
             .map(str::trim)
@@ -1335,6 +1384,7 @@ impl McpState for RuntimeMcpState {
             .device
             .log_mark(dut_id, &format!("flash start {file_id}{mark_suffix}"));
         let dut_dir = root.join(&dut.name);
+        let domains_dir = root.join(duthub_core::domain_artifacts::DOMAINS_DIR);
         match duthub_flash::FlashTester::real().upgrade_firmware_preset(
             &preset,
             &verified_image,
@@ -1351,8 +1401,8 @@ impl McpState for RuntimeMcpState {
                     .log_mark(dut_id, &format!("flash {status} {file_id}{mark_suffix}"));
                 Ok(ProcessResultDto {
                     exit_code: out.exit_code,
-                    stdout: redact_host_dir(&out.stdout, &dut_dir),
-                    stderr: redact_host_dir(&out.stderr, &dut_dir),
+                    stdout: redact_host_dir(&redact_host_dir(&out.stdout, &dut_dir), &domains_dir),
+                    stderr: redact_host_dir(&redact_host_dir(&out.stderr, &dut_dir), &domains_dir),
                     elapsed_ms: out.elapsed_ms,
                 })
             }
@@ -1626,13 +1676,11 @@ pub struct McpRuntimeHandles {
     snapshot_writer: Option<SnapshotWriter>,
     pub main: Option<ListenerHandle>,
     main_bind: Option<(u16, bool)>,
-    pub extras: Vec<ListenerHandle>,
-    extra_binds: Vec<(String, u16, bool)>,
+    domain_dedicated: HashMap<String, (String, ListenerHandle)>,
+    domain_dedicated_binds: HashMap<String, (String, u16, bool)>,
     dedicated: HashMap<String, (String, ListenerHandle)>,
     dedicated_binds: HashMap<String, (String, u16, bool)>,
     /// Capture binding or startup failures as port and reason pairs.
-    /// The Agent access and connection management pages show active endpoints and
-    /// why a configured port did not start.
     pub failures: Vec<(u16, String)>,
 }
 
@@ -1640,7 +1688,7 @@ impl std::fmt::Debug for McpRuntimeHandles {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("McpRuntimeHandles")
             .field("has_main", &self.main.is_some())
-            .field("extras", &self.extras.len())
+            .field("domain_dedicated", &self.domain_dedicated.len())
             .field("dedicated", &self.dedicated.len())
             .field("failures", &self.failures)
             .finish_non_exhaustive()
@@ -1648,7 +1696,7 @@ impl std::fmt::Debug for McpRuntimeHandles {
 }
 
 impl McpRuntimeHandles {
-    /// Stop all HTTP listeners, waiting up to 500 ms for each. A timed-out listener releases its port when its thread exits.
+    /// Stop all HTTP listeners, waiting up to 500 ms for each.
     pub fn shutdown(&mut self) {
         if let Some(writer) = self.snapshot_writer.take() {
             writer.shutdown();
@@ -1658,14 +1706,100 @@ impl McpRuntimeHandles {
             let _ = handle.shutdown_and_join_with_timeout(timeout);
         }
         self.main_bind = None;
+        for (_, (_, handle)) in self.domain_dedicated.drain() {
+            let _ = handle.shutdown_and_join_with_timeout(timeout);
+        }
+        self.domain_dedicated_binds.clear();
         for (_, (_, handle)) in self.dedicated.drain() {
             let _ = handle.shutdown_and_join_with_timeout(timeout);
         }
         self.dedicated_binds.clear();
-        for handle in self.extras.drain(..) {
-            let _ = handle.shutdown_and_join_with_timeout(timeout);
+    }
+
+    pub fn sync_domain_dedicated<'a>(
+        &mut self,
+        desired: impl Iterator<Item = &'a duthub_core::agent_access::AgentListener>,
+        state: &Arc<dyn McpState>,
+        notifier: Option<&Arc<dyn UserNotifier>>,
+        access: Option<&Arc<AccessContext>>,
+        loopback_only: &std::collections::BTreeSet<String>,
+        lan_enabled: bool,
+    ) {
+        let auth_enabled = access.is_some_and(|ctx| ctx.auth.settings().enabled);
+        let desired: HashMap<_, _> = desired
+            .filter(|_| auth_enabled)
+            .filter_map(|listener| {
+                let dom_id = listener.scope.as_domain_id()?;
+                if dom_id == duthub_core::domain::ROOT_DOMAIN_ID {
+                    return None;
+                }
+                Some((listener.id.as_str(), (dom_id, listener.port)))
+            })
+            .map(|(id, (dom, port))| (id, (dom, port, lan_enabled && !loopback_only.contains(dom))))
+            .collect();
+        let stopped: Vec<_> = self
+            .domain_dedicated
+            .keys()
+            .filter(|id| {
+                desired.get(id.as_str()).is_none_or(|(dom, port, lan)| {
+                    let meta = self.domain_dedicated_binds.get(id.as_str());
+                    let dom_changed = self.domain_dedicated[*id].0 != *dom;
+                    let bind_changed = meta.is_some_and(|(_, old_port, old_lan)| {
+                        (*port != 0 && *old_port != *port) || *old_lan != *lan
+                    });
+                    dom_changed || bind_changed
+                })
+            })
+            .cloned()
+            .collect();
+        for id in stopped {
+            if let Some((_, old_port, _)) = self.domain_dedicated_binds.remove(&id) {
+                self.failures.retain(|(failed, _)| *failed != old_port);
+            }
+            if let Some((_, handle)) = self.domain_dedicated.remove(&id) {
+                let _ = handle.shutdown_and_join_with_timeout(Duration::from_millis(500));
+            }
         }
-        self.extra_binds.clear();
+        let Some(access) = access else {
+            return;
+        };
+        if !auth_enabled {
+            return;
+        }
+        for (id, (dom, port, lan)) in desired {
+            if self.domain_dedicated.contains_key(id) {
+                continue;
+            }
+            let ip = if lan {
+                Ipv4Addr::UNSPECIFIED
+            } else {
+                Ipv4Addr::LOCALHOST
+            };
+            self.failures.retain(|(failed, _)| *failed != port);
+            let result = std::net::TcpListener::bind((ip, port))
+                .map_err(|e| e.to_string())
+                .and_then(|listener| {
+                    let bound_port = listener.local_addr().map_or(port, |a| a.port());
+                    duthub_mcp::transport::spawn_http_listener_on(
+                        listener,
+                        state.clone(),
+                        Some(access.clone()),
+                        Some(Arc::from(id)),
+                        duthub_core::agent_access::EndpointScope::domain(dom),
+                        notifier.cloned(),
+                    )
+                    .map(|handle| (bound_port, handle))
+                });
+            match result {
+                Ok((bound_port, handle)) => {
+                    self.domain_dedicated
+                        .insert(id.to_owned(), (dom.to_owned(), handle));
+                    self.domain_dedicated_binds
+                        .insert(id.to_owned(), (dom.to_owned(), bound_port, lan));
+                }
+                Err(error) => self.failures.push((port, error)),
+            }
+        }
     }
 
     pub fn sync_dedicated<'a>(
@@ -1677,16 +1811,13 @@ impl McpRuntimeHandles {
         loopback_only: &std::collections::BTreeSet<String>,
         lan_enabled: bool,
     ) {
-        // Dedicated endpoints hold a token with every action for their DUT, so
-        // they follow the global auth switch: while authentication is off
-        // nothing is desired here and every running endpoint is stopped.
         let auth_enabled = access.is_some_and(|ctx| ctx.auth.settings().enabled);
         let desired: HashMap<_, _> = desired
             .filter(|_| auth_enabled)
             .filter_map(|listener| {
                 Some((
                     listener.id.as_str(),
-                    (listener.dut_id.as_deref()?, listener.port),
+                    (listener.scope.as_dut_id()?, listener.port),
                 ))
             })
             .map(|(id, (dut, port))| (id, (dut, port, lan_enabled && !loopback_only.contains(dut))))
@@ -1712,8 +1843,6 @@ impl McpRuntimeHandles {
                 let _ = handle.shutdown_and_join_with_timeout(Duration::from_millis(500));
             }
         }
-        // The access context carries the lease/audit authority and the grants
-        // the token holds, so no dedicated endpoint can serve without it.
         let Some(access) = access else {
             return;
         };
@@ -1740,7 +1869,7 @@ impl McpRuntimeHandles {
                         state.clone(),
                         Some(access.clone()),
                         Some(Arc::from(id)),
-                        Some(Arc::from(dut)),
+                        duthub_core::agent_access::EndpointScope::dut(dut),
                         notifier.cloned(),
                     )
                     .map(|handle| (bound_port, handle))
@@ -1757,11 +1886,10 @@ impl McpRuntimeHandles {
         }
     }
 
-    /// Reconcile the main, extra, and per-DUT dedicated MCP HTTP listeners live
-    /// when settings (`enabled`, `lanAccess`, `httpPort`, `listeners`) change.
+    /// Reconcile main (`root` domain), custom domain, and per-DUT dedicated MCP listeners.
     #[expect(
         clippy::too_many_arguments,
-        reason = "The daemon passes listener state and per-DUT bind policy together"
+        reason = "The daemon passes listener state and bind policy together"
     )]
     pub fn reconcile(
         &mut self,
@@ -1772,6 +1900,7 @@ impl McpRuntimeHandles {
         lan_requested: bool,
         listeners: &[duthub_core::agent_access::AgentListener],
         loopback_only_duts: &std::collections::BTreeSet<String>,
+        loopback_only_domains: &std::collections::BTreeSet<String>,
     ) {
         let auth_enabled = access.is_some_and(|ctx| ctx.auth.settings().enabled);
         let lan_access = lan_requested && auth_enabled;
@@ -1785,7 +1914,7 @@ impl McpRuntimeHandles {
         };
         let timeout = Duration::from_millis(500);
 
-        // 1. Reconcile main listener.
+        // 1. Reconcile main listener (built-in root global domain).
         let main_matches = self.main.is_some() && self.main_bind == Some((port, lan_access));
         if !main_matches {
             if let Some(old_port) = self.main_bind.map(|(p, _)| p) {
@@ -1805,7 +1934,7 @@ impl McpRuntimeHandles {
                         state.clone(),
                         access.cloned(),
                         None,
-                        None,
+                        duthub_core::agent_access::EndpointScope::root_domain(),
                         notifier.cloned(),
                     ) {
                         Ok(handle) => {
@@ -1825,59 +1954,21 @@ impl McpRuntimeHandles {
             }
         }
 
-        // 2. Reconcile non-DUT extra listeners.
-        let desired_extras: Vec<(String, u16, bool)> = listeners
-            .iter()
-            .filter(|l| l.dut_id.is_none())
-            .map(|l| (l.id.clone(), l.port, lan_access))
-            .collect();
-        if self.extra_binds != desired_extras {
-            for (_, p, _) in self.extra_binds.drain(..) {
-                self.failures.retain(|(failed, _)| *failed != p);
-            }
-            for handle in self.extras.drain(..) {
-                let _ = handle.shutdown_and_join_with_timeout(timeout);
-            }
-            for l in listeners.iter().filter(|l| l.dut_id.is_none()) {
-                self.failures.retain(|(p, _)| *p != l.port);
-                let bind_addr = SocketAddr::from((bind_ip, l.port));
-                match std::net::TcpListener::bind(bind_addr) {
-                    Ok(listener) => {
-                        let bound_port = listener.local_addr().map_or(l.port, |a| a.port());
-                        match duthub_mcp::transport::spawn_http_listener_on(
-                            listener,
-                            state.clone(),
-                            access.cloned(),
-                            Some(Arc::from(l.id.as_str())),
-                            None,
-                            notifier.cloned(),
-                        ) {
-                            Ok(handle) => {
-                                self.extras.push(handle);
-                                self.extra_binds
-                                    .push((l.id.clone(), bound_port, lan_access));
-                            }
-                            Err(error) => {
-                                self.failures.push((
-                                    l.port,
-                                    format!("failed to start HTTP listener: {error}"),
-                                ));
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        self.failures
-                            .push((l.port, format!("failed to bind {bind_addr}: {error}")));
-                    }
-                }
-            }
-        }
+        // 2. Reconcile custom domain listeners.
+        self.sync_domain_dedicated(
+            listeners
+                .iter()
+                .filter(|l| l.scope.as_domain_id().is_some()),
+            state,
+            notifier,
+            access,
+            loopback_only_domains,
+            lan_requested,
+        );
 
-        // 3. Reconcile per-DUT dedicated listeners. DUT endpoints follow the
-        // LAN master switch and only bind loopback when their own switch (or
-        // the master switch) disables it.
+        // 3. Reconcile per-DUT dedicated listeners.
         self.sync_dedicated(
-            listeners.iter().filter(|l| l.dut_id.is_some()),
+            listeners.iter().filter(|l| l.scope.as_dut_id().is_some()),
             state,
             notifier,
             access,
@@ -1886,15 +1977,31 @@ impl McpRuntimeHandles {
         );
     }
 
-    /// Return whether a configured listener (`id` or `port`) is actively bound.
+    /// Return whether a configured listener is actively bound.
     #[must_use]
-    pub fn listener_running(&self, id: &str, dut_id: Option<&str>) -> bool {
-        if dut_id.is_some() {
-            return self.dedicated.contains_key(id);
+    pub fn listener_running(
+        &self,
+        id: &str,
+        scope: &duthub_core::agent_access::EndpointScope,
+    ) -> bool {
+        match scope {
+            duthub_core::agent_access::EndpointScope::Dut { .. } => self.dedicated.contains_key(id),
+            duthub_core::agent_access::EndpointScope::Domain { domain_id } => {
+                if domain_id == duthub_core::domain::ROOT_DOMAIN_ID {
+                    self.main.is_some()
+                } else {
+                    self.domain_dedicated.contains_key(id)
+                }
+            }
         }
-        self.extra_binds
-            .iter()
-            .any(|(extra_id, _, _)| extra_id == id)
+    }
+
+    /// Return the actual bound port for an active domain-dedicated listener (resolves ephemeral `0`).
+    #[must_use]
+    pub fn bound_port_for_domain_listener(&self, id: &str) -> Option<u16> {
+        self.domain_dedicated_binds
+            .get(id)
+            .map(|(_, port, _)| *port)
     }
 
     /// Return a port's startup failure for display, if present.
@@ -1979,6 +2086,7 @@ pub fn spawn_mcp_runtime(
     lan_requested: bool,
     listeners: &[duthub_core::agent_access::AgentListener],
     loopback_only_duts: &std::collections::BTreeSet<String>,
+    loopback_only_domains: &std::collections::BTreeSet<String>,
     snapshot: Arc<Mutex<duthub_mcp::snapshot::StateSnapshot>>,
     data_dir: &std::path::Path,
     main_bound_endpoint: &OnceLock<SocketAddr>,
@@ -1992,6 +2100,7 @@ pub fn spawn_mcp_runtime(
         lan_requested,
         listeners,
         loopback_only_duts,
+        loopback_only_domains,
     );
     if let Some(handle) = handles.main.as_ref() {
         let _ = main_bound_endpoint.set(handle.endpoint);
@@ -2028,7 +2137,7 @@ mod tests {
         let mut handles = super::McpRuntimeHandles::default();
         let mut listeners = ["a", "b"].map(|id| AgentListener {
             id: id.into(),
-            dut_id: Some(id.into()),
+            scope: duthub_core::agent_access::EndpointScope::dut(id),
             port: 0,
         });
         let loopback: std::collections::BTreeSet<String> =
@@ -2079,7 +2188,7 @@ mod tests {
         use std::sync::Arc;
         let listener = AgentListener {
             id: "dut-a".into(),
-            dut_id: Some("dut-a".into()),
+            scope: duthub_core::agent_access::EndpointScope::dut("dut-a"),
             port: 0,
         };
         let settings = |enabled: bool| {
@@ -2158,7 +2267,7 @@ mod tests {
         let mut handles = super::McpRuntimeHandles::default();
         let listeners = ["lan", "local"].map(|id| AgentListener {
             id: id.into(),
-            dut_id: Some(id.into()),
+            scope: duthub_core::agent_access::EndpointScope::dut(id),
             port: 0,
         });
         let loopback = std::collections::BTreeSet::from(["local".to_owned()]);

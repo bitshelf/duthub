@@ -1011,6 +1011,7 @@ mod tests {
         duthub_core::model::DutConfig {
             id: id.into(),
             name: id.into(),
+            domain_id: None,
             serial: duthub_core::model::SerialConfig {
                 host: "local".into(),
                 port: "DEMO".into(),

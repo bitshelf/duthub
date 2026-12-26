@@ -537,7 +537,7 @@ where
     })
 }
 
-/// Per-DUT selection of an Agent ID.
+/// Per-domain selection of an Agent ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentBindingsFile {
@@ -559,65 +559,66 @@ impl Default for AgentBindingsFile {
 }
 
 impl AgentBindingsFile {
-    /// Return this DUT's Agent ID or the default goose entry.
+    /// Return this domain's Agent ID or the default goose entry.
     #[must_use]
-    pub fn agent_id_for(&self, dut_id: &str) -> String {
+    pub fn agent_id_for_domain(&self, domain_id: &str) -> String {
         self.bindings
-            .get(dut_id.trim())
+            .get(domain_id.trim())
             .map(|id| id.trim())
             .filter(|id| !id.is_empty())
             .unwrap_or(DEFAULT_AGENT_ID)
             .to_owned()
     }
 
-    pub fn set_agent_id(&mut self, dut_id: &str, agent_id: &str) {
-        let dut_id = dut_id.trim();
-        if dut_id.is_empty() {
+    pub fn set_domain_agent_id(&mut self, domain_id: &str, agent_id: &str) {
+        let domain_id = domain_id.trim();
+        if domain_id.is_empty() {
             return;
         }
         let agent_id = agent_id.trim();
         if agent_id.is_empty() || agent_id == DEFAULT_AGENT_ID {
-            self.bindings.remove(dut_id);
+            self.bindings.remove(domain_id);
         } else {
-            self.bindings.insert(dut_id.to_owned(), agent_id.to_owned());
+            self.bindings
+                .insert(domain_id.to_owned(), agent_id.to_owned());
         }
     }
 
     #[must_use]
-    pub fn is_enabled(&self, dut_id: &str) -> bool {
-        let dut_id = dut_id.trim();
-        self.enabled.get(dut_id).copied().unwrap_or(false)
+    pub fn is_domain_enabled(&self, domain_id: &str) -> bool {
+        let domain_id = domain_id.trim();
+        self.enabled.get(domain_id).copied().unwrap_or(false)
     }
 
-    pub fn set_enabled(&mut self, dut_id: &str, enabled: bool) {
-        let dut_id = dut_id.trim();
-        if !dut_id.is_empty() {
+    pub fn set_domain_enabled(&mut self, domain_id: &str, enabled: bool) {
+        let domain_id = domain_id.trim();
+        if !domain_id.is_empty() {
             if enabled {
-                self.enabled.insert(dut_id.to_owned(), true);
+                self.enabled.insert(domain_id.to_owned(), true);
             } else {
-                self.enabled.remove(dut_id);
+                self.enabled.remove(domain_id);
             }
         }
     }
 
-    pub fn remove_dut(&mut self, dut_id: &str) -> bool {
-        let dut_id = dut_id.trim();
-        let binding = self.bindings.remove(dut_id);
-        let enabled = self.enabled.remove(dut_id);
+    pub fn remove_domain(&mut self, domain_id: &str) -> bool {
+        let domain_id = domain_id.trim();
+        let binding = self.bindings.remove(domain_id);
+        let enabled = self.enabled.remove(domain_id);
         binding.is_some() || enabled.is_some()
     }
 
     fn validate(&self) -> Result<(), AgentConfigError> {
         if self.version != AGENT_BINDINGS_FILE_VERSION {
             return Err(AgentConfigError::Invalid(format!(
-                "不支持的 agent-bindings.json 版本 {}（期望 {}）",
+                "unsupported agent-bindings.json version {} (expected {})",
                 self.version, AGENT_BINDINGS_FILE_VERSION
             )));
         }
-        for (dut_id, agent_id) in &self.bindings {
-            if dut_id.trim().is_empty() {
+        for (domain_id, agent_id) in &self.bindings {
+            if domain_id.trim().is_empty() {
                 return Err(AgentConfigError::Invalid(
-                    "agent-bindings.json 含空 DUT id".into(),
+                    "agent-bindings.json contains an empty domain id".into(),
                 ));
             }
             validate_agent_id(agent_id)?;
@@ -883,19 +884,19 @@ mod tests {
     }
 
     #[test]
-    fn per_dut_bindings_roundtrip_and_default_to_goose() {
+    fn per_domain_bindings_roundtrip_and_default_to_goose() {
         let dir = temp_dir("bindings");
         let mut bindings = load_agent_bindings(&dir).unwrap();
-        assert_eq!(bindings.agent_id_for("dut-a"), DEFAULT_AGENT_ID);
-        bindings.set_agent_id("dut-a", "acme");
-        bindings.set_agent_id("dut-b", "goose");
+        assert_eq!(bindings.agent_id_for_domain("dom-a"), DEFAULT_AGENT_ID);
+        bindings.set_domain_agent_id("dom-a", "acme");
+        bindings.set_domain_agent_id("dom-b", "goose");
         save_agent_bindings_atomic(&dir, &bindings).unwrap();
         let reloaded = load_agent_bindings(&dir).unwrap();
-        assert_eq!(reloaded.agent_id_for("dut-a"), "acme");
-        assert_eq!(reloaded.agent_id_for("dut-b"), DEFAULT_AGENT_ID);
-        assert_eq!(reloaded.agent_id_for("missing"), DEFAULT_AGENT_ID);
+        assert_eq!(reloaded.agent_id_for_domain("dom-a"), "acme");
+        assert_eq!(reloaded.agent_id_for_domain("dom-b"), DEFAULT_AGENT_ID);
+        assert_eq!(reloaded.agent_id_for_domain("missing"), DEFAULT_AGENT_ID);
         // Omit an explicit binding for the default goose entry.
-        assert!(!reloaded.bindings.contains_key("dut-b"));
+        assert!(!reloaded.bindings.contains_key("dom-b"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

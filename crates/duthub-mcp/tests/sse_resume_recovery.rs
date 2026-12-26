@@ -23,7 +23,8 @@ use rmcp::transport::streamable_http_client::{
 use serde_json::{Value, json};
 
 use duthub_core::agent_access::{
-    AgentAccessRuntime, AgentAccessSettings, AgentCredential, DutAction, DutGrant, generate_token,
+    AgentAccessRuntime, AgentAccessSettings, AgentCredential, DutAction, EndpointScope,
+    generate_token,
 };
 use duthub_core::audit::AuditSink;
 use duthub_core::lease::ControlLeaseManager;
@@ -53,6 +54,8 @@ impl McpState for IoFixtureState {
         vec![DutSummary {
             dut_id: TEST_DUT_ID.into(),
             name: "Io Fixture".into(),
+            domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+            domain_path: "/".into(),
             source: "fixture".into(),
             port: "COM0".into(),
             baud: 115_200,
@@ -66,6 +69,8 @@ impl McpState for IoFixtureState {
         Some(DutInfo {
             dut_id: dut_id.to_owned(),
             name: "Io Fixture".into(),
+            domain_id: duthub_core::domain::ROOT_DOMAIN_ID.into(),
+            domain_path: "/".into(),
             source: "fixture".into(),
             serial: SerialBindInfo::default(),
             adb_serial: None,
@@ -197,10 +202,8 @@ fn access_context() -> (Arc<AccessContext>, String) {
             agent_name: "io-fixture-agent".into(),
             token: token.clone(),
             enabled: true,
-            grants: vec![DutGrant {
-                dut_id: TEST_DUT_ID.into(),
-                actions: vec![DutAction::Read],
-            }],
+            scope: EndpointScope::dut(TEST_DUT_ID),
+            action_filter: Some(vec![DutAction::Read]),
         }],
         ..Default::default()
     });
@@ -214,8 +217,9 @@ fn access_context() -> (Arc<AccessContext>, String) {
 
 fn spawn_fixture_listener(state: Arc<IoFixtureState>) -> (ListenerHandle, String, String) {
     let (access, token) = access_context();
-    let handle = spawn_http_listener_loopback(state, Some(access), None, None)
-        .expect("spawn loopback listener");
+    let handle =
+        spawn_http_listener_loopback(state, Some(access), None, EndpointScope::root_domain())
+            .expect("spawn loopback listener");
     let endpoint = format!("http://{}/mcp", handle.endpoint);
     (handle, endpoint, token)
 }

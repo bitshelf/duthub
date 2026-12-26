@@ -83,7 +83,7 @@ pub struct Workbench {
     pub(crate) applied_theme_mode: Option<ThemeMode>,
     pub(crate) lang: Lang,
     pub(crate) settings: SettingsFile,
-    settings_revision: u64,
+    pub(crate) settings_revision: u64,
     pub(crate) duts_file: DutsFile,
     pub(crate) duts: Vec<DutConfig>,
     pub(crate) duts_revision: u64,
@@ -117,10 +117,12 @@ pub struct Workbench {
     pub(crate) mcp_export: Option<ExportedClientConfigDto>,
     pub(crate) agent_sessions: Vec<AgentSessionSummaryDto>,
     pub(crate) agent_transcript: Vec<TranscriptEntryDto>,
+    pub(crate) active_agent_domain_id: Option<String>,
+    pub(crate) home_domain_filter: Option<String>,
     pub(crate) adb_devices: Vec<Value>,
     adb_refresh_pending: bool,
     adb_refresh_inflight: bool,
-    target_generation: u64,
+    pub(crate) target_generation: u64,
     pub(crate) tools_status: Vec<ToolStatusDto>,
     pub(crate) alerts: Vec<AlertItem>,
     pub(crate) active_alert_dialog: Option<(String, AlertSource)>,
@@ -234,6 +236,8 @@ impl Workbench {
             mcp_export: None,
             agent_sessions: Vec::new(),
             agent_transcript: Vec::new(),
+            active_agent_domain_id: None,
+            home_domain_filter: None,
             adb_devices: Vec::new(),
             adb_refresh_pending: false,
             adb_refresh_inflight: false,
@@ -394,10 +398,14 @@ impl Workbench {
         // being forwarded to the device.
         self.focus_pending = true;
         match page {
+            SettingsPage::Domains => {
+                self.settings_ui.domains_loaded = false;
+            }
             SettingsPage::Agent => {
                 self.refresh_agent();
             }
             SettingsPage::Mcp => {
+                self.settings_ui.domains_loaded = false;
                 self.refresh_mcp();
             }
             SettingsPage::UsbDebug => {
@@ -538,7 +546,7 @@ impl Workbench {
         }
         let core = self.core.clone();
         let generation = self.target_generation;
-        let selected_dut = self.selected_dut_id.clone();
+        let active_domain = self.active_agent_domain();
         let dut_ids: Vec<String> = self.duts.iter().map(|d| d.id.clone()).collect();
         cx.spawn(async move |weak, cx| {
             let loaded = cx
@@ -547,10 +555,9 @@ impl Workbench {
                     let ports = core.ports_list().ok();
                     let mcp_status = core.mcp_status().ok();
                     let mcp_export = core.mcp_export_config(None).ok();
+                    let domains = core.domain_list().ok();
                     let agent_sessions = core.agent_session_list().ok();
-                    let agent_transcript = selected_dut
-                        .as_deref()
-                        .and_then(|dut| core.agent_transcript(dut).ok());
+                    let agent_transcript = core.agent_transcript(&active_domain).ok();
                     let tools_status = core.tools_status().ok();
                     let leases: Vec<_> = dut_ids
                         .into_iter()
@@ -560,6 +567,7 @@ impl Workbench {
                         ports,
                         mcp_status,
                         mcp_export,
+                        domains,
                         agent_sessions,
                         agent_transcript,
                         tools_status,
@@ -575,6 +583,7 @@ impl Workbench {
                     ports,
                     mcp_status,
                     mcp_export,
+                    domains,
                     agent_sessions,
                     agent_transcript,
                     tools_status,
@@ -589,14 +598,9 @@ impl Workbench {
                 if mcp_export.is_some() {
                     this.mcp_export = mcp_export;
                 }
-                if !this
-                    .settings
-                    .agent_access
-                    .agents
-                    .iter()
-                    .any(|cred| this.settings.agent_access.is_generic_credential(cred))
-                {
-                    this.refresh_config();
+                if let Some(list) = domains {
+                    this.settings_ui.domains_cache = list;
+                    this.settings_ui.domains_loaded = true;
                 }
                 if let Some(list) = agent_sessions {
                     this.agent_sessions = list;
@@ -717,27 +721,128 @@ impl Workbench {
 
     pub(crate) fn refresh_mcp(&mut self) {
         self.conn.dut_mcp_export_cache.clear();
-        self.settings_ui.global_mcp_export_cache.clear();
+        self.settings_ui.domain_mcp_export_cache.clear();
         self.mcp_status = self.core.mcp_status().ok();
         self.mcp_export = self.core.mcp_export_config(None).ok();
-        if !self
-            .settings
-            .agent_access
-            .agents
-            .iter()
-            .any(|cred| self.settings.agent_access.is_generic_credential(cred))
-        {
-            self.refresh_config();
+    }
+
+    pub(crate) fn spawn_refresh_domains(&mut self, cx: &mut Context<Self>) {
+        if !self.is_live() || self.quitting {
+            return;
         }
+        self.settings_ui.domains_refresh_gen = self.settings_ui.domains_refresh_gen.wrapping_add(1);
+        let req_gen = self.settings_ui.domains_refresh_gen;
+        self.settings_ui.domains_loading = true;
+        let core = self.core.clone();
+        let generation = self.target_generation;
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { core.domain_list() })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.quitting
+                    || this.target_generation != generation
+                    || this.settings_ui.domains_refresh_gen != req_gen
+                {
+                    return;
+                }
+                this.settings_ui.domains_loading = false;
+                this.settings_ui.domains_loaded = true;
+                if let Ok(list) = res {
+                    this.settings_ui.domains_cache = list;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn spawn_refresh_domain_images(&mut self, domain_id: &str, cx: &mut Context<Self>) {
+        if !self.is_live() || self.quitting {
+            return;
+        }
+        if self.settings_ui.domain_images_loading.as_deref() == Some(domain_id) {
+            return;
+        }
+        self.settings_ui.domain_images_for = Some(domain_id.to_owned());
+        self.settings_ui.domain_images_loading = Some(domain_id.to_owned());
+        let core = self.core.clone();
+        let generation = self.target_generation;
+        let dom_id = domain_id.to_owned();
+        cx.spawn(async move |weak, cx| {
+            let query_id = dom_id.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { core.domain_images_list(&query_id, true) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.quitting || this.target_generation != generation {
+                    return;
+                }
+                if this.settings_ui.domain_images_loading.as_deref() == Some(dom_id.as_str()) {
+                    this.settings_ui.domain_images_loading = None;
+                }
+                if this.settings_ui.domain_images_for.as_deref() == Some(dom_id.as_str()) {
+                    match res {
+                        Ok(images) => this.settings_ui.domain_images_cache = images,
+                        Err(_) => this.settings_ui.domain_images_cache.clear(),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn select_domain(&mut self, domain_id: &str, cx: &mut Context<Self>) {
+        self.settings_ui.domain_creating = false;
+        self.settings_ui.pending_delete_domain_id = None;
+        self.settings_ui.selected_domain_id = Some(domain_id.to_owned());
+        self.settings_ui.domain_draft_parent = self
+            .settings_ui
+            .domains_cache
+            .iter()
+            .find(|d| d.id == domain_id)
+            .and_then(|d| d.parent_id.clone());
+        self.settings_ui.domain_draft_actions = self
+            .settings_ui
+            .domains_cache
+            .iter()
+            .find(|d| d.id == domain_id)
+            .and_then(|d| d.allowed_actions.clone());
+        for field in [In::DomainName, In::DomainDescription, In::DomainMcpPort] {
+            self.form.drafts.remove(&field);
+            self.form.reset_field(field);
+        }
+        if domain_id == duthub_core::domain::ISOLATED_DOMAIN_ID {
+            self.settings_ui.domain_images_cache.clear();
+            self.settings_ui.domain_images_for = None;
+            self.settings_ui.domain_images_loading = None;
+        } else {
+            self.spawn_refresh_domain_images(domain_id, cx);
+        }
+    }
+
+    pub(crate) fn active_agent_domain(&self) -> String {
+        if let Some(dom) = self.active_agent_domain_id.as_deref() {
+            return dom.to_owned();
+        }
+        if let Some(dut_id) = self.selected_dut_id.as_deref()
+            && let Some(dut) = self.duts.iter().find(|d| d.id == dut_id)
+            && let Some(dom) = dut.domain_id.as_deref()
+        {
+            return dom.to_owned();
+        }
+        duthub_core::domain::ROOT_DOMAIN_ID.to_owned()
     }
 
     pub(crate) fn refresh_agent(&mut self) {
         if let Ok(list) = self.core.agent_session_list() {
             self.agent_sessions = list;
         }
-        if let Some(dut_id) = self.selected_dut_id.clone()
-            && let Ok(entries) = self.core.agent_transcript(&dut_id)
-        {
+        let domain_id = self.active_agent_domain();
+        if let Ok(entries) = self.core.agent_transcript(&domain_id) {
             self.agent_transcript = entries;
         }
     }
@@ -899,6 +1004,7 @@ impl Workbench {
                     Ok(ServerEvent::ConfigChanged { .. }) => {
                         changed = true;
                         need_config = true;
+                        self.settings_ui.domains_loaded = false;
                     }
                     Ok(ServerEvent::Alert { item }) => {
                         changed = true;
@@ -1034,6 +1140,7 @@ impl Workbench {
             self.sync_brand_theme(cx);
             self.refresh_sessions_and_ports();
             self.refresh_mcp();
+            self.spawn_refresh_domains(cx);
         } else if need_sessions {
             self.refresh_sessions_and_ports();
         }
@@ -1220,6 +1327,8 @@ impl Workbench {
                 self.open_tabs.clear();
                 self.active_tab_dut = None;
                 self.selected_dut_id = None;
+                self.active_agent_domain_id = None;
+                self.home_domain_filter = None;
                 self.terminals.clear();
                 self.find.close();
                 self.form.clear_for_target_switch();
@@ -1262,6 +1371,9 @@ impl Workbench {
                 self.events = self.core.subscribe_events();
                 self.open_tabs.clear();
                 self.active_tab_dut = None;
+                self.active_agent_domain_id = None;
+                self.home_domain_filter = None;
+                self.settings_ui.reset_for_target_switch();
                 self.terminals.clear();
                 self.target_generation = self.target_generation.wrapping_add(1);
                 self.adb_devices.clear();
@@ -1323,6 +1435,8 @@ impl Workbench {
                 self.open_tabs.clear();
                 self.active_tab_dut = None;
                 self.selected_dut_id = None;
+                self.active_agent_domain_id = None;
+                self.home_domain_filter = None;
                 self.terminals.clear();
                 self.find.close();
                 self.form.clear_for_target_switch();
@@ -1813,18 +1927,18 @@ impl Workbench {
             )
     }
 
-    /// Return the `.mcp.json` export for a global MCP credential, fetching once on miss.
-    pub(crate) fn ensure_global_mcp_export_cached(
+    /// Return the `.mcp.json` export for a domain (`"root"` or custom `dom-*`), fetching once on miss.
+    pub(crate) fn ensure_domain_mcp_export_cached(
         &mut self,
-        cred_id: &str,
+        domain_id: &str,
     ) -> Option<ExportedClientConfigDto> {
-        if let Some(cached) = self.settings_ui.global_mcp_export_cache.get(cred_id) {
+        if let Some(cached) = self.settings_ui.domain_mcp_export_cache.get(domain_id) {
             return Some(cached.clone());
         }
-        let dto = self.core.mcp_export_config_for_credential(cred_id).ok()?;
+        let dto = self.core.mcp_export_config_for_domain(domain_id).ok()?;
         self.settings_ui
-            .global_mcp_export_cache
-            .insert(cred_id.to_owned(), dto.clone());
+            .domain_mcp_export_cache
+            .insert(domain_id.to_owned(), dto.clone());
         Some(dto)
     }
 
@@ -2614,6 +2728,16 @@ impl Workbench {
                 }),
             )
             .child(
+                item("menu-domains", "layers", i18n::label("domainsTitle")).on_click(cx.listener(
+                    |this, _ev, _win, cx| {
+                        this.menu_open = false;
+                        this.open_settings_page(SettingsPage::Domains);
+                        this.spawn_refresh_domains(cx);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
                 item("menu-agent-model", "spark", i18n::label("agent")).on_click(cx.listener(
                     |this, _ev, _win, cx| {
                         this.menu_open = false;
@@ -2985,7 +3109,119 @@ impl Workbench {
             .mt(px(28.0))
             .max_w(px(960.0));
 
+        let allowed_dut_ids: Option<std::collections::HashSet<&str>> =
+            self.home_domain_filter.as_deref().and_then(|filter_id| {
+                self.settings_ui
+                    .domains_cache
+                    .iter()
+                    .find(|d| d.id == filter_id)
+                    .map(|d| d.effective_dut_ids.iter().map(String::as_str).collect())
+            });
+
+        let mut filter_bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .mt(px(22.0))
+            .max_w(px(960.0));
+        if !self.settings_ui.domains_cache.is_empty() {
+            let all_active = self.home_domain_filter.is_none();
+            filter_bar = filter_bar.child(
+                div()
+                    .id("home-domain-filter-all")
+                    .px(px(9.0))
+                    .py(px(3.0))
+                    .rounded(px(99.0))
+                    .border_1()
+                    .border_color(if all_active { p.accent } else { p.line })
+                    .bg(if all_active { p.raised } else { p.surface })
+                    .text_size(px(11.5))
+                    .text_color(if all_active { p.text } else { p.muted })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                            this.home_domain_filter = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(i18n::label("domainFilterAll")),
+            );
+            for dom in &self.settings_ui.domains_cache {
+                let dom_id = dom.id.clone();
+                let active = self.home_domain_filter.as_deref() == Some(dom.id.as_str());
+                let label = if dom.is_root {
+                    i18n::label("rootDomainName").to_owned()
+                } else if dom.is_isolated {
+                    i18n::label("isolatedDomainName").to_owned()
+                } else {
+                    dom.name.clone()
+                };
+                filter_bar = filter_bar.child(
+                    div()
+                        .id(SharedString::from(format!("home-domain-filter-{}", dom.id)))
+                        .px(px(9.0))
+                        .py(px(3.0))
+                        .rounded(px(99.0))
+                        .border_1()
+                        .border_color(if active { p.accent } else { p.line })
+                        .bg(if active { p.raised } else { p.surface })
+                        .text_size(px(11.5))
+                        .text_color(if active { p.text } else { p.muted })
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
+                                this.home_domain_filter = Some(dom_id.clone());
+                                cx.notify();
+                            }),
+                        )
+                        .child(label),
+                );
+            }
+            filter_bar = filter_bar.child(
+                div()
+                    .id("home-domain-manage")
+                    .px(px(9.0))
+                    .py(px(3.0))
+                    .rounded(px(99.0))
+                    .border_1()
+                    .border_color(p.line)
+                    .bg(p.surface)
+                    .text_size(px(11.5))
+                    .text_color(p.accent)
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                            this.open_settings_page(SettingsPage::Domains);
+                            this.spawn_refresh_domains(cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(i18n::label("domainManage")),
+            );
+        }
+
         for dut in &self.duts {
+            if let Some(allowed) = allowed_dut_ids.as_ref()
+                && !allowed.contains(dut.id.as_str())
+            {
+                continue;
+            }
+            let domain_badge = dut
+                .domain_id
+                .as_deref()
+                .and_then(|id| {
+                    self.settings_ui
+                        .domains_cache
+                        .iter()
+                        .find(|d| d.id == id)
+                        .map(|d| d.path.clone())
+                })
+                .filter(|path| !path.is_empty());
             let open = self.is_dut_open(&dut.id);
             let dut_open_id = dut.id.clone();
             let dut_edit = dut.clone();
@@ -3146,6 +3382,19 @@ impl Workbench {
                                         .text_color(p.muted)
                                         .child(usb_badge),
                                 )
+                            })
+                            .when_some(domain_badge, |el, badge| {
+                                el.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(p.raised)
+                                        .text_size(px(10.5))
+                                        .text_color(p.muted)
+                                        .truncate()
+                                        .child(badge),
+                                )
                             }),
                     )
                     .on_mouse_down(
@@ -3230,6 +3479,7 @@ impl Workbench {
                             ),
                     ),
             )
+            .child(filter_bar)
             .child(cards)
     }
 
@@ -4433,6 +4683,7 @@ mod tests {
         DutConfig {
             id: id.into(),
             name: id.into(),
+            domain_id: None,
             serial: SerialConfig {
                 host: "local".into(),
                 port: "COM1".into(),
@@ -4468,12 +4719,12 @@ mod tests {
         settings.agent_access.listeners.push(AgentListener {
             id: "l-a".into(),
             port: 12000,
-            dut_id: Some("dut-a".into()),
+            scope: duthub_core::agent_access::EndpointScope::dut("dut-a"),
         });
         settings.agent_access.listeners.push(AgentListener {
             id: "l-b".into(),
             port: 12001,
-            dut_id: Some("dut-b".into()),
+            scope: duthub_core::agent_access::EndpointScope::dut("dut-b"),
         });
         let duts = vec![
             test_dut("dut-a", true, 8790),

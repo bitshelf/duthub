@@ -11,6 +11,9 @@ fn empty_duts() -> DutsFile {
         alerts_by_dut: std::collections::BTreeMap::new(),
         disabled_mcp_duts: std::collections::BTreeSet::new(),
         mcp_loopback_only_duts: std::collections::BTreeSet::new(),
+        domains: Vec::new(),
+        disabled_mcp_domains: std::collections::BTreeSet::new(),
+        mcp_loopback_only_domains: std::collections::BTreeSet::new(),
         duts: Vec::new(),
     }
 }

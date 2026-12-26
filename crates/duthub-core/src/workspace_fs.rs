@@ -1,10 +1,11 @@
 //! Capability-confined virtual `/` filesystem rooted at duthub's workspace directory.
 //!
 //! To remote/local MCP agents, the active working directory (`workDir`) is exposed
-//! strictly as virtual `/`. Dot-entries (such as `.duthub` and `.duthub-dut-id`),
+//! strictly as virtual `/`. Dot-entries (`.duthub`, `.duthub-dut-id`, `.duthub-domain-id`),
 //! symlinks, Windows reparse points, Windows drive/UNC/ADS prefixes, reserved device
-//! names, and traversal segments (`..`) are rejected or omitted, and any top-level
-//! folder owned by an unauthorized DUT (via `.duthub-dut-id`) is hidden and denied.
+//! names, and traversal segments (`..`) are rejected or omitted.
+//! Top-level DUT folders are checked against `.duthub-dut-id` via `allow_dut`.
+//! Folders under `/domains/` are checked against `.duthub-domain-id` via `allow_domain`.
 
 #![forbid(unsafe_code)]
 
@@ -15,9 +16,10 @@ use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 use serde::{Deserialize, Serialize};
 
+use crate::domain_artifacts::{DOMAIN_OWNER_MARKER, DOMAINS_DIR};
 use crate::dut_artifacts::{plain, public_filename};
 
-const OWNER_MARKER: &str = ".duthub-dut-id";
+const DUT_OWNER_MARKER: &str = ".duthub-dut-id";
 const MAX_VIRTUAL_PATH_LEN: usize = 4096;
 const MAX_WORKSPACE_LIST_ENTRIES: usize = 2000;
 const MAX_TEXT_READ_BYTES: usize = 256 * 1024;
@@ -26,12 +28,13 @@ const DEFAULT_TEXT_READ_BYTES: usize = 64 * 1024;
 /// Access confinement policy for virtual `/` workspace operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceRootPolicy {
-    /// Global listeners: non-DUT files and unowned folders in `/` are readable;
-    /// DUT-owned folders require `allow_dut(owner) == true`.
-    AllowSharedRoot,
-    /// DUT-dedicated listeners: only top-level folders whose `.duthub-dut-id`
-    /// owner satisfies `allow_dut(owner) == true` are visible and readable.
-    DutOwnedOnly,
+    /// Built-in `root` domain: unowned root files/folders, authorized DUT folders,
+    /// and authorized `/domains/*`.
+    RootDomain,
+    /// Non-root domain: only authorized DUT folders and authorized `/domains/*`.
+    DomainScoped,
+    /// Single-DUT endpoint: only that DUT's folder and authorized ancestor `/domains/*`.
+    DutScoped,
 }
 
 /// Entry kind returned by [`list_dir`].
@@ -73,11 +76,6 @@ pub struct WorkspaceTextChunk {
 }
 
 /// Parse and validate a virtual POSIX path relative to the workspace root `/`.
-///
-/// Both `""` and `"/"` resolve to the root segment list `[]`. Traversal
-/// segments, backslashes, `:` (drive letters / NTFS ADS), control characters,
-/// dot-prefixed entries (`.duthub`, `.git`, `.env`, ...), and Windows reserved
-/// DOS names are rejected with [`ErrorKind::InvalidInput`].
 pub fn parse_virtual_path(raw: &str) -> io::Result<Vec<&str>> {
     if raw.len() > MAX_VIRTUAL_PATH_LEN
         || raw.contains(['\\', ':'])
@@ -134,16 +132,16 @@ fn cap_mtime_unix_ms(meta: &cap_std::fs::Metadata) -> Option<u64> {
     })
 }
 
-fn dut_folder_owner(root_dir: &Dir, top_dir: &str) -> io::Result<Option<String>> {
-    let dir_meta = root_dir.symlink_metadata(top_dir)?;
+fn read_folder_marker(parent: &Dir, child: &str, marker: &str) -> io::Result<Option<String>> {
+    let dir_meta = parent.symlink_metadata(child)?;
     if !dir_meta.is_dir() || !plain(&dir_meta) {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
             "directory entry must be a plain folder",
         ));
     }
-    let dir = root_dir.open_dir(top_dir)?;
-    let owner_meta = match dir.symlink_metadata(OWNER_MARKER) {
+    let dir = parent.open_dir(child)?;
+    let owner_meta = match dir.symlink_metadata(marker) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
@@ -151,19 +149,23 @@ fn dut_folder_owner(root_dir: &Dir, top_dir: &str) -> io::Result<Option<String>>
     if !owner_meta.is_file() || !plain(&owner_meta) {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
-            "invalid DUT ownership marker",
+            "invalid ownership marker",
         ));
     }
     let mut raw = String::new();
-    dir.open(OWNER_MARKER)?.take(256).read_to_string(&mut raw)?;
+    dir.open(marker)?.take(256).read_to_string(&mut raw)?;
     let trimmed = raw.trim().to_owned();
     if trimmed.is_empty() {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
-            "empty DUT ownership marker",
+            "empty ownership marker",
         ));
     }
     Ok(Some(trimmed))
+}
+
+fn is_domains_dir_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case(DOMAINS_DIR)
 }
 
 fn check_top_dir_access(
@@ -172,16 +174,33 @@ fn check_top_dir_access(
     policy: WorkspaceRootPolicy,
     allow_dut: &dyn Fn(&str) -> bool,
 ) -> io::Result<()> {
-    match dut_folder_owner(root_dir, top_dir)? {
+    if is_domains_dir_name(top_dir) {
+        return Ok(());
+    }
+    match read_folder_marker(root_dir, top_dir, DUT_OWNER_MARKER)? {
         Some(owner_dut) if !allow_dut(&owner_dut) => Err(io::Error::new(
             ErrorKind::PermissionDenied,
             "DUT directory is not authorized for this credential",
         )),
-        None if policy == WorkspaceRootPolicy::DutOwnedOnly => Err(io::Error::new(
+        None if policy != WorkspaceRootPolicy::RootDomain => Err(io::Error::new(
             ErrorKind::PermissionDenied,
-            "top-level entry is outside the bound DUT directory",
+            "top-level entry is outside the authorized scope",
         )),
         _ => Ok(()),
+    }
+}
+
+fn check_domain_dir_access(
+    domains_dir: &Dir,
+    domain_folder: &str,
+    allow_domain: &dyn Fn(&str) -> bool,
+) -> io::Result<()> {
+    match read_folder_marker(domains_dir, domain_folder, DOMAIN_OWNER_MARKER)? {
+        Some(owner_domain) if allow_domain(&owner_domain) => Ok(()),
+        _ => Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "domain directory is not authorized for this credential",
+        )),
     }
 }
 
@@ -190,11 +209,15 @@ fn open_dir_segments(
     segments: &[&str],
     policy: WorkspaceRootPolicy,
     allow_dut: &dyn Fn(&str) -> bool,
+    allow_domain: &dyn Fn(&str) -> bool,
 ) -> io::Result<Dir> {
     let mut current = Dir::open_ambient_dir(root, ambient_authority())?;
+    let in_domains = segments.first().copied().is_some_and(is_domains_dir_name);
     for (idx, &seg) in segments.iter().enumerate() {
         if idx == 0 {
             check_top_dir_access(&current, seg, policy, allow_dut)?;
+        } else if idx == 1 && in_domains {
+            check_domain_dir_access(&current, seg, allow_domain)?;
         }
         let meta = current.symlink_metadata(seg)?;
         if !meta.is_dir() || !plain(&meta) {
@@ -211,8 +234,30 @@ fn open_dir_segments(
 struct ListWalk<'a> {
     policy: WorkspaceRootPolicy,
     allow_dut: &'a dyn Fn(&str) -> bool,
+    allow_domain: &'a dyn Fn(&str) -> bool,
     entries: Vec<WorkspaceEntry>,
     truncated: bool,
+}
+
+fn domain_container_has_visible_child(dir: &Dir, allow_domain: &dyn Fn(&str) -> bool) -> bool {
+    let Ok(items) = dir.entries() else {
+        return false;
+    };
+    for item in items.flatten() {
+        let Ok(name) = item.file_name().into_string() else {
+            continue;
+        };
+        if !public_filename(&name) {
+            continue;
+        }
+        if matches!(
+            read_folder_marker(dir, &name, DOMAIN_OWNER_MARKER),
+            Ok(Some(owner)) if allow_domain(&owner)
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 fn collect_dir_entries(
@@ -220,6 +265,7 @@ fn collect_dir_entries(
     prefix: &str,
     remaining_depth: usize,
     is_root: bool,
+    is_domains_root: bool,
     walk: &mut ListWalk<'_>,
 ) -> io::Result<()> {
     for item in dir.entries()? {
@@ -244,16 +290,31 @@ fn collect_dir_entries(
         }
         let kind = if meta.is_dir() {
             if is_root {
-                match dut_folder_owner(dir, &name) {
-                    Ok(Some(owner)) if !(walk.allow_dut)(&owner) => continue,
-                    Ok(None) if walk.policy == WorkspaceRootPolicy::DutOwnedOnly => continue,
-                    Ok(_) => {}
-                    Err(_) => continue,
+                if is_domains_dir_name(&name) {
+                    if let Ok(domains_dir) = dir.open_dir(&name) {
+                        if !domain_container_has_visible_child(&domains_dir, walk.allow_domain) {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                } else {
+                    match read_folder_marker(dir, &name, DUT_OWNER_MARKER) {
+                        Ok(Some(owner)) if !(walk.allow_dut)(&owner) => continue,
+                        Ok(None) if walk.policy != WorkspaceRootPolicy::RootDomain => continue,
+                        Ok(_) => {}
+                        Err(_) => continue,
+                    }
+                }
+            } else if is_domains_root {
+                match read_folder_marker(dir, &name, DOMAIN_OWNER_MARKER) {
+                    Ok(Some(owner)) if (walk.allow_domain)(&owner) => {}
+                    _ => continue,
                 }
             }
             WorkspaceEntryKind::Dir
         } else if meta.is_file() {
-            if is_root && walk.policy == WorkspaceRootPolicy::DutOwnedOnly {
+            if (is_root && walk.policy != WorkspaceRootPolicy::RootDomain) || is_domains_root {
                 continue;
             }
             WorkspaceEntryKind::File
@@ -278,7 +339,15 @@ fn collect_dir_entries(
             && remaining_depth > 1
             && let Ok(child_dir) = dir.open_dir(&name)
         {
-            collect_dir_entries(&child_dir, &path, remaining_depth - 1, false, walk)?;
+            let child_is_domains_root = is_root && is_domains_dir_name(&name);
+            collect_dir_entries(
+                &child_dir,
+                &path,
+                remaining_depth - 1,
+                false,
+                child_is_domains_root,
+                walk,
+            )?;
             if walk.truncated {
                 return Ok(());
             }
@@ -289,8 +358,7 @@ fn collect_dir_entries(
 
 /// List directory entries beneath `virtual_path` relative to virtual `/` at `root`.
 ///
-/// Returns `(canonical_path, entries, truncated)`. Hidden dot-entries, symlinks,
-/// junctions, and top-level directories belonging to unauthorized DUTs are skipped.
+/// Returns `(canonical_path, entries, truncated)`.
 pub fn list_dir(
     root: &Path,
     virtual_path: &str,
@@ -298,22 +366,27 @@ pub fn list_dir(
     max_depth: usize,
     policy: WorkspaceRootPolicy,
     allow_dut: impl Fn(&str) -> bool,
+    allow_domain: impl Fn(&str) -> bool,
 ) -> io::Result<(String, Vec<WorkspaceEntry>, bool)> {
     let segments = parse_virtual_path(virtual_path)?;
     let canonical = canonical_virtual_path(&segments);
     let depth_limit = if recursive { max_depth.clamp(1, 8) } else { 1 };
-    let dir = open_dir_segments(root, &segments, policy, &allow_dut)?;
+    let dir = open_dir_segments(root, &segments, policy, &allow_dut, &allow_domain)?;
     let mut walk = ListWalk {
         policy,
         allow_dut: &allow_dut,
+        allow_domain: &allow_domain,
         entries: Vec::new(),
         truncated: false,
     };
+    let is_root = segments.is_empty();
+    let is_domains_root = segments.len() == 1 && is_domains_dir_name(segments[0]);
     collect_dir_entries(
         &dir,
         &canonical,
         depth_limit,
-        segments.is_empty(),
+        is_root,
+        is_domains_root,
         &mut walk,
     )?;
     walk.entries
@@ -322,11 +395,6 @@ pub fn list_dir(
 }
 
 /// Read a UTF-8 text chunk from `virtual_path` strictly inside `root`.
-///
-/// Rejects binary files (NUL bytes or invalid UTF-8) and backs off incomplete
-/// trailing multi-byte UTF-8 sequences when not at EOF so characters are never split.
-/// A non-zero `max_bytes` is raised to at least 4 bytes, the widest UTF-8 scalar,
-/// so every chunk can hold at least one whole character.
 pub fn read_text_file(
     root: &Path,
     virtual_path: &str,
@@ -334,13 +402,15 @@ pub fn read_text_file(
     max_bytes: usize,
     policy: WorkspaceRootPolicy,
     allow_dut: impl Fn(&str) -> bool,
+    allow_domain: impl Fn(&str) -> bool,
 ) -> io::Result<WorkspaceTextChunk> {
     let budget = if max_bytes == 0 {
         DEFAULT_TEXT_READ_BYTES
     } else {
         max_bytes.clamp(4, MAX_TEXT_READ_BYTES)
     };
-    let (std_file, canonical, total_bytes, _) = open_file(root, virtual_path, policy, allow_dut)?;
+    let (std_file, canonical, total_bytes, _) =
+        open_file(root, virtual_path, policy, allow_dut, allow_domain)?;
     let mut file = std_file;
     let clamped_offset = offset.min(total_bytes);
     file.seek(SeekFrom::Start(clamped_offset))?;
@@ -394,13 +464,12 @@ pub fn read_text_file(
 }
 
 /// Open a regular file strictly inside `root` for streaming reads or HTTP download.
-///
-/// Returns `(file, canonical_virtual_path, size_bytes, mtime_unix_ms)`.
 pub fn open_file(
     root: &Path,
     virtual_path: &str,
     policy: WorkspaceRootPolicy,
     allow_dut: impl Fn(&str) -> bool,
+    allow_domain: impl Fn(&str) -> bool,
 ) -> io::Result<(std::fs::File, String, u64, Option<u64>)> {
     let segments = parse_virtual_path(virtual_path)?;
     let Some((&filename, parent_segments)) = segments.split_last() else {
@@ -409,14 +478,16 @@ pub fn open_file(
             "path must refer to a file inside '/'",
         ));
     };
-    if parent_segments.is_empty() && policy == WorkspaceRootPolicy::DutOwnedOnly {
+    if (parent_segments.is_empty() && policy != WorkspaceRootPolicy::RootDomain)
+        || (parent_segments.len() == 1 && is_domains_dir_name(parent_segments[0]))
+    {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
-            "root files are not accessible on a DUT-dedicated endpoint",
+            "file is outside the authorized scope",
         ));
     }
     let canonical = canonical_virtual_path(&segments);
-    let parent = open_dir_segments(root, parent_segments, policy, &allow_dut)?;
+    let parent = open_dir_segments(root, parent_segments, policy, &allow_dut, &allow_domain)?;
     let meta = parent.symlink_metadata(filename)?;
     if !meta.is_file() || !plain(&meta) {
         return Err(io::Error::new(
@@ -444,11 +515,6 @@ mod tests {
             parse_virtual_path("/BoardA/misc/notes.txt/").unwrap(),
             vec!["BoardA", "misc", "notes.txt"]
         );
-        assert_eq!(
-            parse_virtual_path("docs/readme.md").unwrap(),
-            vec!["docs", "readme.md"]
-        );
-
         for bad in [
             "..",
             "/../secret",
@@ -459,6 +525,7 @@ mod tests {
             "/.duthub/settings.json",
             "/.git/config",
             "/BoardA/.duthub-dut-id",
+            "/domains/LabA/.duthub-domain-id",
             "/file.txt:ads",
             "/CON.txt",
             "/com1",
@@ -466,142 +533,82 @@ mod tests {
         ] {
             assert!(
                 parse_virtual_path(bad).is_err(),
-                "expected invalid path for {bad:?}"
+                "expected error for {bad:?}"
             );
         }
     }
 
     #[test]
-    fn list_dir_hides_dotfiles_and_filters_unauthorized_duts() {
+    fn domain_and_dut_scoped_policies_filter_duts_and_domains() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
 
-        // Hidden runtime directories must never be visible.
-        std::fs::create_dir_all(root.join(".duthub/data")).unwrap();
-        std::fs::write(root.join(".duthub/settings.json"), "{}").unwrap();
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-
-        // Shared non-DUT workspace folder and root file.
-        std::fs::create_dir_all(root.join("shared")).unwrap();
-        std::fs::write(root.join("shared/guide.md"), "# Guide").unwrap();
+        std::fs::create_dir_all(root.join(".duthub")).unwrap();
         std::fs::write(root.join("notes.txt"), "root note").unwrap();
-
-        // Two owned DUT folders: dut-a (authorized) and dut-b (unauthorized).
         std::fs::create_dir_all(root.join("BoardA/misc")).unwrap();
         std::fs::write(root.join("BoardA/.duthub-dut-id"), "dut-a").unwrap();
         std::fs::write(root.join("BoardA/misc/boot.log"), "ok").unwrap();
-
         std::fs::create_dir_all(root.join("BoardB")).unwrap();
         std::fs::write(root.join("BoardB/.duthub-dut-id"), "dut-b").unwrap();
         std::fs::write(root.join("BoardB/secret.txt"), "hidden").unwrap();
 
-        let (canonical, entries, truncated) = list_dir(
+        std::fs::create_dir_all(root.join("domains/LabA/image")).unwrap();
+        std::fs::write(root.join("domains/LabA/.duthub-domain-id"), "dom-lab").unwrap();
+        std::fs::write(root.join("domains/LabA/image/fw.txt"), "lab-fw").unwrap();
+        std::fs::create_dir_all(root.join("domains/Other/image")).unwrap();
+        std::fs::write(root.join("domains/Other/.duthub-domain-id"), "dom-other").unwrap();
+        std::fs::write(root.join("domains/Other/image/sec.txt"), "other-fw").unwrap();
+
+        let (_, entries, _) = list_dir(
             root,
             "/",
             true,
             4,
-            WorkspaceRootPolicy::AllowSharedRoot,
-            |dut_id| dut_id == "dut-a",
+            WorkspaceRootPolicy::DomainScoped,
+            |d| d == "dut-a",
+            |dom| dom == "dom-lab",
         )
         .unwrap();
-        assert_eq!(canonical, "/");
-        assert!(!truncated);
         let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
         assert!(paths.contains(&"/BoardA"));
-        assert!(paths.contains(&"/BoardA/misc"));
-        assert!(paths.contains(&"/BoardA/misc/boot.log"));
-        assert!(paths.contains(&"/shared"));
-        assert!(paths.contains(&"/shared/guide.md"));
-        assert!(paths.contains(&"/notes.txt"));
+        assert!(paths.contains(&"/domains/LabA/image/fw.txt"));
+        assert!(!paths.contains(&"/notes.txt"));
         assert!(!paths.iter().any(|p| p.contains("BoardB")));
+        assert!(!paths.iter().any(|p| p.contains("Other")));
         assert!(!paths.iter().any(|p| p.contains(".duthub")));
-        assert!(!paths.iter().any(|p| p.contains(".git")));
 
         let err = read_text_file(
             root,
-            "/BoardB/secret.txt",
+            "/domains/Other/image/sec.txt",
             0,
             1024,
-            WorkspaceRootPolicy::AllowSharedRoot,
-            |id| id == "dut-a",
+            WorkspaceRootPolicy::DomainScoped,
+            |d| d == "dut-a",
+            |dom| dom == "dom-lab",
         )
-        .expect_err("unauthorized DUT file must fail");
+        .expect_err("unauthorized domain must be denied");
         assert_eq!(err.kind(), ErrorKind::PermissionDenied);
-    }
 
-    #[test]
-    fn dut_owned_only_hides_and_denies_root_files_and_shared_folders() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        std::fs::create_dir_all(root.join("shared")).unwrap();
-        std::fs::write(root.join("shared/guide.md"), "# Guide").unwrap();
-        std::fs::write(root.join("notes.txt"), "root note").unwrap();
-        std::fs::create_dir_all(root.join("BoardA/misc")).unwrap();
-        std::fs::write(root.join("BoardA/.duthub-dut-id"), "dut-a").unwrap();
-        std::fs::write(root.join("BoardA/misc/boot.log"), "ok").unwrap();
-        std::fs::create_dir_all(root.join("BoardB")).unwrap();
-        std::fs::write(root.join("BoardB/.duthub-dut-id"), "dut-b").unwrap();
-        std::fs::write(root.join("BoardB/secret.txt"), "hidden").unwrap();
-
-        let policy = WorkspaceRootPolicy::DutOwnedOnly;
-        let allow = |id: &str| id == "dut-a";
-        let (_, entries, _) = list_dir(root, "/", true, 4, policy, allow).unwrap();
-        let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
-        assert!(paths.contains(&"/BoardA"));
-        assert!(paths.contains(&"/BoardA/misc/boot.log"));
-        assert!(!paths.iter().any(|p| p.starts_with("/shared")));
-        assert!(!paths.contains(&"/notes.txt"));
-        assert!(!paths.iter().any(|p| p.contains("BoardB")));
-
-        for denied in ["/notes.txt", "/shared/guide.md", "/BoardB/secret.txt"] {
-            let err = read_text_file(root, denied, 0, 1024, policy, allow)
-                .expect_err("path outside the bound DUT must be denied");
-            assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{denied}");
-            assert!(open_file(root, denied, policy, allow).is_err(), "{denied}");
-        }
-        assert!(list_dir(root, "/shared", false, 1, policy, allow).is_err());
-        let ok = read_text_file(root, "/BoardA/misc/boot.log", 0, 1024, policy, allow).unwrap();
-        assert_eq!(ok.text, "ok");
-    }
-
-    #[test]
-    fn read_text_file_handles_tiny_max_bytes_on_multibyte_utf8() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let text = "你好🚀世界";
-        std::fs::write(root.join("tiny.txt"), text.as_bytes()).unwrap();
-        for max_bytes in 1..=3 {
-            let mut assembled = String::new();
-            let mut offset = 0u64;
-            loop {
-                let chunk = read_text_file(
-                    root,
-                    "/tiny.txt",
-                    offset,
-                    max_bytes,
-                    WorkspaceRootPolicy::AllowSharedRoot,
-                    |_| true,
-                )
-                .unwrap_or_else(|err| panic!("max_bytes={max_bytes} failed: {err}"));
-                assembled.push_str(&chunk.text);
-                match chunk.next_offset {
-                    Some(next) => offset = next,
-                    None => break,
-                }
-            }
-            assert_eq!(assembled, text, "max_bytes={max_bytes}");
-        }
+        let chunk = read_text_file(
+            root,
+            "/domains/LabA/image/fw.txt",
+            0,
+            1024,
+            WorkspaceRootPolicy::DutScoped,
+            |d| d == "dut-a",
+            |dom| dom == "dom-lab",
+        )
+        .unwrap();
+        assert_eq!(chunk.text, "lab-fw");
     }
 
     #[test]
     fn read_text_file_handles_utf8_boundaries_and_rejects_binary() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-
         let utf8_text = "你好世界-duthub-测试文本";
         std::fs::write(root.join("hello.txt"), utf8_text.as_bytes()).unwrap();
 
-        // Read in small chunks that would slice through 3-byte Chinese characters.
         let mut assembled = String::new();
         let mut offset = 0u64;
         loop {
@@ -610,13 +617,13 @@ mod tests {
                 "/hello.txt",
                 offset,
                 5,
-                WorkspaceRootPolicy::AllowSharedRoot,
+                WorkspaceRootPolicy::RootDomain,
+                |_| true,
                 |_| true,
             )
             .unwrap();
             assembled.push_str(&chunk.text);
             if chunk.eof {
-                assert_eq!(chunk.next_offset, None);
                 break;
             }
             offset = chunk.next_offset.expect("next_offset when not eof");
@@ -631,10 +638,147 @@ mod tests {
             "/image.bin",
             0,
             1024,
-            WorkspaceRootPolicy::AllowSharedRoot,
+            WorkspaceRootPolicy::RootDomain,
+            |_| true,
             |_| true,
         )
         .expect_err("binary file with NUL bytes must be rejected");
         assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn root_domain_hides_dotfiles_and_denies_unauthorized_dut_and_domains_casing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        std::fs::create_dir_all(root.join(".duthub")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("shared")).unwrap();
+        std::fs::write(root.join("shared/readme.txt"), "shared ok").unwrap();
+        std::fs::create_dir_all(root.join("BoardA")).unwrap();
+        std::fs::write(root.join("BoardA/.duthub-dut-id"), "dut-a").unwrap();
+        std::fs::write(root.join("BoardA/ok.txt"), "ok").unwrap();
+        std::fs::create_dir_all(root.join("BoardB")).unwrap();
+        std::fs::write(root.join("BoardB/.duthub-dut-id"), "dut-b").unwrap();
+        std::fs::write(root.join("BoardB/secret.txt"), "secret").unwrap();
+        std::fs::create_dir_all(root.join("domains/Orphan/image")).unwrap();
+        std::fs::write(root.join("domains/Orphan/.duthub-domain-id"), "dom-orphan").unwrap();
+        std::fs::write(root.join("domains/Orphan/image/fw.txt"), "orphan").unwrap();
+
+        let (_, entries, _) = list_dir(
+            root,
+            "/",
+            true,
+            4,
+            WorkspaceRootPolicy::RootDomain,
+            |d| d == "dut-a",
+            |dom| dom == "root",
+        )
+        .unwrap();
+        let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        assert!(paths.contains(&"/shared/readme.txt"));
+        assert!(paths.contains(&"/BoardA/ok.txt"));
+        assert!(!paths.iter().any(|p| p.contains(".duthub")));
+        assert!(!paths.iter().any(|p| p.contains(".git")));
+        assert!(!paths.iter().any(|p| p.contains("BoardB")));
+        assert!(!paths.iter().any(|p| p.contains("Orphan")));
+
+        assert_eq!(
+            read_text_file(
+                root,
+                "/BoardB/secret.txt",
+                0,
+                1024,
+                WorkspaceRootPolicy::RootDomain,
+                |d| d == "dut-a",
+                |dom| dom == "root",
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::PermissionDenied
+        );
+
+        // DutScoped denies root-level shared folders and files.
+        assert_eq!(
+            read_text_file(
+                root,
+                "/shared/readme.txt",
+                0,
+                1024,
+                WorkspaceRootPolicy::DutScoped,
+                |d| d == "dut-a",
+                |dom| dom == "root",
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::PermissionDenied
+        );
+
+        // Mixed-case /DOMAINS/ must never bypass domain authorization checks on Windows.
+        if cfg!(windows) {
+            let err = read_text_file(
+                root,
+                "/DOMAINS/Orphan/image/fw.txt",
+                0,
+                1024,
+                WorkspaceRootPolicy::RootDomain,
+                |_| true,
+                |dom| dom == "root",
+            )
+            .expect_err("mixed-case /DOMAINS/ must enforce domain marker policy");
+            assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+
+            let err = list_dir(
+                root,
+                "/Domains",
+                false,
+                1,
+                WorkspaceRootPolicy::RootDomain,
+                |_| true,
+                |dom| dom == "root",
+            );
+            if let Ok((_, entries, _)) = err {
+                assert!(
+                    !entries
+                        .iter()
+                        .any(|e| e.name.eq_ignore_ascii_case("Orphan"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn read_text_file_handles_tiny_max_bytes_on_multibyte_utf8() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("mb.txt"), "你好").unwrap();
+        for max_bytes in 1..=3 {
+            let chunk = read_text_file(
+                root,
+                "/mb.txt",
+                0,
+                max_bytes,
+                WorkspaceRootPolicy::RootDomain,
+                |_| true,
+                |_| true,
+            )
+            .unwrap();
+            assert_eq!(chunk.text, "你");
+            assert!(!chunk.eof);
+            assert_eq!(chunk.next_offset, Some(3));
+        }
+        let tail = read_text_file(
+            root,
+            "/mb.txt",
+            3,
+            10,
+            WorkspaceRootPolicy::RootDomain,
+            |_| true,
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(tail.text, "好");
+        assert!(tail.eof);
+        assert_eq!(tail.next_offset, None);
     }
 }

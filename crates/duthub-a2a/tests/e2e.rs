@@ -55,6 +55,8 @@ impl McpState for StubState {
         vec![DutSummary {
             dut_id: DUT_A.to_owned(),
             name: DUT_NAME.to_owned(),
+            domain_id: duthub_core::domain::ROOT_DOMAIN_ID.to_owned(),
+            domain_path: "/".to_owned(),
             source: "device".to_owned(),
             port: "COM8".to_owned(),
             baud: 115_200,
@@ -68,6 +70,8 @@ impl McpState for StubState {
         Some(DutInfo {
             dut_id: DUT_A.to_owned(),
             name: DUT_NAME.to_owned(),
+            domain_id: duthub_core::domain::ROOT_DOMAIN_ID.to_owned(),
+            domain_path: "/".to_owned(),
             source: "device".to_owned(),
             serial: duthub_mcp::state::SerialBindInfo {
                 host: "local".to_owned(),

@@ -18,7 +18,10 @@ pub enum CleanupStep {
     PersistRemoval,
     StopAndJoin,
     DeleteA2aToken,
-    DeleteAgentDir,
+    /// Domain deletion: `<work_dir>/agent/domain/<hex>` directory removal.
+    DeleteDomainAgentDir,
+    /// Domain deletion / pruning: OS keyring MCP bearer token removal.
+    DeleteDomainMcpToken,
     /// Agent registry deletion: secret env entries under `acp/<id>/env/<KEY>`
     /// that failed to delete.
     DeleteAgentEnvKeys,
@@ -33,7 +36,8 @@ impl CleanupStep {
             Self::PersistRemoval => "persist_removal",
             Self::StopAndJoin => "stop_and_join",
             Self::DeleteA2aToken => "delete_a2a_token",
-            Self::DeleteAgentDir => "delete_agent_dir",
+            Self::DeleteDomainAgentDir => "delete_domain_agent_dir",
+            Self::DeleteDomainMcpToken => "delete_domain_mcp_token",
             Self::DeleteAgentEnvKeys => "delete_agent_env_keys",
         }
     }
@@ -54,12 +58,11 @@ pub trait DutCleanupOps {
     fn persist_removal(&mut self, dut_id: &str) -> Result<(), String>;
     fn stop_and_join(&mut self, dut_id: &str);
     fn delete_a2a_token(&mut self, dut_id: &str) -> Result<(), String>;
-    fn delete_agent_dir(&mut self, dut_id: &str) -> Result<(), String>;
     fn record_pending_cleanup(&mut self, dut_id: &str, step: CleanupStep, reason: &str);
 }
 
 /// Run DUT removal in the strict order:
-/// strip MCP -> persist removal -> stop & join -> delete A2A token -> delete agent dir.
+/// strip MCP -> persist removal -> stop & join -> delete A2A token.
 pub fn run_remove_dut(ops: &mut dyn DutCleanupOps, dut_id: &str) -> Result<RemoveOutcome, String> {
     let mut outcome = RemoveOutcome {
         dut_id: dut_id.to_owned(),
@@ -85,14 +88,6 @@ pub fn run_remove_dut(ops: &mut dyn DutCleanupOps, dut_id: &str) -> Result<Remov
         ops.record_pending_cleanup(dut_id, CleanupStep::DeleteA2aToken, &error);
     }
     outcome.steps.push(CleanupStep::DeleteA2aToken);
-    if let Err(error) = ops.delete_agent_dir(dut_id) {
-        outcome.complete = false;
-        outcome
-            .warnings
-            .push(format!("failed to delete agent directory: {error}"));
-        ops.record_pending_cleanup(dut_id, CleanupStep::DeleteAgentDir, &error);
-    }
-    outcome.steps.push(CleanupStep::DeleteAgentDir);
     Ok(outcome)
 }
 
@@ -186,16 +181,68 @@ pub fn append_agent_env_pending_cleanup(
     save_pending_cleanup(work_dir, &entries)
 }
 
-#[must_use]
-pub fn agent_dut_probe_path(work_dir: &Path, dut_id: &str) -> Option<PathBuf> {
-    let key = duthub_core::store::agent_dut_key(dut_id)?;
-    Some(work_dir.join("agent").join("dut").join(key))
+/// Executor seams for [`run_remove_domain`].
+pub trait DomainCleanupOps {
+    fn strip_mcp(&mut self, domain_id: &str) -> bool;
+    fn persist_removal(&mut self, domain_id: &str) -> Result<(), String>;
+    /// Stop and join the domain's hosted Agent worker. Returns `true` when safe to delete
+    /// the domain Agent directory (`NotRunning` or `Joined`), `false` on `TimedOut`.
+    fn stop_and_join(&mut self, domain_id: &str) -> bool;
+    fn delete_agent_dir(&mut self, domain_id: &str) -> Result<(), String>;
+    fn record_pending_cleanup(&mut self, domain_id: &str, step: CleanupStep, reason: &str);
 }
 
-pub fn delete_agent_dir_idempotent(work_dir: &Path, dut_id: &str) -> Result<(), String> {
-    let Some(path) = agent_dut_probe_path(work_dir, dut_id) else {
+/// Run domain removal in the strict order:
+/// strip domain MCP -> persist removal (reparent children/DUTs + remove binding) ->
+/// stop & join domain Agent -> delete domain Agent directory (only if stopped cleanly).
+pub fn run_remove_domain(
+    ops: &mut dyn DomainCleanupOps,
+    domain_id: &str,
+) -> Result<RemoveOutcome, String> {
+    let mut outcome = RemoveOutcome {
+        dut_id: domain_id.to_owned(),
+        steps: Vec::new(),
+        warnings: Vec::new(),
+        complete: true,
+    };
+    if !ops.strip_mcp(domain_id) {
+        return Err("failed to strip domain MCP endpoint; removal aborted".into());
+    }
+    outcome.steps.push(CleanupStep::StripMcp);
+    ops.persist_removal(domain_id).map_err(|error| {
+        format!("failed to persist domain removal; aborted before stopping actors: {error}")
+    })?;
+    outcome.steps.push(CleanupStep::PersistRemoval);
+    let joined = ops.stop_and_join(domain_id);
+    outcome.steps.push(CleanupStep::StopAndJoin);
+    if !joined {
+        let reason = "domain agent stop timed out; deferred agent directory deletion";
+        outcome.complete = false;
+        outcome.warnings.push(reason.to_owned());
+        ops.record_pending_cleanup(domain_id, CleanupStep::DeleteDomainAgentDir, reason);
+        return Ok(outcome);
+    }
+    if let Err(error) = ops.delete_agent_dir(domain_id) {
+        outcome.complete = false;
+        outcome
+            .warnings
+            .push(format!("failed to delete domain agent directory: {error}"));
+        ops.record_pending_cleanup(domain_id, CleanupStep::DeleteDomainAgentDir, &error);
+    }
+    outcome.steps.push(CleanupStep::DeleteDomainAgentDir);
+    Ok(outcome)
+}
+
+#[must_use]
+pub fn agent_domain_probe_path(work_dir: &Path, domain_id: &str) -> Option<PathBuf> {
+    let key = duthub_core::store::agent_domain_key(domain_id)?;
+    Some(work_dir.join("agent").join("domain").join(key))
+}
+
+pub fn delete_domain_agent_dir_idempotent(work_dir: &Path, domain_id: &str) -> Result<(), String> {
+    let Some(path) = agent_domain_probe_path(work_dir, domain_id) else {
         return Err(format!(
-            "DUT ID {dut_id:?} cannot map to an agent directory"
+            "domain ID {domain_id:?} cannot map to an agent directory"
         ));
     };
     match std::fs::remove_dir_all(&path) {
@@ -216,6 +263,33 @@ pub fn retry_pending_cleanup(work_dir: &Path, secrets: &dyn SecretStore) -> (usi
     let mut failures = Vec::new();
     let mut remaining = Vec::new();
     for entry in entries {
+        if entry.step == CleanupStep::DeleteDomainAgentDir.key() {
+            match delete_domain_agent_dir_idempotent(work_dir, &entry.dut_id) {
+                Ok(()) => completed += 1,
+                Err(reason) => {
+                    failures.push(format!(
+                        "domain {} pending cleanup retry failed: {reason}",
+                        entry.dut_id
+                    ));
+                    remaining.push(PendingCleanupEntry { reason, ..entry });
+                }
+            }
+            continue;
+        }
+        if entry.step == CleanupStep::DeleteDomainMcpToken.key() {
+            match duthub_core::keys::delete_mcp_token_with(secrets, &entry.dut_id) {
+                Ok(()) => completed += 1,
+                Err(err) => {
+                    let reason = format!("MCP token delete failed: {err}");
+                    failures.push(format!(
+                        "credential {} pending cleanup retry failed: {reason}",
+                        entry.dut_id
+                    ));
+                    remaining.push(PendingCleanupEntry { reason, ..entry });
+                }
+            }
+            continue;
+        }
         if entry.step == CleanupStep::DeleteAgentEnvKeys.key() {
             if entry.env_keys.is_empty() {
                 completed += 1;
@@ -248,18 +322,10 @@ pub fn retry_pending_cleanup(work_dir: &Path, secrets: &dyn SecretStore) -> (usi
             }
             continue;
         }
-        let token_result =
-            duthub_core::keys::delete_secret_with(secrets, "a2a", &entry.dut_id, "a2a");
-        let dir_result = delete_agent_dir_idempotent(work_dir, &entry.dut_id);
-        match (token_result, dir_result) {
-            (Ok(()), Ok(())) => completed += 1,
-            (token_result, dir_result) => {
-                let reason = match (token_result, dir_result) {
-                    (Err(token), Ok(())) => format!("A2A token delete failed: {token}"),
-                    (Ok(()), Err(dir)) => dir,
-                    (Err(token), Err(dir)) => format!("{dir}; A2A token delete failed: {token}"),
-                    (Ok(()), Ok(())) => unreachable!("matched above"),
-                };
+        match duthub_core::keys::delete_secret_with(secrets, "a2a", &entry.dut_id, "a2a") {
+            Ok(()) => completed += 1,
+            Err(token) => {
+                let reason = format!("A2A token delete failed: {token}");
                 failures.push(format!(
                     "DUT {} pending cleanup retry failed: {reason}",
                     entry.dut_id

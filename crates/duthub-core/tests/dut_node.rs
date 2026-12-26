@@ -18,6 +18,7 @@ fn sample_dut(id: &str, port: &str) -> DutConfig {
     DutConfig {
         id: id.into(),
         name: format!("Board {id}"),
+        domain_id: None,
         serial: SerialConfig {
             host: "local".into(),
             port: port.into(),
@@ -112,6 +113,9 @@ fn dut_node_aggregates_all_channels_and_plans_recipes() {
         alerts_by_dut: BTreeMap::new(),
         disabled_mcp_duts: BTreeSet::new(),
         mcp_loopback_only_duts: BTreeSet::new(),
+        domains: Vec::new(),
+        disabled_mcp_domains: BTreeSet::new(),
+        mcp_loopback_only_domains: BTreeSet::new(),
         duts: vec![dut],
     };
 
@@ -171,6 +175,9 @@ fn missing_relay_returns_unavailable_error() {
         alerts_by_dut: BTreeMap::new(),
         disabled_mcp_duts: BTreeSet::new(),
         mcp_loopback_only_duts: BTreeSet::new(),
+        domains: Vec::new(),
+        disabled_mcp_domains: BTreeSet::new(),
+        mcp_loopback_only_domains: BTreeSet::new(),
         duts: vec![sample_dut("board-bare", "COM9")],
     };
     let node = DutNode::new(&file, &file.duts[0]);
@@ -216,6 +223,9 @@ fn validate_node_resources_detects_cross_dut_conflicts() {
         alerts_by_dut: BTreeMap::new(),
         disabled_mcp_duts: BTreeSet::new(),
         mcp_loopback_only_duts: BTreeSet::new(),
+        domains: Vec::new(),
+        disabled_mcp_domains: BTreeSet::new(),
+        mcp_loopback_only_domains: BTreeSet::new(),
         duts: vec![a, b],
     };
 

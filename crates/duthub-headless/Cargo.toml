@@ -30,6 +30,7 @@ duthub-sandbox = { path = "../duthub-sandbox" }
 duthub-tooldown = { path = "../duthub-tooldown" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
 tracing.workspace = true
