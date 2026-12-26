@@ -157,7 +157,7 @@ pub async fn run_bridge(
     }
 }
 
-async fn connect_or_autostart(
+pub(crate) async fn connect_or_autostart(
     config_dir: &Path,
     explicit_workdir: Option<&Path>,
     autostart: bool,

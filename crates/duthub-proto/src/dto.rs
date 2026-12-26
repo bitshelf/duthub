@@ -180,6 +180,15 @@ pub struct McpStatusDto {
     /// bind mode so clients can show per-DUT endpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan_ip: Option<String>,
+    /// All usable IPv4 network interfaces currently UP on the daemon host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_interfaces: Vec<duthub_core::net::HostNetworkInterface>,
+    /// Executable path on the daemon host used to launch `mcp-stdio`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdio_command: Option<String>,
+    /// Optional `--config-dir <path>` override when the daemon uses a non-default config root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdio_config_dir: Option<String>,
     pub listeners: Vec<McpListenerStatusDto>,
 }
 
@@ -235,6 +244,73 @@ pub fn mcp_client_url(port: u16, lan_ip: Option<IpAddr>) -> String {
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
     let addr = SocketAddr::new(ip, port);
     format!("http://{addr}/mcp")
+}
+
+/// Format an MCP Streamable HTTP URL for an explicit IP or hostname.
+///
+/// Blank, loopback, or wildcard values fall back to `127.0.0.1`.
+#[must_use]
+pub fn mcp_http_url_for_host(port: u16, host: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return format!("http://127.0.0.1:{port}/mcp");
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        let effective = if ip.is_unspecified() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            ip
+        };
+        return format!("http://{}/mcp", SocketAddr::new(effective, port));
+    }
+    format!("http://{trimmed}:{port}/mcp")
+}
+
+/// Build CLI arguments for the direct-IPC `duthub mcp-stdio` command.
+#[must_use]
+pub fn mcp_stdio_args(
+    dut_id: Option<&str>,
+    domain_id: Option<&str>,
+    config_dir: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec!["mcp-stdio".to_owned()];
+    if let Some(id) = dut_id.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--dut".to_owned());
+        args.push(id.to_owned());
+    } else if let Some(id) = domain_id.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--domain".to_owned());
+        args.push(id.to_owned());
+    } else {
+        args.push("--domain".to_owned());
+        args.push("root".to_owned());
+    }
+    if let Some(dir) = config_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--config-dir".to_owned());
+        args.push(dir.to_owned());
+    }
+    args
+}
+
+/// Generate a formatted `.mcp.json` fragment for direct local IPC `stdio` access.
+#[must_use]
+pub fn mcp_stdio_config(server_name: &str, command: &str, args: &[String]) -> String {
+    let value = serde_json::json!({
+        "mcpServers": {
+            server_name: {
+                "type": "stdio",
+                "command": command,
+                "args": args,
+            },
+        },
+    });
+    let mut text =
+        serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{\"mcpServers\":{}}".to_owned());
+    text.push('\n');
+    text
 }
 
 /// Generate a formatted `.mcp.json` fragment for one MCP listener.

@@ -33,6 +33,7 @@ serde_json.workspace = true
 subtle.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing.workspace = true
+tracing-subscriber.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 

@@ -1485,6 +1485,10 @@ pub struct McpServerCore {
     listener_endpoint: Option<SocketAddr>,
     /// Scope bound to this listener (`Domain` for root/custom domains, `Dut` for single-DUT endpoints).
     listener_scope: EndpointScope,
+    /// Direct local-IPC `stdio` mode: resolves missing HTTP request parts to
+    /// `Principal::LocalAdmin` while keeping `access` active for leases, audit,
+    /// and strict non-root scope enforcement. HTTP listeners always keep `false`.
+    direct_stdio: bool,
     /// Evidence-only server (A2A): tool calls outside [`EVIDENCE_TOOL_NAMES`]
     /// are rejected even when they are otherwise plan-safe reads.
     evidence_scope: bool,
@@ -1509,6 +1513,7 @@ impl std::fmt::Debug for McpServerCore {
             .field("has_access", &self.access.is_some())
             .field("listener_endpoint", &self.listener_endpoint)
             .field("listener_scope", &self.listener_scope)
+            .field("direct_stdio", &self.direct_stdio)
             .field("evidence_scope", &self.evidence_scope)
             .field("has_notifier", &self.notifier.is_some())
             .finish_non_exhaustive()
@@ -1523,6 +1528,7 @@ impl McpServerCore {
             workflows: Arc::default(),
             listener_endpoint: None,
             listener_scope: EndpointScope::root_domain(),
+            direct_stdio: false,
             evidence_scope: false,
             notifier: None,
             max_binary_resource_bytes: DEFAULT_MAX_BINARY_RESOURCE_BYTES,
@@ -1540,6 +1546,47 @@ impl McpServerCore {
         server.listener_scope = EndpointScope::dut(dut_id);
         server.evidence_scope = true;
         server
+    }
+
+    /// Scoped direct-IPC `stdio` server attached over the daemon's local pipe/socket.
+    ///
+    /// Keeps `access` attached so control leases, manual takeover, and audit
+    /// events are shared with HTTP listeners and the GUI while strictly enforcing
+    /// `scope` (DUT isolation, custom-domain action caps, and ADB serial filtering).
+    #[must_use]
+    pub fn for_direct_stdio(
+        state: Arc<dyn McpState>,
+        access: Option<Arc<AccessContext>>,
+        scope: EndpointScope,
+        notifier: Option<Arc<dyn UserNotifier>>,
+        max_binary_resource_bytes: u64,
+    ) -> Self {
+        Self::new(state, access)
+            .with_listener_scope(scope)
+            .with_direct_stdio(true)
+            .with_user_notifier(notifier)
+            .with_max_binary_resource_bytes(max_binary_resource_bytes)
+    }
+
+    fn with_direct_stdio(mut self, direct_stdio: bool) -> Self {
+        self.direct_stdio = direct_stdio;
+        self
+    }
+
+    pub(crate) fn is_direct_stdio(&self) -> bool {
+        self.direct_stdio
+    }
+
+    fn listener_scope_allows_action(&self, action: DutAction) -> bool {
+        match &self.listener_scope {
+            EndpointScope::Dut { .. } => DutAction::DEDICATED_ENDPOINT_ACTIONS.contains(&action),
+            EndpointScope::Domain { domain_id } if domain_id == ROOT_DOMAIN_ID => true,
+            EndpointScope::Domain { domain_id } => self
+                .state
+                .domain_topology()
+                .effective_actions(domain_id)
+                .contains(&action),
+        }
     }
 
     pub(crate) fn with_listener_endpoint(mut self, endpoint: Option<SocketAddr>) -> Self {
@@ -1685,6 +1732,9 @@ impl McpServerCore {
         if let Some(principal) = principal_in_context(context) {
             return Ok(principal);
         }
+        if self.direct_stdio {
+            return Ok(Principal::LocalAdmin);
+        }
         if self.has_access() {
             return Err(unauthorized_error("", "read"));
         }
@@ -1803,7 +1853,9 @@ impl McpServerCore {
     fn workspace_url_paths(&self, canonical: &str) -> (String, Option<String>) {
         let encoded = encode_virtual_url_path(canonical);
         let download_path = format!("/workspace/files/{encoded}");
-        let download_url = (self.has_access() || self.listener_endpoint.is_some()).then(|| {
+        let download_url = ((!self.direct_stdio && self.has_access())
+            || self.listener_endpoint.is_some())
+        .then(|| {
             let base = self.listener_endpoint.map_or_else(
                 || "http://127.0.0.1:8797".to_owned(),
                 |ep| format!("http://{ep}"),
@@ -1818,7 +1870,7 @@ impl McpServerCore {
         principal: &Principal,
     ) -> Option<std::collections::HashSet<String>> {
         let access = self.access.as_ref()?;
-        if matches!(principal, Principal::LocalAdmin) {
+        if matches!(principal, Principal::LocalAdmin) && self.listener_scope.is_root_domain() {
             return None;
         }
         Some(
@@ -1827,10 +1879,11 @@ impl McpServerCore {
                 .iter()
                 .filter(|dut| {
                     self.listener_in_scope_for_dut(&dut.dut_id)
-                        && access
-                            .auth
-                            .authorize(principal, &dut.dut_id, DutAction::Read)
-                            .is_ok()
+                        && (matches!(principal, Principal::LocalAdmin)
+                            || access
+                                .auth
+                                .authorize(principal, &dut.dut_id, DutAction::Read)
+                                .is_ok())
                 })
                 .filter_map(|dut| {
                     self.state
@@ -1919,7 +1972,7 @@ impl McpServerCore {
         dut_id: &str,
         action: DutAction,
     ) -> Result<(), rmcp::ErrorData> {
-        if !self.listener_in_scope_for_dut(dut_id) {
+        if !self.listener_in_scope_for_dut(dut_id) || !self.listener_scope_allows_action(action) {
             return Err(unauthorized_error(dut_id, action.as_str()));
         }
         let Some(access) = &self.access else {
@@ -1944,7 +1997,9 @@ impl McpServerCore {
 
     fn has_domain_grant(&self, principal: &Principal, domain_id: &str, action: DutAction) -> bool {
         let write = action != DutAction::Read;
-        if !self.listener_in_scope_for_domain(domain_id, write) {
+        if !self.listener_in_scope_for_domain(domain_id, write)
+            || !self.listener_scope_allows_action(action)
+        {
             return false;
         }
         let Some(access) = &self.access else {
@@ -1983,7 +2038,7 @@ impl McpServerCore {
     }
 
     fn has_grant(&self, principal: &Principal, dut_id: &str, action: DutAction) -> bool {
-        if !self.listener_in_scope_for_dut(dut_id) {
+        if !self.listener_in_scope_for_dut(dut_id) || !self.listener_scope_allows_action(action) {
             return false;
         }
         self.access
@@ -2153,13 +2208,7 @@ impl McpServerCore {
         if !self.listener_in_scope_for_dut(dut_id) {
             return Err(unauthorized_error(dut_id, ANY_WRITE));
         }
-        let Some(access) = &self.access else {
-            return Ok(());
-        };
-        if matches!(principal, Principal::LocalAdmin) {
-            return Ok(());
-        }
-        for action in [
+        let write_actions = [
             DutAction::SerialWrite,
             DutAction::Adb,
             DutAction::Relay,
@@ -2168,7 +2217,21 @@ impl McpServerCore {
             DutAction::Flash,
             DutAction::Probe,
             DutAction::Hid,
-        ] {
+        ];
+        if !write_actions
+            .iter()
+            .copied()
+            .any(|action| self.listener_scope_allows_action(action))
+        {
+            return Err(unauthorized_error(dut_id, ANY_WRITE));
+        }
+        let Some(access) = &self.access else {
+            return Ok(());
+        };
+        if matches!(principal, Principal::LocalAdmin) {
+            return Ok(());
+        }
+        for action in write_actions {
             if access.auth.authorize(principal, dut_id, action).is_ok() {
                 return Ok(());
             }
@@ -2240,7 +2303,12 @@ impl McpServerCore {
         let Some(access) = &self.access else {
             return Ok(());
         };
-        if let Principal::Agent { credential_id, .. } = principal {
+        let credential_id = match principal {
+            Principal::Agent { credential_id, .. } => Some(credential_id.as_str()),
+            Principal::LocalAdmin if self.direct_stdio => Some("local-admin"),
+            Principal::LocalAdmin => None,
+        };
+        if let Some(credential_id) = credential_id {
             access
                 .lease
                 .validate_agent_lease(dut_id, lease_id, credential_id)

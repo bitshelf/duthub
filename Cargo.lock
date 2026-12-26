@@ -2503,6 +2503,7 @@ dependencies = [
  "duthub-core",
  "duthub-hid",
  "keyring",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
@@ -2626,6 +2627,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "zeroize",
 ]

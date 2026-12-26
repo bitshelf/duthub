@@ -343,9 +343,10 @@ impl Workflows {
 
 impl McpServerCore {
     /// File uploads need an authenticated HTTP listener and the experimental
-    /// switch; stdio and evidence snapshots never advertise them.
+    /// switch; direct stdio and evidence snapshots never advertise them.
     pub(crate) fn files_enabled(&self) -> bool {
         !self.evidence_scope
+            && !self.is_direct_stdio()
             && self
                 .access
                 .as_ref()

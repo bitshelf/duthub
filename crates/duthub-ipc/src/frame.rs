@@ -66,6 +66,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FrameStream<S> {
         )
     }
 
+    /// Unwrap the raw buffered reader and writer halves for protocol upgrades
+    /// without losing bytes already buffered inside [`BufReader`].
+    #[must_use]
+    pub fn into_parts(self) -> (BufReader<tokio::io::ReadHalf<S>>, tokio::io::WriteHalf<S>) {
+        (self.reader, self.writer)
+    }
+
     /// Read one [`ClientFrame`], returning `Ok(None)` on clean EOF.
     pub async fn read_client_frame(&mut self) -> Result<Option<ClientFrame>, IpcError> {
         let Some(line) = read_bounded_line(&mut self.reader, &mut self.buf).await? else {

@@ -28,6 +28,7 @@ async fn client_disconnect_and_reconnect_preserves_serial_session_and_log_growth
             secrets: Arc::new(MemorySecretStore::default()),
             hid_backend: None,
             control_backend: None,
+            network_provider: None,
             start_protocol_servers: false,
             start_device_watchers: false,
             demo_delay_ms: 15,

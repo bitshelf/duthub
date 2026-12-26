@@ -30,6 +30,7 @@ fn is_daemon_invocation(args: &[String]) -> bool {
             "daemon"
                 | "--daemon"
                 | "bridge"
+                | "mcp-stdio"
                 | "--status"
                 | "--stop"
                 | "--idle-secs"

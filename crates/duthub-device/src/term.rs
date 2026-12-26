@@ -389,8 +389,8 @@ impl TerminalEmulator {
     }
 
     /// Capture a live snapshot with a caller-supplied row limit.
-    #[tracing::instrument(name = "serial.snapshot", skip_all)]
     #[optimize(speed)]
+    #[tracing::instrument(name = "serial.snapshot", skip_all)]
     pub fn snapshot_scrollback(&mut self, max_rows: usize) -> ScreenSnapshot {
         self.term.scroll_viewport(ScrollViewport::Bottom);
         let screen_rows = self.screen_lines();

@@ -90,7 +90,7 @@ impl DaemonCore {
         let duts = self.config().duts();
         let settings = self.config().settings();
         let topology = DomainTopology::from_duts(&duts);
-        let lan_ip = crate::detect_lan_ipv4();
+        let lan_ip = self.preferred_lan_ipv4();
         let handles = lock_unpoisoned(self.mcp_handles());
 
         let mut ordered = Vec::new();
@@ -966,6 +966,7 @@ mod tests {
             secrets: std::sync::Arc::new(duthub_core::keys::MemorySecretStore::new()),
             hid_backend: None,
             control_backend: None,
+            network_provider: None,
             start_protocol_servers: false,
             start_device_watchers: false,
             demo_delay_ms: 1,

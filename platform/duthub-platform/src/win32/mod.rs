@@ -7,6 +7,7 @@ pub(crate) mod console_probe;
 #[cfg(feature = "hid")]
 pub(crate) mod hid;
 pub(crate) mod job;
+pub(crate) mod net;
 pub(crate) mod parent;
 pub(crate) mod pipe;
 pub(crate) mod process;

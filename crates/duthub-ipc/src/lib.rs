@@ -184,4 +184,35 @@ mod tests {
         remove_daemon_record(tmp.path());
         assert_eq!(read_daemon_record(tmp.path()).expect("read empty"), None);
     }
+
+    #[tokio::test]
+    async fn frame_stream_into_parts_preserves_pipelined_bytes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut client, server) = tokio::io::duplex(4096);
+        let req = ClientFrame::Request {
+            v: IPC_PROTO_VERSION,
+            id: 1,
+            method: Method::McpStdioAttach,
+            params: serde_json::json!({}),
+        };
+        let mut payload = duthub_proto::encode_client_frame(&req).expect("encode");
+        payload.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}\n");
+        client.write_all(payload.as_bytes()).await.expect("write");
+        client.flush().await.expect("flush");
+
+        let mut framed = FrameStream::new(server);
+        let decoded = framed
+            .read_client_frame()
+            .await
+            .expect("read frame")
+            .expect("frame present");
+        assert_eq!(decoded, req);
+
+        let (mut reader, _writer) = framed.into_parts();
+        let mut rest = String::new();
+        drop(client);
+        reader.read_to_string(&mut rest).await.expect("read rest");
+        assert_eq!(rest, "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}\n");
+    }
 }

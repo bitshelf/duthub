@@ -4,6 +4,7 @@
 pub mod agent_panel;
 pub mod connection;
 pub mod domains;
+pub mod mcp_endpoint;
 pub mod relay;
 pub mod serial_settings;
 pub mod settings;
@@ -150,6 +151,8 @@ pub struct ConnectionUiState {
     /// Per-DUT `.mcp.json` exports; the daemon is the only source of the
     /// plaintext Bearer token (general config snapshots redact it).
     pub dut_mcp_export_cache: HashMap<String, ExportedClientConfigDto>,
+    /// Selected popup MCP endpoint/transport per DUT (display-only; never marks dirty).
+    pub dut_mcp_targets: HashMap<String, mcp_endpoint::McpDisplayTarget>,
     pub a2a_cache: HashMap<String, (String, Option<String>, Option<String>)>,
     pub cache_refresh_gen: u64,
     pub sandbox_refresh_started: Option<Instant>,
@@ -265,6 +268,8 @@ pub struct SettingsUiState {
     pub domain_draft_actions: Option<Vec<String>>,
     /// Per-domain `.mcp.json` exports cached on demand (`config.get` redacts tokens).
     pub domain_mcp_export_cache: HashMap<String, ExportedClientConfigDto>,
+    /// Selected popup MCP endpoint/transport per domain (shared by Settings → MCP & Domains).
+    pub domain_mcp_targets: HashMap<String, mcp_endpoint::McpDisplayTarget>,
     /// Domain whose `.mcp.json` preview block is expanded.
     pub expanded_domain_mcp_config: Option<String>,
     /// Domain ID awaiting inline delete confirmation.
@@ -300,6 +305,7 @@ impl SettingsUiState {
         self.domain_draft_parent = None;
         self.domain_draft_actions = None;
         self.domain_mcp_export_cache.clear();
+        self.domain_mcp_targets.clear();
         self.expanded_domain_mcp_config = None;
         self.pending_delete_domain_id = None;
     }
@@ -341,6 +347,7 @@ impl Default for ConnectionUiState {
             heartbeat_cache: HashMap::new(),
             lease_cache: HashMap::new(),
             dut_mcp_export_cache: HashMap::new(),
+            dut_mcp_targets: HashMap::new(),
             a2a_cache: HashMap::new(),
             cache_refresh_gen: 0,
             sandbox_refresh_started: None,
@@ -372,6 +379,7 @@ impl ConnectionUiState {
         self.heartbeat_cache.clear();
         self.lease_cache.clear();
         self.dut_mcp_export_cache.clear();
+        self.dut_mcp_targets.clear();
         self.a2a_cache.clear();
         self.cache_refresh_gen = self.cache_refresh_gen.wrapping_add(1);
         self.sandbox_refresh_started = None;
@@ -671,10 +679,24 @@ pub fn config_block(
         )
 }
 
-/// Resolve the active server's real LAN IP address (`mcp_status.lan_ip`, then
-/// `advertised_host`, then the SSH remote host).
+/// Resolve the active server's real LAN IP address (`network_interfaces`,
+/// `mcp_status.lan_ip`, `advertised_host`, then the SSH remote host).
 #[must_use]
 pub fn detected_lan_ip(w: &Workbench) -> Option<String> {
+    if let Some(ip) = w
+        .mcp_status
+        .as_ref()
+        .and_then(|s| {
+            s.network_interfaces
+                .iter()
+                .find(|i| i.kind == duthub_core::net::NetworkKind::Lan)
+                .map(|i| i.ip.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "127.0.0.1" && *s != "localhost" && *s != "0.0.0.0")
+    {
+        return Some(ip.to_owned());
+    }
     if let Some(ip) = w
         .mcp_status
         .as_ref()

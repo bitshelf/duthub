@@ -519,7 +519,11 @@ impl FromContextPart<ToolCallContext<'_, McpServerCore>> for CurrentPrincipal {
             .as_request_context()
             .extensions
             .get::<http::request::Parts>();
-        principal_from_parts(parts, context.service.has_access()).map(CurrentPrincipal)
+        principal_from_parts(
+            parts,
+            context.service.has_access() && !context.service.is_direct_stdio(),
+        )
+        .map(CurrentPrincipal)
     }
 }
 

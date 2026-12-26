@@ -9,7 +9,7 @@ use duthub_core::model::{
     CaptureDevice, CaptureInput, DEFAULT_AUX_CAPTURE_DESC, DEFAULT_CAMERA_CAPTURE_DESC,
     DEFAULT_HDMI_CAPTURE_DESC, DutA2aConfig, DutConfig, McpConfig, RelayConfig, SerialConfig,
 };
-use duthub_proto::dto::{VideoModesDto, mcp_client_config, mcp_client_url, mcp_server_name};
+use duthub_proto::dto::VideoModesDto;
 use gpui_kit::component::Disableable;
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::button::Button;
@@ -29,9 +29,13 @@ use crate::inputs::{
 use crate::theme::{MONO_FONT, Palette};
 use crate::workbench::Workbench;
 
+use super::mcp_endpoint::{
+    McpDisplayTarget, McpPickerScope, available_interfaces, build_mcp_client_snippet,
+    render_mcp_target_picker, resolve_effective_target,
+};
 use super::{
     BAUD_OPTIONS, ConnectionPanel, NewDutDraft, alerts_panel, config_block, connection_agent_panel,
-    connection_lease_action, detected_lan_ip, endpoint_copy_row, relay_panel, setting_row,
+    connection_lease_action, endpoint_copy_row, relay_panel, setting_row,
 };
 
 fn conn_form_binding(scope: Option<String>) -> FormBinding<'static, Workbench> {
@@ -1715,12 +1719,36 @@ fn mcp_panel(
                 .map_or(w.settings.agent_access.http_port, |s| s.main_port)
         });
         let lan_enabled = w.settings.agent_access.lan_access;
-        let lan_ip = if lan_enabled && !loopback_only {
-            detected_lan_ip(w)
-        } else {
-            None
-        };
-        if lan_enabled && !loopback_only && lan_ip.is_none() {
+        let network_enabled = lan_enabled && !loopback_only;
+        let interfaces = available_interfaces(w);
+        let remote_target = w.core.target();
+        let is_remote = remote_target.address.is_some();
+        let effective_target = resolve_effective_target(
+            w.conn.dut_mcp_targets.get(&dut.id),
+            network_enabled,
+            is_remote,
+            remote_target.address.as_deref(),
+            &interfaces,
+        );
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(subtle(i18n::label("mcpAccessTarget"), p))
+                .child(render_mcp_target_picker(
+                    w,
+                    "dut-mcp-ip-picker",
+                    McpPickerScope::Dut(&dut.id),
+                    &effective_target,
+                    effective_port,
+                    network_enabled,
+                    &interfaces,
+                    p,
+                    cx,
+                )),
+        );
+        if network_enabled && interfaces.is_empty() {
             body = body.child(subtle(i18n::label("mcpLanNoIp"), p));
         }
 
@@ -1733,7 +1761,7 @@ fn mcp_panel(
         let expanded = w.conn.expanded_mcp_config.as_deref() == Some(dut.id.as_str());
         let toggle_dut = dut.id.clone();
         let mut token_area = div().flex().flex_col().gap(px(4.)).py(px(2.));
-        if token.is_none() {
+        if token.is_none() && !matches!(effective_target, McpDisplayTarget::Stdio) {
             token_area = token_area.child(
                 div()
                     .text_size(px(11.))
@@ -1798,9 +1826,15 @@ fn mcp_panel(
 
         if expanded {
             let tok = token.clone().unwrap_or_default();
-            let lan_addr: Option<std::net::IpAddr> = lan_ip.as_deref().and_then(|s| s.parse().ok());
-            let config_url = mcp_client_url(effective_port, lan_addr);
-            let config_text = mcp_client_config(&mcp_server_name(&dut.id), &config_url, &tok);
+            let (stdio_cmd, stdio_cfg_dir) = w.resolved_stdio_command();
+            let config_text = build_mcp_client_snippet(
+                McpPickerScope::Dut(&dut.id),
+                &effective_target,
+                effective_port,
+                &tok,
+                &stdio_cmd,
+                stdio_cfg_dir.as_deref(),
+            );
             body = body.child(config_block(
                 "dut-mcp-config",
                 None,

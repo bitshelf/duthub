@@ -270,6 +270,8 @@ pub enum Method {
     // MCP & A2A
     #[serde(rename = "mcp.status")]
     McpStatus,
+    #[serde(rename = "mcp.stdio_attach")]
+    McpStdioAttach,
     #[serde(rename = "mcp.export_config")]
     McpExportConfig,
     #[serde(rename = "mcp.export_skill")]
@@ -674,6 +676,68 @@ mod tests {
             dto::mcp_client_config("duthub-board-a", "http://192.168.1.127:8798/mcp", "dth-tok");
         assert!(snippet.contains("http://192.168.1.127:8798/mcp"));
         assert!(snippet.contains("Bearer dth-tok"));
+    }
+
+    #[test]
+    fn mcp_stdio_attach_and_status_dto_backward_compatibility() {
+        let req = ClientFrame::Request {
+            v: IPC_PROTO_VERSION,
+            id: 99,
+            method: Method::McpStdioAttach,
+            params: serde_json::json!({ "dutId": "board-a" }),
+        };
+        let wire = encode_client_frame(&req).expect("encode mcp.stdio_attach");
+        assert!(wire.contains("\"mcp.stdio_attach\""), "{wire}");
+        assert_eq!(decode_client_frame(&wire).expect("decode"), req);
+
+        let legacy = r#"{"enabled":true,"lanAccess":true,"mainPort":8797,"listeners":[]}"#;
+        let status: dto::McpStatusDto = serde_json::from_str(legacy).expect("legacy McpStatusDto");
+        assert_eq!(
+            status.network_interfaces,
+            [] as [duthub_core::HostNetworkInterface; 0]
+        );
+        assert_eq!(status.stdio_command, None);
+        assert_eq!(status.stdio_config_dir, None);
+
+        let args = dto::mcp_stdio_args(Some("board-a"), None, Some("C:\\custom\\.duthub"));
+        assert_eq!(
+            args,
+            vec![
+                "mcp-stdio",
+                "--dut",
+                "board-a",
+                "--config-dir",
+                "C:\\custom\\.duthub"
+            ]
+        );
+        let cfg = dto::mcp_stdio_config("duthub-board-a", "duthub.exe", &args);
+        let parsed: serde_json::Value = serde_json::from_str(&cfg).expect("valid stdio json");
+        assert_eq!(parsed["mcpServers"]["duthub-board-a"]["type"], "stdio");
+        assert_eq!(
+            parsed["mcpServers"]["duthub-board-a"]["command"],
+            "duthub.exe"
+        );
+        assert!(
+            !cfg.contains("Authorization"),
+            "stdio snippet must omit token"
+        );
+
+        assert_eq!(
+            dto::mcp_http_url_for_host(8798, "100.92.14.8"),
+            "http://100.92.14.8:8798/mcp"
+        );
+        assert_eq!(
+            dto::mcp_http_url_for_host(8798, "0.0.0.0"),
+            "http://127.0.0.1:8798/mcp"
+        );
+        assert_eq!(
+            dto::mcp_http_url_for_host(8798, ""),
+            "http://127.0.0.1:8798/mcp"
+        );
+        assert_eq!(
+            dto::mcp_http_url_for_host(8798, "lab-box.local"),
+            "http://lab-box.local:8798/mcp"
+        );
     }
 
     #[test]

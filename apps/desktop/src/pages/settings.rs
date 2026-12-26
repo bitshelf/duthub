@@ -23,6 +23,10 @@ use crate::inputs::In;
 use crate::theme::{MONO_FONT, Palette};
 use crate::workbench::Workbench;
 
+use super::mcp_endpoint::{
+    McpDisplayTarget, McpPickerScope, available_interfaces, build_mcp_client_snippet,
+    render_mcp_target_picker, resolve_effective_target,
+};
 use super::{
     alert_source_label_key, detected_lan_ip, setting_row, settings_panel,
     settings_panel_with_header,
@@ -610,6 +614,10 @@ fn mcp_domains_summary_panel(
     }
     let domains = w.settings_ui.domains_cache.clone();
     let expanded = w.settings_ui.expanded_domain_mcp_config.clone();
+    let interfaces = available_interfaces(w);
+    let remote_target = w.core.target();
+    let is_remote = remote_target.address.is_some();
+    let (stdio_cmd, stdio_cfg_dir) = w.resolved_stdio_command();
 
     let mut body = div()
         .flex()
@@ -625,9 +633,36 @@ fn mcp_domains_summary_panel(
             dom.name.clone()
         };
         let is_expanded = expanded.as_deref() == Some(dom.id.as_str());
-        let export_dto = is_expanded
+        let network_enabled = if dom.is_root {
+            w.settings.agent_access.lan_access && w.settings.agent_access.enabled
+        } else {
+            w.settings.agent_access.lan_access && !dom.mcp.loopback_only
+        };
+        let effective_target = resolve_effective_target(
+            w.settings_ui.domain_mcp_targets.get(&dom.id),
+            network_enabled,
+            is_remote,
+            remote_target.address.as_deref(),
+            &interfaces,
+        );
+        let export_dto = (is_expanded && !matches!(effective_target, McpDisplayTarget::Stdio))
             .then(|| w.ensure_domain_mcp_export_cached(&dom.id))
             .flatten();
+        let picker = render_mcp_target_picker(
+            w,
+            &format!("mcp-sum-ip-picker-{}", dom.id),
+            McpPickerScope::Domain(&dom.id),
+            &effective_target,
+            dom.mcp.port,
+            network_enabled,
+            &interfaces,
+            p,
+            cx,
+        );
+        let copy_target = effective_target.clone();
+        let copy_port = dom.mcp.port;
+        let copy_stdio_cmd = stdio_cmd.clone();
+        let copy_stdio_cfg_dir = stdio_cfg_dir.clone();
         let cred_id = dom.mcp.credential_id.clone();
         let export_id = dom.id.clone();
         let open_id = dom.id.clone();
@@ -667,16 +702,7 @@ fn mcp_domains_summary_panel(
                                     "stopped"
                                 },
                                 p,
-                            ))
-                            .when_some(dom.mcp.url.as_ref(), |d, u| {
-                                d.child(
-                                    div()
-                                        .font_family(MONO_FONT)
-                                        .text_size(px(11.))
-                                        .text_color(p.muted)
-                                        .child(u.clone()),
-                                )
-                            }),
+                            )),
                     )
                     .child(
                         div()
@@ -732,14 +758,28 @@ fn mcp_domains_summary_panel(
                                         let expanding = !is_expanded;
                                         this.settings_ui.expanded_domain_mcp_config =
                                             expanding.then(|| export_id.clone());
-                                        if expanding
-                                            && let Some(dto) =
-                                                this.ensure_domain_mcp_export_cached(&export_id)
-                                        {
-                                            copy_text(cx, &dto.config_json);
-                                            this.status_toast = Some(
-                                                i18n::label("domainMcpConfigCopied").to_owned(),
-                                            );
+                                        if expanding {
+                                            let token =
+                                                if matches!(copy_target, McpDisplayTarget::Stdio) {
+                                                    Some(String::new())
+                                                } else {
+                                                    this.ensure_domain_mcp_export_cached(&export_id)
+                                                        .map(|dto| dto.token)
+                                                };
+                                            if let Some(tok) = token {
+                                                let text = build_mcp_client_snippet(
+                                                    McpPickerScope::Domain(&export_id),
+                                                    &copy_target,
+                                                    copy_port,
+                                                    &tok,
+                                                    &copy_stdio_cmd,
+                                                    copy_stdio_cfg_dir.as_deref(),
+                                                );
+                                                copy_text(cx, &text);
+                                                this.status_toast = Some(
+                                                    i18n::label("domainMcpConfigCopied").to_owned(),
+                                                );
+                                            }
                                         }
                                         cx.notify();
                                     },
@@ -765,8 +805,26 @@ fn mcp_domains_summary_panel(
                                 )
                             }),
                     ),
+            )
+            .child(picker);
+        let preview_token = if is_expanded {
+            if matches!(effective_target, McpDisplayTarget::Stdio) {
+                Some(String::new())
+            } else {
+                export_dto.as_ref().map(|dto| dto.token.clone())
+            }
+        } else {
+            None
+        };
+        if let Some(tok) = preview_token {
+            let preview = build_mcp_client_snippet(
+                McpPickerScope::Domain(&dom.id),
+                &effective_target,
+                dom.mcp.port,
+                &tok,
+                &stdio_cmd,
+                stdio_cfg_dir.as_deref(),
             );
-        if let Some(dto) = export_dto {
             card = card.child(
                 div()
                     .p(px(8.))
@@ -775,7 +833,7 @@ fn mcp_domains_summary_panel(
                     .font_family(MONO_FONT)
                     .text_size(px(11.))
                     .text_color(p.term_fg)
-                    .child(dto.config_json),
+                    .child(preview),
             );
         }
         body = body.child(card);

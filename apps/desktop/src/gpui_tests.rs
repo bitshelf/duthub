@@ -2087,3 +2087,149 @@ fn target_switch_resets_domain_caches_and_quick_create_state(cx: &mut TestAppCon
         assert!(!wb.conn.quick_domain_creating);
     });
 }
+
+#[gpui_kit::test]
+fn connection_mcp_ip_popup_defaults_to_lan_switches_targets_without_dirty_and_respects_loopback(
+    cx: &mut TestAppContext,
+) {
+    use crate::pages::mcp_endpoint::{McpDisplayTarget, resolve_effective_target};
+    use duthub_core::net::{HostNetworkInterface, NetworkKind};
+    use duthub_proto::dto::McpStatusDto;
+
+    let harness = open_test_workbench(cx);
+    let interfaces = vec![
+        HostNetworkInterface {
+            ip: "192.168.1.105".into(),
+            name: "WLAN".into(),
+            description: String::new(),
+            kind: NetworkKind::Lan,
+            provider: None,
+        },
+        HostNetworkInterface {
+            ip: "100.92.14.8".into(),
+            name: "Tailscale".into(),
+            description: String::new(),
+            kind: NetworkKind::Overlay,
+            provider: Some("Tailscale".into()),
+        },
+    ];
+
+    harness.workbench.update(cx, |wb, cx| {
+        wb.duts = vec![sample_dut("dut-a", "Board Alpha")];
+        wb.selected_dut_id = Some("dut-a".to_owned());
+        wb.settings.agent_access.lan_access = true;
+        wb.mcp_status = Some(McpStatusDto {
+            enabled: true,
+            lan_access: true,
+            main_port: 8797,
+            advertised_host: Some("192.168.1.105".into()),
+            lan_ip: Some("192.168.1.105".into()),
+            network_interfaces: interfaces.clone(),
+            stdio_command: Some("D:\\duthub.exe".into()),
+            stdio_config_dir: None,
+            listeners: Vec::new(),
+        });
+        wb.conn.dut_mcp_export_cache.insert(
+            "dut-a".to_owned(),
+            duthub_proto::dto::ExportedClientConfigDto {
+                server_name: "duthub-dut-a".to_owned(),
+                url: "http://192.168.1.105:8797/mcp".to_owned(),
+                config_json: "{}".to_owned(),
+                token: "dth-test-token-value".to_owned(),
+            },
+        );
+        wb.conn
+            .collapsed_panels
+            .entry("dut-a".to_owned())
+            .or_default()
+            .insert("serialBinding");
+        wb.toggle_connection_dock(cx);
+        cx.notify();
+    });
+
+    harness.workbench.read_with(cx, |wb, _| {
+        assert_eq!(
+            resolve_effective_target(None, true, false, None, &interfaces),
+            McpDisplayTarget::NetworkIp("192.168.1.105".into())
+        );
+        assert!(!wb.conn.dirty);
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("dut-mcp-ip-picker-btn").visible());
+        window.click("dut-mcp-ip-picker-btn", cx);
+        window.render_frame(cx);
+        assert!(window.find("dut-mcp-ip-picker-list").visible());
+        assert!(window.find("dut-mcp-ip-picker-opt-stdio").visible());
+        assert!(window.find("dut-mcp-ip-picker-opt-loopback").visible());
+        assert!(window.find("dut-mcp-ip-picker-opt-ip-0").visible());
+        assert!(window.find("dut-mcp-ip-picker-opt-ip-1").visible());
+
+        window.click("dut-mcp-ip-picker-opt-stdio", cx);
+        window.render_frame(cx);
+        window.click("dut-mcp-config-toggle", cx);
+        window.render_frame(cx);
+        assert!(window.find("dut-mcp-config").visible());
+    })
+    .expect("open popup and select stdio");
+
+    harness.workbench.read_with(cx, |wb, _| {
+        assert_eq!(
+            wb.conn.dut_mcp_targets.get("dut-a"),
+            Some(&McpDisplayTarget::Stdio)
+        );
+        assert!(
+            !wb.conn.dirty,
+            "switching display target must not dirty form"
+        );
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.click("dut-mcp-ip-picker-btn", cx);
+        window.render_frame(cx);
+        window.click("dut-mcp-ip-picker-opt-ip-1", cx);
+        window.render_frame(cx);
+    })
+    .expect("select overlay IP");
+
+    harness.workbench.read_with(cx, |wb, _| {
+        assert_eq!(
+            wb.conn.dut_mcp_targets.get("dut-a"),
+            Some(&McpDisplayTarget::NetworkIp("100.92.14.8".into()))
+        );
+        assert!(!wb.conn.dirty);
+    });
+
+    harness.workbench.update(cx, |wb, cx| {
+        wb.conn.mcp_loopback_draft = Some(("dut-a".into(), true));
+        assert_eq!(
+            resolve_effective_target(
+                wb.conn.dut_mcp_targets.get("dut-a"),
+                false,
+                false,
+                None,
+                &interfaces,
+            ),
+            McpDisplayTarget::Stdio
+        );
+        cx.notify();
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.click("dut-mcp-ip-picker-btn", cx);
+        window.render_frame(cx);
+        // Clicking disabled network row in loopback-only mode must not change selection.
+        window.click("dut-mcp-ip-picker-opt-ip-0", cx);
+        window.render_frame(cx);
+    })
+    .expect("click disabled LAN row in loopback-only mode");
+
+    harness.workbench.read_with(cx, |wb, _| {
+        assert_eq!(
+            wb.conn.dut_mcp_targets.get("dut-a"),
+            Some(&McpDisplayTarget::NetworkIp("100.92.14.8".into())),
+            "disabled network row must ignore clicks while loopback-only is active"
+        );
+    });
+}

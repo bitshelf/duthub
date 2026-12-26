@@ -57,7 +57,7 @@ pub(crate) struct HttpTransferState {
     pub(crate) access: Option<Arc<AccessContext>>,
     pub(crate) listener_id: Option<Arc<str>>,
     pub(crate) listener_scope: EndpointScope,
-    pub(crate) allowed_hosts: Arc<[String]>,
+    pub(crate) allowed_hosts: crate::transport::DynamicHostAllowlist,
     failures: Arc<AuthFailureLimiter>,
     tus_sessions: Arc<Mutex<HashMap<String, TusUploadSession>>>,
     pub(crate) domain_tus_sessions:
@@ -69,7 +69,7 @@ impl std::fmt::Debug for HttpTransferState {
         f.debug_struct("HttpTransferState")
             .field("listener_id", &self.listener_id)
             .field("listener_scope", &self.listener_scope)
-            .field("allowed_hosts_count", &self.allowed_hosts.len())
+            .field("allowed_hosts", &self.allowed_hosts)
             .finish_non_exhaustive()
     }
 }
@@ -211,14 +211,14 @@ impl HttpTransferState {
         access: Option<Arc<AccessContext>>,
         listener_id: Option<Arc<str>>,
         listener_scope: EndpointScope,
-        allowed_hosts: Vec<String>,
+        allowed_hosts: crate::transport::DynamicHostAllowlist,
     ) -> Self {
         Self {
             state,
             access,
             listener_id,
             listener_scope,
-            allowed_hosts: Arc::from(allowed_hosts),
+            allowed_hosts,
             failures: Arc::new(AuthFailureLimiter::new()),
             tus_sessions: Arc::new(Mutex::new(HashMap::new())),
             domain_tus_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -249,27 +249,8 @@ impl HttpTransferState {
                 serde_json::json!({ "error": "missing_host_header" }),
             )));
         };
-        let Ok(authority) = http::uri::Authority::try_from(host_str) else {
-            return Err(Box::new(json_error(
-                StatusCode::BAD_REQUEST,
-                serde_json::json!({ "error": "invalid_host_header" }),
-            )));
-        };
-        let req_host = normalize_host(authority.host());
-        let req_port = authority.port_u16();
-        let allowed = self.allowed_hosts.iter().any(|entry| {
-            let (entry_host, entry_port) = parse_allowed_entry(entry);
-            entry_host == req_host && entry_port.is_none_or(|p| req_port == Some(p))
-        });
-        if !allowed {
-            return Err(Box::new(json_error(
-                StatusCode::FORBIDDEN,
-                serde_json::json!({
-                    "error": "host_not_allowed",
-                    "host": host_str,
-                    "hint": "Enable agentAccess.lanAccess for LAN IPs or add this authority to agentAccess.allowedHosts in .duthub/settings.json."
-                }),
-            )));
+        if let Err(err_resp) = self.allowed_hosts.validate_host_header(host_str) {
+            return Err(Box::new(err_resp));
         }
         Ok(())
     }
@@ -2435,20 +2416,6 @@ fn principal_subject(principal: &Principal) -> String {
         Principal::LocalAdmin => "local-admin".into(),
         Principal::Agent { credential_id, .. } => credential_id.clone(),
     }
-}
-
-fn normalize_host(host: &str) -> String {
-    host.trim_matches('[')
-        .trim_matches(']')
-        .to_ascii_lowercase()
-}
-
-fn parse_allowed_entry(allowed: &str) -> (String, Option<u16>) {
-    let allowed = allowed.trim();
-    if let Ok(authority) = http::uri::Authority::try_from(allowed) {
-        return (normalize_host(authority.host()), authority.port_u16());
-    }
-    (normalize_host(allowed), None)
 }
 
 pub(crate) fn parse_optional_sha256_header(

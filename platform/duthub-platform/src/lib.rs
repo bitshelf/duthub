@@ -8,6 +8,7 @@ pub mod clipboard;
 #[cfg(feature = "hid")]
 pub mod hid;
 pub mod job;
+pub mod net;
 pub mod parent_watch;
 pub mod pipe;
 pub mod process;

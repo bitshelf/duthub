@@ -100,7 +100,11 @@ fn init_desktop_tracing() {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let _ = tracing_subscriber::registry()
         .with(env_filter)
-        .with(tracing_subscriber::fmt::layer().with_filter(DxgiDebugNoiseFilter))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_filter(DxgiDebugNoiseFilter),
+        )
         .try_init();
 }
 

@@ -73,6 +73,17 @@ const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(250);
 /// Capacity of the unified [`DaemonEvent`] broadcast channel.
 pub const DAEMON_EVENT_CAPACITY: usize = 4096;
 
+/// Default network interface provider using UDP route probes when no OS adapter
+/// enumerator is injected by the host binary.
+#[derive(Debug, Default)]
+struct ProbeFallbackNetworkProvider;
+
+impl duthub_core::net::NetworkInterfaceProvider for ProbeFallbackNetworkProvider {
+    fn list_interfaces(&self) -> Vec<duthub_core::net::HostNetworkInterface> {
+        duthub_mcp::transport::probe_fallback_interfaces()
+    }
+}
+
 /// Startup configuration passed by the composition root (`duthubd` or tests).
 pub struct DaemonOptions {
     /// Directory containing `settings.json` and `duts.json` (normally `<exe>/.duthub`).
@@ -87,6 +98,8 @@ pub struct DaemonOptions {
     pub hid_backend: Option<Arc<dyn HidBackend>>,
     /// Optional custom control backend (defaults to `Ch340RelayDriver` when `None`).
     pub control_backend: Option<Arc<dyn ControlBackend>>,
+    /// Optional live host network interface provider (defaults to UDP route-probe fallback).
+    pub network_provider: Option<Arc<dyn duthub_core::net::NetworkInterfaceProvider>>,
     /// Whether to start MCP & A2A HTTP listeners automatically on boot.
     pub start_protocol_servers: bool,
     /// Whether to spawn background hardware watch threads (relay / HDMI / USB debug).
@@ -643,6 +656,7 @@ pub struct DaemonCore {
     holds: Arc<HoldLeaseManager>,
     media: Arc<Mutex<MediaManager>>,
     mcp_state: Arc<RuntimeMcpState>,
+    network_provider: Arc<dyn duthub_core::net::NetworkInterfaceProvider>,
     mcp_handles: Mutex<McpRuntimeHandles>,
     mcp_main_endpoint: OnceLock<SocketAddr>,
     protocol_servers_started: AtomicBool,
@@ -902,6 +916,9 @@ impl DaemonCore {
         let device_watch = Arc::new(DeviceWatchService::new(Arc::new(RealDeviceProbe)));
 
         let protocol_servers_enabled = options.start_protocol_servers;
+        let network_provider: Arc<dyn duthub_core::net::NetworkInterfaceProvider> = options
+            .network_provider
+            .unwrap_or_else(|| Arc::new(ProbeFallbackNetworkProvider));
         let core = Arc::new(Self {
             runtime,
             handle,
@@ -929,6 +946,7 @@ impl DaemonCore {
             holds,
             media,
             mcp_state,
+            network_provider,
             mcp_handles: Mutex::new(McpRuntimeHandles::default()),
             mcp_main_endpoint: OnceLock::new(),
             protocol_servers_started: AtomicBool::new(false),
@@ -975,6 +993,7 @@ impl DaemonCore {
                 core.snapshot.clone(),
                 core.config.work_dir(),
                 &core.mcp_main_endpoint,
+                Some(&core.network_provider),
             );
             *lock_unpoisoned(&core.mcp_handles) = handles;
 
@@ -1107,6 +1126,41 @@ impl DaemonCore {
     #[must_use]
     pub fn mcp_handles(&self) -> &Mutex<McpRuntimeHandles> {
         &self.mcp_handles
+    }
+
+    /// Enumerate active, usable IPv4 network interfaces on this host.
+    #[must_use]
+    pub fn list_network_interfaces(&self) -> Vec<duthub_core::net::HostNetworkInterface> {
+        duthub_core::net::normalize_and_sort_interfaces(self.network_provider.list_interfaces())
+    }
+
+    /// Return the preferred non-loopback host IPv4 address for advertising MCP HTTP URLs.
+    #[must_use]
+    pub fn preferred_lan_ipv4(&self) -> Option<std::net::IpAddr> {
+        duthub_core::net::preferred_lan_ipv4(&self.list_network_interfaces())
+            .map(std::net::IpAddr::V4)
+    }
+
+    /// Construct a scoped direct-IPC `McpServerCore` for `duthub mcp-stdio`.
+    #[must_use]
+    pub fn build_stdio_mcp_server(
+        &self,
+        scope: EndpointScope,
+    ) -> duthub_mcp::server::McpServerCore {
+        let state_dyn: Arc<dyn McpState> = self.mcp_state.clone();
+        let notifier: Arc<dyn duthub_mcp::notify::UserNotifier> = self.mcp_state.clone();
+        let max_bytes = self
+            .config
+            .settings()
+            .agent_access
+            .max_binary_resource_bytes;
+        duthub_mcp::server::McpServerCore::for_direct_stdio(
+            state_dyn,
+            Some(self.access.clone()),
+            scope,
+            Some(notifier),
+            max_bytes,
+        )
     }
 
     /// Query the live A2A listener status for `dut_id`.
@@ -1779,6 +1833,7 @@ impl DaemonCore {
                 &settings.agent_access.listeners,
                 &duts.mcp_loopback_only_duts,
                 &duts.mcp_loopback_only_domains,
+                Some(&self.network_provider),
             );
         }
         self.sync_device_watch_targets(&self.config.duts(), settings);
@@ -1890,6 +1945,7 @@ impl DaemonCore {
                 &settings.agent_access.listeners,
                 &duts.mcp_loopback_only_duts,
                 &duts.mcp_loopback_only_domains,
+                Some(&self.network_provider),
             );
         }
         self.sync_device_watch_targets(duts, &settings);
@@ -3187,6 +3243,7 @@ mod tests {
                 },
             ]))),
             control_backend: None,
+            network_provider: None,
             start_protocol_servers: false,
             start_device_watchers: false,
             demo_delay_ms: 10,

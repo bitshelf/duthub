@@ -25,6 +25,7 @@ pub use core::{
 pub use domain_ops::{DomainDetail, DomainImageInfo, DomainMcpStatus};
 pub use duthub_device::{LineEnding, SerialLogOptions, SessionKind};
 pub use duthub_mcp::state::McpState;
+pub use duthub_mcp::transport::serve_stdio_on_io as serve_stdio_mcp_on_io;
 pub use hold_lease::{HoldError, HoldLeaseManager};
 pub use probe_host::ProbeHost;
 

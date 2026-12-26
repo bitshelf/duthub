@@ -1716,6 +1716,10 @@ impl McpRuntimeHandles {
         self.dedicated_binds.clear();
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dedicated domain listener sync takes state, notifier, access, loopback policy, and network provider"
+    )]
     pub fn sync_domain_dedicated<'a>(
         &mut self,
         desired: impl Iterator<Item = &'a duthub_core::agent_access::AgentListener>,
@@ -1724,6 +1728,7 @@ impl McpRuntimeHandles {
         access: Option<&Arc<AccessContext>>,
         loopback_only: &std::collections::BTreeSet<String>,
         lan_enabled: bool,
+        network_provider: Option<&Arc<dyn duthub_core::net::NetworkInterfaceProvider>>,
     ) {
         let auth_enabled = access.is_some_and(|ctx| ctx.auth.settings().enabled);
         let desired: HashMap<_, _> = desired
@@ -1780,13 +1785,14 @@ impl McpRuntimeHandles {
                 .map_err(|e| e.to_string())
                 .and_then(|listener| {
                     let bound_port = listener.local_addr().map_or(port, |a| a.port());
-                    duthub_mcp::transport::spawn_http_listener_on(
+                    duthub_mcp::transport::spawn_http_listener_on_with_network(
                         listener,
                         state.clone(),
                         Some(access.clone()),
                         Some(Arc::from(id)),
                         duthub_core::agent_access::EndpointScope::domain(dom),
                         notifier.cloned(),
+                        network_provider.cloned(),
                     )
                     .map(|handle| (bound_port, handle))
                 });
@@ -1802,6 +1808,10 @@ impl McpRuntimeHandles {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dedicated DUT listener sync takes state, notifier, access, loopback policy, and network provider"
+    )]
     pub fn sync_dedicated<'a>(
         &mut self,
         desired: impl Iterator<Item = &'a duthub_core::agent_access::AgentListener>,
@@ -1810,6 +1820,7 @@ impl McpRuntimeHandles {
         access: Option<&Arc<AccessContext>>,
         loopback_only: &std::collections::BTreeSet<String>,
         lan_enabled: bool,
+        network_provider: Option<&Arc<dyn duthub_core::net::NetworkInterfaceProvider>>,
     ) {
         let auth_enabled = access.is_some_and(|ctx| ctx.auth.settings().enabled);
         let desired: HashMap<_, _> = desired
@@ -1864,13 +1875,14 @@ impl McpRuntimeHandles {
                 .map_err(|e| e.to_string())
                 .and_then(|listener| {
                     let bound_port = listener.local_addr().map_or(port, |a| a.port());
-                    duthub_mcp::transport::spawn_http_listener_on(
+                    duthub_mcp::transport::spawn_http_listener_on_with_network(
                         listener,
                         state.clone(),
                         Some(access.clone()),
                         Some(Arc::from(id)),
                         duthub_core::agent_access::EndpointScope::dut(dut),
                         notifier.cloned(),
+                        network_provider.cloned(),
                     )
                     .map(|handle| (bound_port, handle))
                 });
@@ -1901,6 +1913,7 @@ impl McpRuntimeHandles {
         listeners: &[duthub_core::agent_access::AgentListener],
         loopback_only_duts: &std::collections::BTreeSet<String>,
         loopback_only_domains: &std::collections::BTreeSet<String>,
+        network_provider: Option<&Arc<dyn duthub_core::net::NetworkInterfaceProvider>>,
     ) {
         let auth_enabled = access.is_some_and(|ctx| ctx.auth.settings().enabled);
         let lan_access = lan_requested && auth_enabled;
@@ -1929,13 +1942,14 @@ impl McpRuntimeHandles {
             match std::net::TcpListener::bind(bind_addr) {
                 Ok(listener) => {
                     let bound_port = listener.local_addr().map_or(port, |a| a.port());
-                    match duthub_mcp::transport::spawn_http_listener_on(
+                    match duthub_mcp::transport::spawn_http_listener_on_with_network(
                         listener,
                         state.clone(),
                         access.cloned(),
                         None,
                         duthub_core::agent_access::EndpointScope::root_domain(),
                         notifier.cloned(),
+                        network_provider.cloned(),
                     ) {
                         Ok(handle) => {
                             self.main = Some(handle);
@@ -1964,6 +1978,7 @@ impl McpRuntimeHandles {
             access,
             loopback_only_domains,
             lan_requested,
+            network_provider,
         );
 
         // 3. Reconcile per-DUT dedicated listeners.
@@ -1974,6 +1989,7 @@ impl McpRuntimeHandles {
             access,
             loopback_only_duts,
             lan_requested,
+            network_provider,
         );
     }
 
@@ -2090,6 +2106,7 @@ pub fn spawn_mcp_runtime(
     snapshot: Arc<Mutex<duthub_mcp::snapshot::StateSnapshot>>,
     data_dir: &std::path::Path,
     main_bound_endpoint: &OnceLock<SocketAddr>,
+    network_provider: Option<&Arc<dyn duthub_core::net::NetworkInterfaceProvider>>,
 ) -> McpRuntimeHandles {
     let mut handles = McpRuntimeHandles::default();
     handles.reconcile(
@@ -2101,6 +2118,7 @@ pub fn spawn_mcp_runtime(
         listeners,
         loopback_only_duts,
         loopback_only_domains,
+        network_provider,
     );
     if let Some(handle) = handles.main.as_ref() {
         let _ = main_bound_endpoint.set(handle.endpoint);
@@ -2149,6 +2167,7 @@ mod tests {
             Some(&access),
             &loopback,
             false,
+            None,
         );
         let a = handles.dedicated["a"].1.endpoint;
         let b = handles.dedicated["b"].1.endpoint;
@@ -2161,6 +2180,7 @@ mod tests {
             Some(&access),
             &loopback,
             false,
+            None,
         );
         assert!(std::net::TcpListener::bind(a).is_ok());
         drop(TcpStream::connect(b).unwrap());
@@ -2171,6 +2191,7 @@ mod tests {
             Some(&access),
             &loopback,
             false,
+            None,
         );
         drop(TcpStream::connect(a).unwrap());
         assert_eq!(handles.dedicated["b"].1.endpoint, b);
@@ -2213,6 +2234,7 @@ mod tests {
             Some(&auth_off),
             &loopback,
             true,
+            None,
         );
         assert!(
             handles.dedicated.is_empty(),
@@ -2226,6 +2248,7 @@ mod tests {
             Some(&auth_on),
             &loopback,
             true,
+            None,
         );
         let endpoint = handles.dedicated["dut-a"].1.endpoint;
         drop(TcpStream::connect(endpoint).expect("endpoint answers once auth is on"));
@@ -2239,6 +2262,7 @@ mod tests {
             Some(&auth_off),
             &loopback,
             true,
+            None,
         );
         assert!(handles.dedicated.is_empty());
         assert!(handles.dedicated_binds.is_empty());
@@ -2278,6 +2302,7 @@ mod tests {
             Some(&access),
             &loopback,
             true,
+            None,
         );
         assert!(handles.dedicated_binds["lan"].2);
         assert!(!handles.dedicated_binds["local"].2);
@@ -2297,6 +2322,7 @@ mod tests {
             Some(&access),
             &std::collections::BTreeSet::new(),
             false,
+            None,
         );
         assert!(!handles.dedicated_binds["lan"].2);
         assert_eq!(

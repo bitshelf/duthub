@@ -15,7 +15,7 @@ use duthub_core::node::NodeRecipe;
 use duthub_core::util::lock_unpoisoned;
 use duthub_headless::{
     BootLearnError, ConfigError, ConfigKind, DaemonCore, DaemonEvent, McpState, SerialLogOptions,
-    SessionKind, TakeoverDirError, boot_learning, core::resolve_relay_channel, detect_lan_ipv4,
+    SessionKind, TakeoverDirError, boot_learning, core::resolve_relay_channel,
 };
 use duthub_ipc::FrameStream;
 use duthub_proto::dto::{
@@ -24,7 +24,8 @@ use duthub_proto::dto::{
     LeaseStatusDto, McpListenerStatusDto, McpStatusDto, MediaDeviceChoicesDto, MediaFrameDto,
     MediaStreamStatusDto, PortInfoDto, ProcessResultDto, SandboxStatusDto, SerialChunkDto,
     SessionSummaryDto, ToolStatusDto, TranscriptEntryDto, UsbDeviceDto, VideoModesDto,
-    a2a_client_config, mcp_client_config, mcp_client_url, mcp_server_name,
+    a2a_client_config, mcp_client_config, mcp_client_url, mcp_http_url_for_host, mcp_server_name,
+    mcp_stdio_args, mcp_stdio_config,
 };
 use duthub_proto::{
     ClientFrame, ErrorCode, IPC_PROTO_VERSION, IpcError, Method, ServerEvent, ServerFrame,
@@ -83,7 +84,7 @@ impl ServerContext {
             hostname: resolve_hostname(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             epoch: self.core.epoch(),
-            lan_ip: detect_lan_ipv4().map(|ip| ip.to_string()),
+            lan_ip: self.core.preferred_lan_ipv4().map(|ip| ip.to_string()),
             workdir: Some(self.core.artifact_root().display().to_string()),
         }
     }
@@ -137,32 +138,35 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut framed = FrameStream::new(stream);
-    let hello = match tokio::time::timeout(HANDSHAKE_TIMEOUT, framed.read_client_frame()).await {
-        Ok(Ok(Some(ClientFrame::Hello { token, .. }))) => token,
-        Ok(Ok(Some(_))) => {
-            let _ = framed
-                .write_server_frame(&ServerFrame::err(
-                    0,
-                    IpcError::unauthorized("first IPC frame must be hello"),
-                ))
-                .await;
-            return;
-        }
-        Ok(Ok(None)) => return,
-        Ok(Err(err)) => {
-            let _ = framed.write_server_frame(&ServerFrame::err(0, err)).await;
-            return;
-        }
-        Err(_) => {
-            let _ = framed
-                .write_server_frame(&ServerFrame::err(
-                    0,
-                    IpcError::unauthorized("IPC hello handshake timed out"),
-                ))
-                .await;
-            return;
-        }
-    };
+    let (hello, client_features) =
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, framed.read_client_frame()).await {
+            Ok(Ok(Some(ClientFrame::Hello {
+                token, features, ..
+            }))) => (token, features),
+            Ok(Ok(Some(_))) => {
+                let _ = framed
+                    .write_server_frame(&ServerFrame::err(
+                        0,
+                        IpcError::unauthorized("first IPC frame must be hello"),
+                    ))
+                    .await;
+                return;
+            }
+            Ok(Ok(None)) => return,
+            Ok(Err(err)) => {
+                let _ = framed.write_server_frame(&ServerFrame::err(0, err)).await;
+                return;
+            }
+            Err(_) => {
+                let _ = framed
+                    .write_server_frame(&ServerFrame::err(
+                        0,
+                        IpcError::unauthorized("IPC hello handshake timed out"),
+                    ))
+                    .await;
+                return;
+            }
+        };
 
     if !token_matches(&ctx.token, &hello) {
         let _ = framed
@@ -189,11 +193,22 @@ where
         epoch: ctx.core.epoch(),
         proto: IPC_PROTO_VERSION,
         revision: ctx.core.config().revisions().overall,
-        features: vec!["media_v1".into(), "dut_node_v1".into()],
+        features: vec![
+            "media_v1".into(),
+            "dut_node_v1".into(),
+            "mcp_stdio_v1".into(),
+        ],
         host: Some(ctx.host_info()),
         pending_alerts,
     };
     if framed.write_server_frame(&reply).await.is_err() {
+        return;
+    }
+
+    if client_features.iter().any(|f| f == "mcp_stdio_v1") {
+        // Upgrade this authenticated local IPC stream directly into a scoped
+        // MCP stdio session without spawning `event_task` or `writer_task`.
+        serve_mcp_stdio_attach(ctx, framed).await;
         return;
     }
 
@@ -304,6 +319,143 @@ where
     event_task.abort();
     drop(out_tx);
     let _ = writer_task.await;
+}
+
+async fn serve_mcp_stdio_attach<S>(ctx: Arc<ServerContext>, mut framed: FrameStream<S>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (id, params) =
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, framed.read_client_frame()).await {
+            Ok(Ok(Some(ClientFrame::Request {
+                id,
+                method: Method::McpStdioAttach,
+                params,
+                ..
+            }))) => (id, params),
+            Ok(Ok(Some(_))) => {
+                let _ = framed
+                    .write_server_frame(&ServerFrame::err(
+                        0,
+                        IpcError::invalid_params("expected mcp.stdio_attach request"),
+                    ))
+                    .await;
+                return;
+            }
+            Ok(Ok(None)) => return,
+            Ok(Err(err)) => {
+                let _ = framed.write_server_frame(&ServerFrame::err(0, err)).await;
+                return;
+            }
+            Err(_) => {
+                let _ = framed
+                    .write_server_frame(&ServerFrame::err(
+                        0,
+                        IpcError::invalid_params("mcp.stdio_attach timed out"),
+                    ))
+                    .await;
+                return;
+            }
+        };
+
+    let dut_id = params
+        .get("dutId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let domain_id = params
+        .get("domainId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let duts = ctx.core.config().duts();
+    let scope = match (dut_id, domain_id) {
+        (Some(_), Some(_)) => {
+            let _ = framed
+                .write_server_frame(&ServerFrame::err(
+                    id,
+                    IpcError::invalid_params("specify either dutId or domainId, not both"),
+                ))
+                .await;
+            return;
+        }
+        (Some(target), None) => {
+            if !duts.duts.iter().any(|d| d.id == target) {
+                let _ = framed
+                    .write_server_frame(&ServerFrame::err(
+                        id,
+                        IpcError::not_found(format!("DUT not found: {target}")),
+                    ))
+                    .await;
+                return;
+            }
+            if duts.disabled_mcp_duts.contains(target) {
+                let _ = framed
+                    .write_server_frame(&ServerFrame::err(
+                        id,
+                        IpcError::new(
+                            ErrorCode::Conflict,
+                            format!("DUT MCP endpoint is disabled: {target}"),
+                        ),
+                    ))
+                    .await;
+                return;
+            }
+            EndpointScope::dut(target)
+        }
+        (None, Some(target)) if target != ROOT_DOMAIN_ID => {
+            if !duts.domains.iter().any(|d| d.id == target) {
+                let _ = framed
+                    .write_server_frame(&ServerFrame::err(
+                        id,
+                        IpcError::not_found(format!("domain not found: {target}")),
+                    ))
+                    .await;
+                return;
+            }
+            if duts.disabled_mcp_domains.contains(target) {
+                let _ = framed
+                    .write_server_frame(&ServerFrame::err(
+                        id,
+                        IpcError::new(
+                            ErrorCode::Conflict,
+                            format!("domain MCP endpoint is disabled: {target}"),
+                        ),
+                    ))
+                    .await;
+                return;
+            }
+            EndpointScope::domain(target)
+        }
+        (None, Some(_) | None) => EndpointScope::root_domain(),
+    };
+
+    if framed
+        .write_server_frame(&ServerFrame::ok(id, json!({ "ok": true })))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let (reader, writer) = framed.into_parts();
+    let server = ctx.core.build_stdio_mcp_server(scope);
+    if let Err(err) = duthub_headless::serve_stdio_mcp_on_io(server, reader, writer).await {
+        tracing::debug!(%err, "direct MCP stdio session ended with error");
+    }
+}
+
+fn stdio_launch_info(core: &DaemonCore) -> (Option<String>, Option<String>) {
+    let exe = std::env::current_exe().ok();
+    let stdio_command = exe.as_ref().map(|p| p.display().to_string());
+    let default_cfg = exe
+        .as_ref()
+        .and_then(|p| p.parent())
+        .map(|parent| parent.join(".duthub"));
+    let cfg_dir = core.config().config_dir();
+    let stdio_config_dir =
+        (default_cfg.as_deref() != Some(cfg_dir)).then(|| cfg_dir.display().to_string());
+    (stdio_command, stdio_config_dir)
 }
 
 fn map_daemon_event(event: DaemonEvent) -> ServerEvent {
@@ -1749,12 +1901,16 @@ async fn dispatch_request(
         }
         Method::McpStatus => {
             let settings = core.config().settings();
+            let network_interfaces = core.list_network_interfaces();
+            let preferred_lan =
+                duthub_core::net::preferred_lan_ipv4(&network_interfaces).map(|ip| ip.to_string());
             let lan_active = settings.agent_access.lan_access && settings.agent_access.enabled;
-            let lan_ip = if lan_active {
-                detect_lan_ipv4().map(|ip| ip.to_string())
+            let advertised_host = if lan_active {
+                preferred_lan.clone()
             } else {
                 Some("127.0.0.1".to_owned())
             };
+            let (stdio_command, stdio_config_dir) = stdio_launch_info(core);
             let handles = lock_unpoisoned(core.mcp_handles());
             let listeners = settings
                 .agent_access
@@ -1780,13 +1936,19 @@ async fn dispatch_request(
                 enabled: settings.agent_access.enabled,
                 lan_access: settings.agent_access.lan_access,
                 main_port: settings.agent_access.http_port,
-                advertised_host: lan_ip,
-                lan_ip: detect_lan_ipv4().map(|ip| ip.to_string()),
+                advertised_host,
+                lan_ip: preferred_lan,
+                network_interfaces,
+                stdio_command,
+                stdio_config_dir,
                 listeners,
             };
             serde_json::to_value(status)
                 .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
         }
+        Method::McpStdioAttach => Err(IpcError::invalid_params(
+            "mcp.stdio_attach requires the mcp_stdio_v1 hello feature",
+        )),
         Method::McpExportSkill => {
             let dut_id = opt_str(&params, "dutId")?;
             let domain_id = opt_str(&params, "domainId")?;
@@ -1804,6 +1966,11 @@ async fn dispatch_request(
             let dut_id = opt_str(&params, "dutId")?;
             let domain_id = opt_str(&params, "domainId")?;
             let credential_id = opt_str(&params, "credentialId")?;
+            let transport = opt_str(&params, "transport")?;
+            let requested_host = opt_str(&params, "host")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let live_lan_ip = core.preferred_lan_ipv4();
             if let Some(id) = dut_id {
                 let current = core.config().settings();
                 let needs_provision = match current.agent_access.listener_for_dut(id) {
@@ -1881,129 +2048,175 @@ async fn dispatch_request(
             let settings = core.config().settings();
             let duts = core.config().duts();
             let lan_active = settings.agent_access.lan_access && settings.agent_access.enabled;
-            let (server_name, port, token, lan_ip) = if let Some(dut_id) = dut_id {
-                let listener = settings.agent_access.listener_for_dut(dut_id);
-                let port = listener.map_or(settings.agent_access.http_port, |l| l.port);
-                let token = listener
-                    .and_then(|l| settings.agent_access.credential_for_listener(&l.id))
-                    .map_or_else(String::new, |c| c.token.clone());
-                let lan_ip = (settings.agent_access.lan_access
-                    && !duts.mcp_loopback_only_duts.contains(dut_id))
-                .then(detect_lan_ipv4)
-                .flatten();
-                (mcp_server_name(dut_id), port, token, lan_ip)
-            } else if let Some(cid) = credential_id {
-                let cred = settings
-                    .agent_access
-                    .agents
-                    .iter()
-                    .find(|c| c.id == cid)
-                    .ok_or_else(|| {
-                        IpcError::not_found(format!("MCP credential not found: {cid}"))
-                    })?;
-                let port = cred
-                    .listener_id
-                    .as_deref()
-                    .and_then(|id| {
-                        settings
-                            .agent_access
-                            .listeners
-                            .iter()
-                            .find(|l| l.id == id)
-                            .map(|l| l.port)
-                    })
-                    .unwrap_or(settings.agent_access.http_port);
-                let (name, lan_ip) = match &cred.scope {
-                    EndpointScope::Dut { dut_id } => (
-                        mcp_server_name(dut_id),
-                        (settings.agent_access.lan_access
-                            && !duts.mcp_loopback_only_duts.contains(dut_id))
-                        .then(detect_lan_ipv4)
-                        .flatten(),
-                    ),
-                    EndpointScope::Domain { domain_id } if domain_id == ROOT_DOMAIN_ID => (
-                        "duthub".to_owned(),
-                        lan_active.then(detect_lan_ipv4).flatten(),
-                    ),
-                    EndpointScope::Domain { domain_id } => (
-                        mcp_server_name(&format!("domain-{domain_id}")),
-                        (settings.agent_access.lan_access
-                            && !duts.mcp_loopback_only_domains.contains(domain_id))
-                        .then(detect_lan_ipv4)
-                        .flatten(),
-                    ),
-                };
-                (name, port, cred.token.clone(), lan_ip)
-            } else {
-                let target_dom = domain_id.unwrap_or(ROOT_DOMAIN_ID);
-                if target_dom == ROOT_DOMAIN_ID {
-                    let cred = settings.agent_access.credential_for_domain(ROOT_DOMAIN_ID);
-                    let token = cred.map_or_else(String::new, |c| c.token.clone());
-                    let lan_ip = lan_active.then(detect_lan_ipv4).flatten();
+            let (server_name, port, token, lan_ip, scope_allows_network) =
+                if let Some(dut_id) = dut_id {
+                    let listener = settings.agent_access.listener_for_dut(dut_id);
+                    let port = listener.map_or(settings.agent_access.http_port, |l| l.port);
+                    let token = listener
+                        .and_then(|l| settings.agent_access.credential_for_listener(&l.id))
+                        .map_or_else(String::new, |c| c.token.clone());
+                    let net_ok = settings.agent_access.lan_access
+                        && !duts.mcp_loopback_only_duts.contains(dut_id);
+                    let lan_ip = net_ok.then_some(live_lan_ip).flatten();
+                    (mcp_server_name(dut_id), port, token, lan_ip, net_ok)
+                } else if let Some(cid) = credential_id {
+                    let cred = settings
+                        .agent_access
+                        .agents
+                        .iter()
+                        .find(|c| c.id == cid)
+                        .ok_or_else(|| {
+                            IpcError::not_found(format!("MCP credential not found: {cid}"))
+                        })?;
+                    let port = cred
+                        .listener_id
+                        .as_deref()
+                        .and_then(|id| {
+                            settings
+                                .agent_access
+                                .listeners
+                                .iter()
+                                .find(|l| l.id == id)
+                                .map(|l| l.port)
+                        })
+                        .unwrap_or(settings.agent_access.http_port);
+                    let (name, net_ok) = match &cred.scope {
+                        EndpointScope::Dut { dut_id } => (
+                            mcp_server_name(dut_id),
+                            settings.agent_access.lan_access
+                                && !duts.mcp_loopback_only_duts.contains(dut_id),
+                        ),
+                        EndpointScope::Domain { domain_id } if domain_id == ROOT_DOMAIN_ID => {
+                            ("duthub".to_owned(), lan_active)
+                        }
+                        EndpointScope::Domain { domain_id } => (
+                            mcp_server_name(&format!("domain-{domain_id}")),
+                            settings.agent_access.lan_access
+                                && !duts.mcp_loopback_only_domains.contains(domain_id),
+                        ),
+                    };
                     (
-                        "duthub".to_owned(),
-                        settings.agent_access.http_port,
-                        token,
-                        lan_ip,
+                        name,
+                        port,
+                        cred.token.clone(),
+                        net_ok.then_some(live_lan_ip).flatten(),
+                        net_ok,
                     )
                 } else {
-                    if !duts.domains.iter().any(|d| d.id == target_dom) {
-                        return Err(IpcError::not_found(format!(
-                            "domain not found: {target_dom}"
-                        )));
-                    }
-                    if duts.disabled_mcp_domains.contains(target_dom) {
-                        return Err(IpcError::new(
-                            ErrorCode::Conflict,
-                            format!("domain MCP endpoint is disabled: {target_dom}"),
-                        ));
-                    }
-                    let listener = settings
-                        .agent_access
-                        .listener_for_domain(target_dom)
-                        .ok_or_else(|| {
-                            IpcError::new(
+                    let target_dom = domain_id.unwrap_or(ROOT_DOMAIN_ID);
+                    if target_dom == ROOT_DOMAIN_ID {
+                        let cred = settings.agent_access.credential_for_domain(ROOT_DOMAIN_ID);
+                        let token = cred.map_or_else(String::new, |c| c.token.clone());
+                        let lan_ip = lan_active.then_some(live_lan_ip).flatten();
+                        (
+                            "duthub".to_owned(),
+                            settings.agent_access.http_port,
+                            token,
+                            lan_ip,
+                            lan_active,
+                        )
+                    } else {
+                        if !duts.domains.iter().any(|d| d.id == target_dom) {
+                            return Err(IpcError::not_found(format!(
+                                "domain not found: {target_dom}"
+                            )));
+                        }
+                        if duts.disabled_mcp_domains.contains(target_dom) {
+                            return Err(IpcError::new(
                                 ErrorCode::Conflict,
-                                format!("domain MCP listener is unavailable: {target_dom}"),
-                            )
-                        })?;
-                    let port = listener.port;
-                    if port == 0 {
-                        return Err(IpcError::new(
-                            ErrorCode::Conflict,
-                            format!("domain MCP port is not yet bound: {target_dom}"),
-                        ));
-                    }
-                    let token = settings
-                        .agent_access
-                        .credential_for_domain(target_dom)
-                        .map(|c| c.token.clone())
-                        .filter(|t| !t.trim().is_empty())
-                        .ok_or_else(|| {
-                            IpcError::new(
+                                format!("domain MCP endpoint is disabled: {target_dom}"),
+                            ));
+                        }
+                        let listener = settings
+                            .agent_access
+                            .listener_for_domain(target_dom)
+                            .ok_or_else(|| {
+                                IpcError::new(
+                                    ErrorCode::Conflict,
+                                    format!("domain MCP listener is unavailable: {target_dom}"),
+                                )
+                            })?;
+                        let port = listener.port;
+                        if port == 0 {
+                            return Err(IpcError::new(
                                 ErrorCode::Conflict,
-                                format!("domain MCP credential is unavailable: {target_dom}"),
-                            )
-                        })?;
-                    let lan_ip = (settings.agent_access.lan_access
-                        && !duts.mcp_loopback_only_domains.contains(target_dom))
-                    .then(detect_lan_ipv4)
-                    .flatten();
-                    (
-                        mcp_server_name(&format!("domain-{target_dom}")),
-                        port,
-                        token,
-                        lan_ip,
-                    )
+                                format!("domain MCP port is not yet bound: {target_dom}"),
+                            ));
+                        }
+                        let token = settings
+                            .agent_access
+                            .credential_for_domain(target_dom)
+                            .map(|c| c.token.clone())
+                            .filter(|t| !t.trim().is_empty())
+                            .ok_or_else(|| {
+                                IpcError::new(
+                                    ErrorCode::Conflict,
+                                    format!("domain MCP credential is unavailable: {target_dom}"),
+                                )
+                            })?;
+                        let net_ok = settings.agent_access.lan_access
+                            && !duts.mcp_loopback_only_domains.contains(target_dom);
+                        let lan_ip = net_ok.then_some(live_lan_ip).flatten();
+                        (
+                            mcp_server_name(&format!("domain-{target_dom}")),
+                            port,
+                            token,
+                            lan_ip,
+                            net_ok,
+                        )
+                    }
+                };
+            let dto = if transport == Some("stdio") {
+                let (cmd, cfg_dir) = stdio_launch_info(core);
+                let command = cmd.unwrap_or_else(|| "duthub".to_owned());
+                let target_dom = if dut_id.is_none() {
+                    Some(domain_id.unwrap_or(ROOT_DOMAIN_ID))
+                } else {
+                    None
+                };
+                let args = mcp_stdio_args(dut_id, target_dom, cfg_dir.as_deref());
+                let config_json = mcp_stdio_config(&server_name, &command, &args);
+                ExportedClientConfigDto {
+                    server_name,
+                    url: String::new(),
+                    config_json,
+                    token: String::new(),
                 }
-            };
-            let url = mcp_client_url(port, lan_ip);
-            let config_json = mcp_client_config(&server_name, &url, &token);
-            let dto = ExportedClientConfigDto {
-                server_name,
-                url,
-                config_json,
-                token,
+            } else {
+                let url = if let Some(host) = requested_host {
+                    let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]");
+                    if !is_loopback {
+                        if !scope_allows_network {
+                            return Err(IpcError::invalid_params(
+                                "network host requested while endpoint is loopback-only",
+                            ));
+                        }
+                        let live_match = core
+                            .list_network_interfaces()
+                            .iter()
+                            .any(|iface| iface.ip == host);
+                        let configured_match = settings
+                            .agent_access
+                            .allowed_hosts
+                            .iter()
+                            .any(|entry| entry.eq_ignore_ascii_case(host));
+                        if !live_match && !configured_match {
+                            return Err(IpcError::invalid_params(format!(
+                                "host is not an active interface or allowedHosts entry: {host}"
+                            )));
+                        }
+                    }
+                    mcp_http_url_for_host(port, host)
+                } else {
+                    mcp_client_url(port, lan_ip)
+                };
+                let config_json = mcp_client_config(&server_name, &url, &token);
+                ExportedClientConfigDto {
+                    server_name,
+                    url,
+                    config_json,
+                    token,
+                }
             };
             serde_json::to_value(dto).map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
         }
@@ -2523,6 +2736,7 @@ mod tests {
             secrets: Arc::new(MemorySecretStore::default()),
             hid_backend: None,
             control_backend: None,
+            network_provider: None,
             start_protocol_servers: false,
             start_device_watchers: false,
             demo_delay_ms: 10,
@@ -2597,6 +2811,173 @@ mod tests {
             ))
             .expect_err("missing credential must fail");
         assert_eq!(err.code, ErrorCode::NotFound);
+
+        drop(rt);
+        ctx.core.shutdown();
+    }
+
+    #[test]
+    fn mcp_stdio_attach_upgrades_stream_without_event_interleaving() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ctx = test_server_context(tmp.path());
+        let dut_a: DutConfig = serde_json::from_str(
+            r#"{"id":"dut-a","name":"Alpha","serial":{"host":"local","port":"COM1"}}"#,
+        )
+        .expect("dut-a");
+        let dut_b: DutConfig = serde_json::from_str(
+            r#"{"id":"dut-b","name":"Beta","serial":{"host":"local","port":"COM2"}}"#,
+        )
+        .expect("dut-b");
+        ctx.core
+            .config()
+            .update_duts_with_revision(None, |duts| {
+                duts.duts.push(dut_a);
+                duts.duts.push(dut_b);
+                Ok(())
+            })
+            .expect("seed duts");
+        ctx.core.refresh_mcp_snapshot();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+
+        rt.block_on(async {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let server_ctx = ctx.clone();
+            let server_task = tokio::spawn(serve_connection(server_ctx, server_io));
+
+            let mut framed = FrameStream::new(client_io);
+            framed
+                .write_client_frame(&ClientFrame::Hello {
+                    v: IPC_PROTO_VERSION,
+                    client: "test-mcp-stdio".into(),
+                    token: "test-token".into(),
+                    locale: "en-US".into(),
+                    features: vec!["mcp_stdio_v1".into()],
+                })
+                .await
+                .expect("write hello");
+            match framed
+                .read_server_frame()
+                .await
+                .expect("read hello")
+                .expect("hello frame")
+            {
+                ServerFrame::Hello { features, .. } => {
+                    assert!(features.iter().any(|f| f == "mcp_stdio_v1"));
+                }
+                other => panic!("unexpected hello reply: {other:?}"),
+            }
+
+            framed
+                .write_client_frame(&ClientFrame::Request {
+                    v: IPC_PROTO_VERSION,
+                    id: 1,
+                    method: Method::McpStdioAttach,
+                    params: json!({ "dutId": "dut-a" }),
+                })
+                .await
+                .expect("write attach");
+            match framed
+                .read_server_frame()
+                .await
+                .expect("read attach")
+                .expect("attach frame")
+            {
+                ServerFrame::Response { ok: true, .. } => {}
+                other => panic!("unexpected attach reply: {other:?}"),
+            }
+
+            // Trigger a config update event to verify no IPC event frame contaminates the upgraded stream.
+            let _ = ctx
+                .core
+                .config()
+                .update_duts_with_revision(None, |_| Ok(()));
+
+            let (mut reader, mut writer) = framed.into_parts();
+            let init = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "1.0" }
+                }
+            });
+            writer
+                .write_all(format!("{init}\n").as_bytes())
+                .await
+                .expect("write init");
+            writer.flush().await.expect("flush init");
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("read init reply");
+            assert!(line.contains("\"result\""), "unexpected init line: {line}");
+
+            let inited = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            });
+            writer
+                .write_all(format!("{inited}\n").as_bytes())
+                .await
+                .expect("write initialized");
+            let list_call = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "dut_list", "arguments": {} }
+            });
+            writer
+                .write_all(format!("{list_call}\n").as_bytes())
+                .await
+                .expect("write dut_list");
+            writer.flush().await.expect("flush dut_list");
+
+            line.clear();
+            reader
+                .read_line(&mut line)
+                .await
+                .expect("read dut_list reply");
+            assert!(line.contains("dut-a"), "must include dut-a: {line}");
+            assert!(!line.contains("dut-b"), "must isolate dut-b: {line}");
+
+            drop(writer);
+            drop(reader);
+            let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+
+            // Verify McpExportConfig supports transport="stdio" and explicit host="127.0.0.1".
+            let stdio_val = dispatch_request(
+                &ctx,
+                2,
+                Method::McpExportConfig,
+                json!({ "dutId": "dut-a", "transport": "stdio" }),
+            )
+            .await
+            .expect("stdio export");
+            let stdio_dto: ExportedClientConfigDto =
+                serde_json::from_value(stdio_val).expect("parse stdio dto");
+            assert_eq!(stdio_dto.token, "");
+            assert!(stdio_dto.config_json.contains("\"stdio\""));
+            assert!(stdio_dto.config_json.contains("mcp-stdio"));
+
+            let loop_val = dispatch_request(
+                &ctx,
+                2,
+                Method::McpExportConfig,
+                json!({ "dutId": "dut-a", "host": "127.0.0.1" }),
+            )
+            .await
+            .expect("loopback export");
+            let loop_dto: ExportedClientConfigDto =
+                serde_json::from_value(loop_val).expect("parse loop dto");
+            assert!(loop_dto.url.starts_with("http://127.0.0.1:"));
+            assert_ne!(loop_dto.token, "");
+        });
 
         drop(rt);
         ctx.core.shutdown();

@@ -4,6 +4,7 @@
 
 pub mod bridge;
 pub mod cli;
+pub mod mcp_stdio;
 pub mod server;
 
 pub use server::{ServerContext, serve_connection};

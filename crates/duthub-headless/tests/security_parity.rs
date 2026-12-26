@@ -81,6 +81,7 @@ fn temp_core(
         secrets: Arc::new(MemorySecretStore::new()),
         hid_backend: None,
         control_backend,
+        network_provider: None,
         start_protocol_servers: false,
         start_device_watchers: false,
         demo_delay_ms: 1,
@@ -192,6 +193,7 @@ fn lan_access_requires_auth_and_enforces_bearer() {
         &[],
         &std::collections::BTreeSet::new(),
         &std::collections::BTreeSet::new(),
+        None,
     );
     let bound = handles.main.as_ref().expect("main listener started");
     assert_eq!(bound.endpoint.ip(), Ipv4Addr::LOCALHOST);
@@ -228,6 +230,7 @@ fn lan_access_requires_auth_and_enforces_bearer() {
         &[],
         &std::collections::BTreeSet::new(),
         &std::collections::BTreeSet::new(),
+        None,
     );
     let lan_bound = lan_handles.main.as_ref().expect("LAN listener started");
     let expected_ip = lan_ip.unwrap_or(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));

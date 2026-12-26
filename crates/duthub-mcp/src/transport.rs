@@ -6,7 +6,7 @@
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -25,6 +25,10 @@ use rmcp::transport::{Transport, async_rw::AsyncRwTransport};
 use rmcp::{serve_server, transport::io::stdio};
 
 use duthub_core::agent_access::EndpointScope;
+use duthub_core::net::{
+    HostNetworkInterface, NetworkInterfaceProvider, classify_ipv4_interface, is_usable_host_ipv4,
+    normalize_and_sort_interfaces, preferred_lan_ipv4,
+};
 
 use crate::auth_http::AccessContext;
 use crate::notify::UserNotifier;
@@ -38,6 +42,24 @@ pub async fn serve_stdio(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let server = McpServerCore::new(state, None);
     let service = serve_server(server, stdio()).await?;
+    service.waiting().await?;
+    Ok(())
+}
+
+/// Serve a pre-configured [`McpServerCore`] over arbitrary async read/write streams.
+///
+/// Used by `duthubd` when upgrading an authenticated local IPC connection into a
+/// scoped direct-IPC `mcp-stdio` session.
+pub async fn serve_stdio_on_io<R, W>(
+    server: McpServerCore,
+    reader: R,
+    writer: W,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let service = serve_server(server, AsyncRwTransport::new_server(reader, writer)).await?;
     service.waiting().await?;
     Ok(())
 }
@@ -181,9 +203,14 @@ pub fn http_router_for_scope(
         None,
         listener_scope,
         notifier,
+        None,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "listener router construction threads scope, endpoint, notifier, and live network provider together"
+)]
 fn http_router_for_listener(
     state: Arc<dyn McpState>,
     access: Option<Arc<AccessContext>>,
@@ -192,11 +219,17 @@ fn http_router_for_listener(
     endpoint: Option<SocketAddr>,
     listener_scope: EndpointScope,
     notifier: Option<Arc<dyn UserNotifier>>,
+    network_provider: Option<Arc<dyn NetworkInterfaceProvider>>,
 ) -> axum::Router {
     let configured_hosts = access
         .as_ref()
         .map_or_default(|ctx| ctx.auth.settings().allowed_hosts);
-    let allowed_hosts = allowed_hosts_for_listener(bind_addr, endpoint, &configured_hosts);
+    let allowlist = DynamicHostAllowlist::for_listener(
+        bind_addr,
+        endpoint,
+        &configured_hosts,
+        network_provider,
+    );
     let core = McpServerCore::new(state.clone(), access.clone())
         .with_listener_endpoint(endpoint)
         .with_listener_scope(listener_scope.clone())
@@ -206,15 +239,25 @@ fn http_router_for_listener(
             |ctx| ctx.auth.settings().max_binary_resource_bytes,
         ));
     let workflows = core.workflows.clone();
+    let server_config = if allowlist.is_wildcard() {
+        // Wildcard listeners enforce Host dynamically via middleware so newly
+        // connected overlay/LAN adapters work without restarting listeners.
+        StreamableHttpServerConfig::default()
+            .disable_allowed_hosts()
+            .enforce_origin_validation()
+            .with_json_response(true)
+    } else {
+        StreamableHttpServerConfig::default()
+            .with_allowed_hosts(allowlist.static_hosts_vec())
+            .enforce_origin_validation()
+            .with_json_response(true)
+    };
     let service = StreamableHttpService::new(
         move || Ok(core.clone()),
         Arc::new(http_session_manager()),
-        StreamableHttpServerConfig::default()
-            .with_allowed_hosts(allowed_hosts.clone())
-            .enforce_origin_validation()
-            .with_json_response(true),
+        server_config,
     );
-    let mcp_router = match access.clone() {
+    let mut mcp_router = match access.clone() {
         Some(ctx) => axum::Router::new().route_service(
             "/mcp",
             crate::auth_http::AuthSvc::new((*ctx).clone(), service)
@@ -226,12 +269,21 @@ fn http_router_for_listener(
         ),
     }
     .layer(axum::middleware::from_fn(limit_mcp_request_body));
+    if allowlist.is_wildcard() {
+        let host_guard = allowlist.clone();
+        mcp_router = mcp_router.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let guard = host_guard.clone();
+                async move { enforce_dynamic_host_and_origin(guard, request, next).await }
+            },
+        ));
+    }
     let transfer_state = crate::http_transfer::HttpTransferState::new(
         state,
         access,
         listener_id,
         listener_scope,
-        allowed_hosts,
+        allowlist,
     );
     crate::http_transfer::mount_transfer_routes(mcp_router, transfer_state, workflows)
 }
@@ -317,6 +369,28 @@ pub fn spawn_http_listener_on(
     listener_scope: EndpointScope,
     notifier: Option<Arc<dyn UserNotifier>>,
 ) -> Result<ListenerHandle, String> {
+    spawn_http_listener_on_with_network(
+        listener,
+        state,
+        access,
+        listener_id,
+        listener_scope,
+        notifier,
+        None,
+    )
+}
+
+/// Start an HTTP service on a bound socket using an injected live host network
+/// interface provider for dynamic `Host` validation and advertised endpoint lookup.
+pub fn spawn_http_listener_on_with_network(
+    listener: std::net::TcpListener,
+    state: Arc<dyn McpState>,
+    access: Option<Arc<AccessContext>>,
+    listener_id: Option<Arc<str>>,
+    listener_scope: EndpointScope,
+    notifier: Option<Arc<dyn UserNotifier>>,
+    network_provider: Option<Arc<dyn NetworkInterfaceProvider>>,
+) -> Result<ListenerHandle, String> {
     let addr = listener
         .local_addr()
         .map_err(|e| format!("failed to get listener address: {e}"))?;
@@ -324,7 +398,16 @@ pub fn spawn_http_listener_on(
         .as_ref()
         .is_some_and(|ctx| ctx.auth.settings().enabled);
     assert_bind_allowed(&addr, auth_enabled)?;
-    let advertised = advertised_endpoint(addr);
+    let advertised = if addr.ip().is_unspecified() {
+        let preferred = network_provider
+            .as_ref()
+            .and_then(|provider| preferred_lan_ipv4(&provider.list_interfaces()))
+            .or_else(detect_lan_ipv4)
+            .unwrap_or(Ipv4Addr::LOCALHOST);
+        SocketAddr::new(IpAddr::V4(preferred), addr.port())
+    } else {
+        addr
+    };
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("failed to set the listener non-blocking: {e}"))?;
@@ -341,6 +424,7 @@ pub fn spawn_http_listener_on(
                 listener_scope,
                 notifier,
                 advertised,
+                network_provider,
                 async move {
                     let _ = shutdown_rx.await;
                 },
@@ -409,6 +493,7 @@ async fn serve_listener(
     listener_scope: EndpointScope,
     notifier: Option<Arc<dyn UserNotifier>>,
     advertised: SocketAddr,
+    network_provider: Option<Arc<dyn NetworkInterfaceProvider>>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), String> {
     use hyper::service::service_fn;
@@ -430,6 +515,7 @@ async fn serve_listener(
         Some(advertised),
         listener_scope,
         notifier,
+        network_provider,
     );
     let listener = tokio::net::TcpListener::from_std(listener)
         .map_err(|e| format!("failed to migrate the listener: {e}"))?;
@@ -668,6 +754,262 @@ fn collect_local_lan_ips(hostname: Option<&str>) -> Vec<IpAddr> {
         }
     }
     ips
+}
+
+/// Fallback interface enumeration using UDP routing-table probes and hostname
+/// resolution when no OS-specific [`NetworkInterfaceProvider`] is injected.
+#[must_use]
+pub fn probe_fallback_interfaces() -> Vec<HostNetworkInterface> {
+    let hostname = local_hostname();
+    let mut found = Vec::new();
+    for addr in collect_local_lan_ips(hostname.as_deref()) {
+        if let IpAddr::V4(v4) = addr
+            && is_usable_host_ipv4(v4)
+        {
+            let (kind, provider) = classify_ipv4_interface("", "", v4, false);
+            found.push(HostNetworkInterface {
+                ip: v4.to_string(),
+                name: String::new(),
+                description: String::new(),
+                kind,
+                provider: provider.map(str::to_owned),
+            });
+        }
+    }
+    normalize_and_sort_interfaces(found)
+}
+
+const HOST_CACHE_TTL: Duration = Duration::from_secs(5);
+const HOST_MISS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+fn normalize_authority_host(host: &str) -> String {
+    host.trim_matches('[')
+        .trim_matches(']')
+        .to_ascii_lowercase()
+}
+
+fn parse_allowed_host_entry(allowed: &str) -> (String, Option<u16>) {
+    let allowed = allowed.trim();
+    if let Ok(authority) = http::uri::Authority::try_from(allowed) {
+        return (
+            normalize_authority_host(authority.host()),
+            authority.port_u16(),
+        );
+    }
+    (normalize_authority_host(allowed), None)
+}
+
+fn matches_host_entry(entry: &str, req_host: &str, req_port: Option<u16>) -> bool {
+    let (entry_host, entry_port) = parse_allowed_host_entry(entry);
+    entry_host == req_host && entry_port.is_none_or(|p| req_port == Some(p))
+}
+
+type CachedHostIps = Option<(Instant, Vec<String>)>;
+
+/// Dynamic DNS-rebinding `Host` allowlist shared by `/mcp` and HTTP transfer routes.
+///
+/// Loopback listeners keep a strict static list. Wildcard (`0.0.0.0`) listeners
+/// additionally accept any live host IPv4 reported by the injected
+/// [`NetworkInterfaceProvider`] (or UDP route-probe fallback), refreshing on cache
+/// expiry or miss so newly connected overlay/LAN adapters work without restart.
+#[derive(Clone)]
+pub(crate) struct DynamicHostAllowlist {
+    is_wildcard: bool,
+    static_hosts: Arc<[String]>,
+    provider: Option<Arc<dyn NetworkInterfaceProvider>>,
+    cache: Arc<Mutex<CachedHostIps>>,
+}
+
+impl std::fmt::Debug for DynamicHostAllowlist {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DynamicHostAllowlist")
+            .field("is_wildcard", &self.is_wildcard)
+            .field("static_hosts_count", &self.static_hosts.len())
+            .field("has_provider", &self.provider.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DynamicHostAllowlist {
+    pub(crate) fn for_listener(
+        bind_addr: Option<SocketAddr>,
+        advertised: Option<SocketAddr>,
+        configured: &[String],
+        provider: Option<Arc<dyn NetworkInterfaceProvider>>,
+    ) -> Self {
+        let is_wildcard = bind_addr.is_some_and(|b| b.ip().is_unspecified());
+        let mut hosts = vec!["localhost".into(), "127.0.0.1".into(), "::1".into()];
+        if let Some(bind) = bind_addr
+            && !bind.ip().is_loopback()
+        {
+            if !bind.ip().is_unspecified() {
+                push_unique_host(&mut hosts, &bind.ip().to_string());
+            }
+            if let Some(adv) = advertised
+                && !adv.ip().is_unspecified()
+            {
+                push_unique_host(&mut hosts, &adv.ip().to_string());
+            }
+            if bind.ip().is_unspecified()
+                && let Some(name) = local_hostname()
+            {
+                push_unique_host(&mut hosts, &name);
+            }
+        }
+        for entry in configured {
+            push_unique_host(&mut hosts, entry);
+        }
+        Self {
+            is_wildcard,
+            static_hosts: Arc::from(hosts),
+            provider,
+            cache: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub(crate) fn is_wildcard(&self) -> bool {
+        self.is_wildcard
+    }
+
+    pub(crate) fn static_hosts_vec(&self) -> Vec<String> {
+        self.static_hosts.to_vec()
+    }
+
+    fn fetch_live_ips(&self) -> Vec<String> {
+        let interfaces = self
+            .provider
+            .as_ref()
+            .map_or_else(probe_fallback_interfaces, |p| p.list_interfaces());
+        interfaces
+            .into_iter()
+            .filter_map(|iface| {
+                let ip = iface.ip.trim().parse::<Ipv4Addr>().ok()?;
+                is_usable_host_ipv4(ip).then(|| ip.to_string())
+            })
+            .collect()
+    }
+
+    fn matches_live_ip(&self, req_host: &str, req_port: Option<u16>) -> bool {
+        let now = Instant::now();
+        let needs_refresh = {
+            let guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.as_ref() {
+                None => true,
+                Some((updated, _)) => now.saturating_duration_since(*updated) >= HOST_CACHE_TTL,
+            }
+        };
+        if needs_refresh {
+            let refreshed = self.fetch_live_ips();
+            let hit = refreshed
+                .iter()
+                .any(|ip| matches_host_entry(ip, req_host, req_port));
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some((now, refreshed));
+            return hit;
+        }
+        let (cached_hit, allow_miss_refresh) = {
+            let guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.as_ref() {
+                Some((updated, ips)) => {
+                    let hit = ips
+                        .iter()
+                        .any(|ip| matches_host_entry(ip, req_host, req_port));
+                    let can_refresh =
+                        now.saturating_duration_since(*updated) >= HOST_MISS_REFRESH_INTERVAL;
+                    (hit, can_refresh)
+                }
+                None => (false, true),
+            }
+        };
+        if cached_hit {
+            return true;
+        }
+        if allow_miss_refresh {
+            let refreshed = self.fetch_live_ips();
+            let hit = refreshed
+                .iter()
+                .any(|ip| matches_host_entry(ip, req_host, req_port));
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some((now, refreshed));
+            return hit;
+        }
+        false
+    }
+
+    pub(crate) fn validate_host_header(
+        &self,
+        host_str: &str,
+    ) -> Result<(), axum::response::Response> {
+        let Ok(authority) = http::uri::Authority::try_from(host_str) else {
+            return Err(crate::http_transfer::json_error(
+                axum::http::StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "invalid_host_header" }),
+            ));
+        };
+        let req_host = normalize_authority_host(authority.host());
+        let req_port = authority.port_u16();
+        if self
+            .static_hosts
+            .iter()
+            .any(|entry| matches_host_entry(entry, &req_host, req_port))
+        {
+            return Ok(());
+        }
+        if self.is_wildcard && self.matches_live_ip(&req_host, req_port) {
+            return Ok(());
+        }
+        Err(crate::http_transfer::json_error(
+            axum::http::StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": "host_not_allowed",
+                "host": host_str,
+                "hint": "Enable agentAccess.lanAccess for LAN/overlay IPs or add this authority to agentAccess.allowedHosts in .duthub/settings.json."
+            }),
+        ))
+    }
+}
+
+async fn enforce_dynamic_host_and_origin(
+    allowlist: DynamicHostAllowlist,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if request.headers().get(axum::http::header::ORIGIN).is_some() {
+        return crate::http_transfer::json_error(
+            axum::http::StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": "origin_not_allowed",
+                "hint": "Omit the browser Origin header when calling duthub from CLI or Agent clients."
+            }),
+        );
+    }
+    let Some(host_str) = request
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| request.uri().authority().map(http::uri::Authority::as_str))
+    else {
+        return crate::http_transfer::json_error(
+            axum::http::StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "missing_host_header" }),
+        );
+    };
+    if let Err(resp) = allowlist.validate_host_header(host_str) {
+        return resp;
+    }
+    next.run(request).await
 }
 
 /// Build the `Host` header allowlist for an MCP Streamable HTTP listener.

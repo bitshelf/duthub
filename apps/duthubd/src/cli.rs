@@ -22,7 +22,7 @@ use duthub_platform::secrets::default_secret_store;
 use duthub_proto::{IPC_PROTO_VERSION, Method};
 use tokio::sync::watch;
 
-use crate::{ServerContext, bridge, serve_connection};
+use crate::{ServerContext, bridge, mcp_stdio, serve_connection};
 
 enum CliAction {
     Run {
@@ -35,6 +35,13 @@ enum CliAction {
     Bridge {
         config_dir: Option<PathBuf>,
         workdir: Option<PathBuf>,
+        allow_autostart: bool,
+    },
+    McpStdio {
+        config_dir: Option<PathBuf>,
+        workdir: Option<PathBuf>,
+        dut_id: Option<String>,
+        domain_id: Option<String>,
         allow_autostart: bool,
     },
     Status {
@@ -54,6 +61,9 @@ fn parse_args(iter: impl IntoIterator<Item = String>) -> Result<CliAction, Strin
     let mut parent_pid: Option<u32> = None;
     let mut no_protocol_servers = false;
     let mut is_bridge = false;
+    let mut is_mcp_stdio = false;
+    let mut stdio_dut_id: Option<String> = None;
+    let mut stdio_domain_id: Option<String> = None;
     let mut allow_autostart = true;
     let mut is_status = false;
     let mut is_stop = false;
@@ -62,6 +72,27 @@ fn parse_args(iter: impl IntoIterator<Item = String>) -> Result<CliAction, Strin
         match arg.as_str() {
             "daemon" | "--daemon" => {}
             "bridge" => is_bridge = true,
+            "mcp-stdio" => is_mcp_stdio = true,
+            "--dut" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--dut requires a DUT ID".to_owned())?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err("--dut requires a non-empty DUT ID".to_owned());
+                }
+                stdio_dut_id = Some(trimmed.to_owned());
+            }
+            "--domain" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--domain requires a domain ID".to_owned())?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err("--domain requires a non-empty domain ID".to_owned());
+                }
+                stdio_domain_id = Some(trimmed.to_owned());
+            }
             "--config-dir" => {
                 let raw = args
                     .next()
@@ -100,6 +131,18 @@ fn parse_args(iter: impl IntoIterator<Item = String>) -> Result<CliAction, Strin
         }
     }
 
+    if is_mcp_stdio {
+        if stdio_dut_id.is_some() && stdio_domain_id.is_some() {
+            return Err("mcp-stdio accepts either --dut or --domain, not both".to_owned());
+        }
+        return Ok(CliAction::McpStdio {
+            config_dir,
+            workdir,
+            dut_id: stdio_dut_id,
+            domain_id: stdio_domain_id,
+            allow_autostart,
+        });
+    }
     if is_bridge {
         return Ok(CliAction::Bridge {
             config_dir,
@@ -143,6 +186,18 @@ fn resolve_paths(
     (config_dir, work_dir, artifact_root)
 }
 
+fn init_tracing(default_level: &str) {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level));
+    // Always write logs to stderr without ANSI escapes so stdio JSON-RPC pipes stay clean.
+    // Ignore Err when a global subscriber is already installed (e.g., embedded daemon or tests).
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_env_filter(filter)
+        .try_init();
+}
+
 /// Entry point for running `duthubd` CLI actions (daemon, bridge, status, stop).
 pub fn run_cli(args: impl IntoIterator<Item = String>) -> ExitCode {
     let action = match parse_args(args) {
@@ -152,6 +207,16 @@ pub fn run_cli(args: impl IntoIterator<Item = String>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    let default_level = match action {
+        CliAction::Run { .. } => "info",
+        CliAction::McpStdio { .. }
+        | CliAction::Bridge { .. }
+        | CliAction::Status { .. }
+        | CliAction::Stop { .. }
+        | CliAction::Help => "warn",
+    };
+    init_tracing(default_level);
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -165,8 +230,14 @@ pub fn run_cli(args: impl IntoIterator<Item = String>) -> ExitCode {
         }
     };
 
+    let is_mcp_stdio = matches!(action, CliAction::McpStdio { .. });
     let code = rt.block_on(run_action(action));
-    rt.shutdown_timeout(Duration::from_secs(2));
+    if is_mcp_stdio {
+        // On Windows a pending blocking stdin read cannot be cancelled by Tokio.
+        rt.shutdown_background();
+    } else {
+        rt.shutdown_timeout(Duration::from_secs(2));
+    }
     code
 }
 
@@ -174,15 +245,29 @@ async fn run_action(action: CliAction) -> ExitCode {
     match action {
         CliAction::Help => {
             println!(
-                "duthubd {}
-Usage:
-  duthubd [--daemon] [--workdir <dir>] [--idle-secs <n>] [--parent-pid <pid>]
-  duthubd --status [--workdir <dir>]
-  duthubd --stop [--workdir <dir>]
-  duthubd bridge [--workdir <dir>] [--no-autostart]",
+                "duthubd {}\nUsage:\n  duthubd [--daemon] [--workdir <dir>] [--idle-secs <n>] [--parent-pid <pid>]\n  duthubd --status [--workdir <dir>]\n  duthubd --stop [--workdir <dir>]\n  duthubd bridge [--workdir <dir>] [--no-autostart]\n  duthubd mcp-stdio [--dut <dut-id> | --domain <domain-id>] [--config-dir <dir>] [--workdir <dir>] [--no-autostart]",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
+        }
+        CliAction::McpStdio {
+            config_dir,
+            workdir,
+            dut_id,
+            domain_id,
+            allow_autostart,
+        } => {
+            let (cfg, _, _) = resolve_paths(config_dir.as_deref(), workdir.as_deref());
+            let code = mcp_stdio::run_mcp_stdio(
+                &cfg,
+                workdir.as_deref(),
+                dut_id.as_deref(),
+                domain_id.as_deref(),
+                allow_autostart,
+            )
+            .await;
+            let exit = u8::try_from(code).unwrap_or(1);
+            ExitCode::from(exit)
         }
         CliAction::Bridge {
             config_dir,
@@ -331,6 +416,9 @@ async fn run_daemon(
             secrets,
             hid_backend: Some(NativeHidBackend::boxed()),
             control_backend: None,
+            network_provider: Some(Arc::new(
+                duthub_platform::net::NativeNetworkInterfaceProvider,
+            )),
             start_protocol_servers,
             start_device_watchers: start_protocol_servers,
             demo_delay_ms: 80,
@@ -499,4 +587,50 @@ async fn wait_for_termination_signal() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn parse_args_supports_mcp_stdio_and_rejects_conflicting_scopes() {
+        let dut = parse_args([
+            "mcp-stdio".to_owned(),
+            "--dut".to_owned(),
+            "board-a".to_owned(),
+            "--no-autostart".to_owned(),
+        ])
+        .expect("parse mcp-stdio --dut");
+        assert!(matches!(
+            dut,
+            CliAction::McpStdio {
+                dut_id: Some(ref id),
+                domain_id: None,
+                allow_autostart: false,
+                ..
+            } if id == "board-a"
+        ));
+
+        let dom = parse_args([
+            "mcp-stdio".to_owned(),
+            "--domain".to_owned(),
+            "root".to_owned(),
+        ])
+        .expect("parse mcp-stdio --domain");
+        assert!(matches!(
+            dom,
+            CliAction::McpStdio {
+                dut_id: None,
+                domain_id: Some(ref id),
+                allow_autostart: true,
+                ..
+            } if id == "root"
+        ));
+
+        let err = parse_args([
+            "mcp-stdio".to_owned(),
+            "--dut".to_owned(),
+            "a".to_owned(),
+            "--domain".to_owned(),
+            "root".to_owned(),
+        ])
+        .err()
+        .expect("conflicting flags must fail");
+        assert!(err.contains("not both"), "{err}");
+    }
 }

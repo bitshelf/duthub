@@ -726,6 +726,56 @@ impl Workbench {
         self.mcp_export = self.core.mcp_export_config(None).ok();
     }
 
+    /// Refresh `mcp_status` (including live LAN and overlay VPN interfaces) off-thread.
+    pub(crate) fn spawn_refresh_mcp_status(&mut self, cx: &mut Context<Self>) {
+        if !self.is_live() || self.quitting {
+            return;
+        }
+        let core = self.core.clone();
+        let generation = self.target_generation;
+        cx.spawn(async move |weak, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move { core.mcp_status().ok() })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.quitting || this.target_generation != generation {
+                    return;
+                }
+                if let Some(status) = status {
+                    this.mcp_status = Some(status);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Return the `duthub` executable path and optional non-default `--config-dir` for `mcp-stdio`.
+    #[must_use]
+    pub(crate) fn resolved_stdio_command(&self) -> (String, Option<String>) {
+        let cmd = self
+            .mcp_status
+            .as_ref()
+            .and_then(|s| s.stdio_command.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if self.core.target().address.is_none() {
+                    std::env::current_exe()
+                        .ok()
+                        .map_or_else(|| "duthub".to_owned(), |p| p.display().to_string())
+                } else {
+                    "duthubd".to_owned()
+                }
+            });
+        let cfg_dir = self
+            .mcp_status
+            .as_ref()
+            .and_then(|s| s.stdio_config_dir.clone())
+            .filter(|s| !s.trim().is_empty());
+        (cmd, cfg_dir)
+    }
+
     pub(crate) fn spawn_refresh_domains(&mut self, cx: &mut Context<Self>) {
         if !self.is_live() || self.quitting {
             return;

@@ -29,6 +29,8 @@
 ### 3. MCP Authentication, Authorization, Leases & Manual Takeover
 
 - Every MCP HTTP listener requires Bearer auth, validates `Host` and rejects browser `Origin` headers, and rate-limits auth failures per source (`AUTH_FAILURE_LIMIT = 60` per `60s`, bounded `MAX_TRACKED_AUTH_SOURCES = 1024`) returning `429` with `Retry-After` `[crates/duthub-mcp/src/auth_http.rs:98-104]`.
+- Wildcard (`0.0.0.0`) listeners validate `Host` dynamically via `DynamicHostAllowlist` across live OS IPv4 interfaces (LAN + overlay/mesh VPN + loopback, refreshing on 5s TTL or 1s miss interval) plus `agentAccess.allowedHosts`, so multi-network and newly connected overlay adapters work simultaneously without restarting while unknown external hosts and browser `Origin` headers remain rejected with `403` `[crates/duthub-mcp/src/transport.rs]`, `[crates/duthub-mcp/src/http_transfer.rs]`.
+- Direct local-IPC `mcp-stdio` attaches exclusively over the owner-only Named Pipe / Unix socket authenticated with `daemon.json` (`"mcp_stdio_v1"` + `mcp.stdio_attach`) before event/writer tasks spawn, keeping HTTP listeners strictly fail-closed (`direct_stdio == false`). Direct-stdio sessions share `ControlLeaseManager` and `AuditSink` with HTTP/GUI while strictly enforcing `EndpointScope` (DUT isolation, custom-domain `allowedActions`, and ADB serial filtering) and disabling HTTP-only `x-mcp-file` upload capability.
 - HTTP requests fail closed with `401` even when `agentAccess.enabled == false`; stdio and in-process GUI use `Principal::LocalAdmin` `[crates/duthub-core/src/agent_access.rs:9-12,80-84]`.
 - Runtime indexes tokens by SHA-256 fingerprint and compares in constant time `[crates/duthub-core/src/agent_access.rs:15-16]`.
 - **Scoped credential model (`EndpointScope::{Domain, Dut}`)**:

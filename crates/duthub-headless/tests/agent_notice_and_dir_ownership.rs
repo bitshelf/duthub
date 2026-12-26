@@ -29,6 +29,7 @@ fn options(dir: &Path) -> DaemonOptions {
         secrets: Arc::new(MemorySecretStore::new()),
         hid_backend: None,
         control_backend: None,
+        network_provider: None,
         start_protocol_servers: false,
         start_device_watchers: false,
         demo_delay_ms: 1,

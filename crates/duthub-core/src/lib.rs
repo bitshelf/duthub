@@ -25,6 +25,7 @@ pub mod llm;
 pub mod log_archive;
 pub mod media_op;
 pub mod model;
+pub mod net;
 pub mod node;
 pub mod path_guard;
 pub mod process;
@@ -75,6 +76,7 @@ pub use lease::{
 };
 pub use llm::{Provider, model_provider_credential_id};
 pub use model::{A2aConfig, A2aPeer, DutsFile, HidConfig, OpenOcdConfig, SettingsFile};
+pub use net::{HostNetworkInterface, NetworkInterfaceProvider, NetworkKind};
 pub use node::{
     DutNode, DutNodeSummary, NodeCapability, NodeRecipe, NodeResource, RecipeError, RecipeStep,
     RelayRole, ResourceConflict, plan_recipe, required_actions, validate_node_resources,
