@@ -251,11 +251,16 @@ async fn endpoint_without_a_notifier_hides_and_rejects_notify_user() {
     let names = tool_names(&tools);
     assert_eq!(
         names.len(),
-        16,
-        "no notifier keeps the 16-tool read-only surface: {names:?}"
+        17,
+        "no notifier keeps the 17-tool read-only surface: {names:?}"
     );
     assert!(
         names.iter().any(|name| name == "list_com_ports"),
+        "{names:?}"
+    );
+    assert!(names.iter().any(|name| name == "flash_list"), "{names:?}");
+    assert!(
+        !names.iter().any(|name| name == "flash_update"),
         "{names:?}"
     );
     assert!(!names.iter().any(|name| name == NOTIFY), "{names:?}");
@@ -274,7 +279,7 @@ async fn endpoint_without_a_notifier_hides_and_rejects_notify_user() {
     task.abort();
 }
 
-/// With a notifier the endpoint exposes 23 tools and a notice without a DUT
+/// With a notifier the endpoint exposes 27 tools and a notice without a DUT
 /// binds to the listener's DUT.
 #[tokio::test]
 async fn dut_bound_endpoint_lists_all_tools_and_queues_a_notice() {
@@ -298,7 +303,9 @@ async fn dut_bound_endpoint_lists_all_tools_and_queues_a_notice() {
 
     let tools = client.list_all_tools().await.expect("tools/list");
     let names = tool_names(&tools);
-    assert_eq!(names.len(), 25, "{names:?}");
+    assert_eq!(names.len(), 27, "{names:?}");
+    assert!(names.iter().any(|name| name == "flash_list"), "{names:?}");
+    assert!(names.iter().any(|name| name == "flash_update"), "{names:?}");
     assert!(
         names.iter().any(|name| name == "list_com_ports"),
         "{names:?}"

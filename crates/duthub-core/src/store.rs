@@ -271,7 +271,7 @@ pub fn default_settings() -> SettingsFile {
             ..TerminalSettings::default()
         },
         commands: Vec::new(),
-        flash_tools: vec![FlashToolPreset::builtin_upgrade_tool()],
+        flash_tools: vec![FlashToolPreset::builtin_rockchip_upgrade_tool()],
         agent: crate::model::AgentSettings::default(),
         tools: ToolsSettings {
             adb_executable: "adb".into(),
@@ -304,9 +304,6 @@ pub fn load_settings(dir: &Path) -> DeviceResult<SettingsFile> {
     match serde_json::from_str::<SettingsFile>(&raw) {
         Ok(mut settings) => {
             normalize_preset_ids(&mut settings.flash_tools);
-            for preset in &mut settings.flash_tools {
-                preset.hydrate_legacy_upgrade_tool_defaults();
-            }
             seed_default_highlight_rules(&mut settings);
             Ok(settings)
         }
@@ -905,7 +902,17 @@ mod tests {
             "version": 1,
             "appearance": { "theme": "dark", "language": "zh-CN", "platform": "windows" },
             "flashTools": [
-                { "name": "upgrade_tool", "executable": "upgrade_tool", "testArgs": "--help" },
+                {
+                    "name": "upgrade_tool",
+                    "executable": "upgrade_tool",
+                    "testArgs": "--help",
+                    "listArgs": "ld",
+                    "rebootArgs": "rd",
+                    "flashArgs": "uf {image}",
+                    "targetSelectArgs": "-s {target}",
+                    "listParser": { "lineRegex": ".*", "loaderModes": ["loader"], "maskromModes": ["maskrom"], "excludeVidPids": ["2207:5000"], "maskromRequiresEmptySerial": true },
+                    "noDeviceMarkers": ["no rockusb device"]
+                },
                 { "name": "upgrade_tool", "executable": "C:/tools/ut2/upgrade_tool.exe", "testArgs": "--version" },
                 { "name": "瑞芯微 工具", "executable": "rkdevtool" }
             ]
@@ -920,23 +927,16 @@ mod tests {
         );
         // Use a stable fallback for non-ASCII names and avoid existing IDs.
         assert_eq!(ids[2], "preset");
-        // Reopening the same legacy configuration yields the same IDs.
+        // Reopening the same configuration yields the same IDs.
         let again = load_settings(&dir).unwrap();
         let ids2: Vec<&str> = again.flash_tools.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, ids2);
-        // Legacy `upgrade_tool` entries inherit default list/reboot/flash/parser config.
-        assert_eq!(settings.flash_tools[0].list_args, "ld");
-        assert_eq!(settings.flash_tools[0].reboot_args, "rd");
-        assert_eq!(settings.flash_tools[0].flash_args, "uf {image}");
-        assert_eq!(settings.flash_tools[0].target_select_args, "-s {target}");
-        assert!(
-            settings.flash_tools[0]
-                .list_parser
-                .maskrom_requires_empty_serial
+        // Presets default to the built-in Rockchip driver when omitted.
+        assert_eq!(
+            settings.flash_tools[0].driver,
+            crate::model::FlashDriverKind::RockchipUpgradeTool
         );
-        // Non-upgrade_tool preset stays untouched.
-        assert_eq!(settings.flash_tools[2].list_args, "");
-        assert!(settings.flash_tools[2].list_parser.is_empty());
+        assert_eq!(settings.flash_tools[2].executable, "rkdevtool");
         std::fs::remove_dir_all(&dir).ok();
     }
 

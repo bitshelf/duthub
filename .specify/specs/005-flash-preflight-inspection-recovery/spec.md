@@ -11,18 +11,19 @@
 ## Overview & Boundaries
 
 - **Retained Behaviors**:
-  - Preflight RockUSB device presence via `flash_list` before `dut_control(action="flash_update")` enters `LeasePhase::Protected`.
-  - `LeasePhase::Protected` flash mutual exclusion with unconditional `Protected -> Free` exit on completion, failure, or error (returning factual `exitCode`/`stdout`/`stderr` to the Agent).
+  - Preflight download-mode device presence and target selection via `flash_list` before `flash_update` enters `LeasePhase::Protected`.
+  - `LeasePhase::Protected` flash mutual exclusion with RAII `ProtectedFlashGuard` guaranteeing clean `Protected -> Free` exit on completion, failure, or error.
   - Real-time lease phase push (`ServerEvent::LeaseChanged` / `DaemonEvent::LeaseChanged`) invoked strictly after dropping the `states` mutex guard.
-  - Non-silent surfacing of async serial write denials from `duthubd` in the desktop UI (while normal `Protected` operations stay suppressed).
+  - Non-silent surfacing of async serial write denials from `duthubd` in the desktop UI (while normal `Protected` operations keep their passive banner/suppression behavior).
+  - Stateless `FlashDriver` execution excluding driver-defined non-BootROM gadgets and failing closed with `FLASH_DEVICE_NOT_IN_DOWNLOAD`, `FLASH_AMBIGUOUS_DEVICE`, `FLASH_TARGET_NOT_FOUND`, or `FLASH_PREFLIGHT_FAILED` before entering `Protected`.
 - **Removed Behaviors**:
   - `LeasePhase::NeedsInspection`, `LeaseStatus.inspection_op`, `LeaseStatusDto.inspectionOp`, and `AlertCode::NeedsInspection`.
-  - Heuristic flash failure classification and `needsInspection` MCP response field.
+  - Heuristic flash failure classification (pre-spawn markers / non-destructive output regexes) and `needsInspection` MCP response field.
   - `lease.resolve_inspection` IPC method, TUI `Ctrl+B s` recovery action, desktop "Mark safe & recover" controls, and `duthubd --resolve-inspection <dutId>`.
 - **Out of Scope**:
   - Changing firmware flashing executables or adding shell interpolation.
   - Client-side speculative dropping of keystrokes based on cached lease state (`duthubd` remains the single source of truth).
-- **Upstream Callers / Downstream Dependencies**: MCP clients call `dut_control(action="flash_update")`; thin clients (`apps/desktop`, `apps/duthub-tui`) receive `ServerEvent::LeaseChanged`.
+- **Upstream Callers / Downstream Dependencies**: MCP clients call `flash_list` / `flash_update`; thin clients (`apps/desktop`, `apps/duthub-tui`) receive `ServerEvent::LeaseChanged`.
 
 ## Domain Model & Public Contracts
 
@@ -35,13 +36,13 @@
 
 ## User / Caller Scenarios & Testing
 
-### Scenario 1 - `flash_update` Preflight Without Loader/MaskROM (Priority: P1)
+### Scenario 1 - `flash_update` Preflight Without Download-Mode Device (Priority: P1)
 
 **Independent Test**: `cargo test -p duthub-mcp --test transfer_and_flash_e2e`
 
 **Acceptance Scenarios**:
 
-1. **Given** a DUT whose `flash_list` returns no Loader or MaskROM device (e.g. `"List of rockusb connected(0)"`), **When** an Agent calls `dut_control(action="flash_update", fileId=..., leaseId=...)`, **Then** it fails immediately with coded error `-32000`, `data.kind = "precondition"`, `data.code = "FLASH_DEVICE_NOT_IN_LOADER"`, capability-aware `hint`, does NOT call the flash backend, does NOT enter `Protected`, and preserves the explicit `leaseId`.
+1. **Given** a DUT whose `flash_list` returns no download-mode device (e.g. `"List of rockusb connected(0)"`), **When** an Agent calls `flash_update(dutId=..., fileId=..., leaseId=...)`, **Then** it fails immediately with coded error `-32000`, `data.kind = "precondition"`, `data.code = "FLASH_DEVICE_NOT_IN_DOWNLOAD"`, capability-aware `hint`, does NOT call the flash backend, does NOT enter `Protected`, and preserves the explicit `leaseId`.
 2. **Given** `flash_list` itself errors (missing preset or executable), **When** `flash_update` runs, **Then** it fails with `FLASH_PREFLIGHT_FAILED` without locking the DUT.
 
 ### Scenario 2 - Clean `Protected -> Free` Exit on Flash Faults (Priority: P1)
@@ -81,18 +82,18 @@
 
 ## Requirements
 
-- **FR-001**: `dut_control(action="flash_update")` MUST run `flash_list` preflight before entering `LeasePhase::Protected`.
-- **FR-002**: `exit_protected(dut_id)` MUST always transition a DUT from `LeasePhase::Protected` back to `Free` on completion, failure, or error.
+- **FR-001**: `flash_update` MUST run `flash_list` preflight before entering `LeasePhase::Protected`.
+- **FR-002**: `ProtectedFlashGuard` MUST call `exit_protected(dut_id)` on every exit path so a DUT always returns to `Free` when flashing ends or fails.
 - **FR-003**: `ControlLeaseManager` change callbacks MUST execute outside the `states` mutex lock.
 - **FR-004**: `flash_update` MUST return factual execution diagnostics (`ok`, `exitCode`, `stdout`, `stderr`, `leaseReleasedAfterProtected`, `nextActionHint`) without heuristic failure classification.
-- **FR-005**: Desktop UI MUST surface async `SessionWrite` denials instead of dropping them with only a log line, **except** during normal `Protected` operations (such as active firmware flashing), where noisy `serialWriteBlockedProtected` toasts, actor `[lease]` error notes, and background heartbeat probes are suppressed/deferred.
-- **FR-006**: `dut_control(action="flash_list"|"flash_update"|"flash_reboot")` MUST use the active preset's `FlashListParser` and `targetSelectArgs`, exclude configured non-BootROM gadgets, lock newly entered devices via directed multiset diff (`current_flashable \ baseline`) from automatic pre-entry baselines, pass `targetSelectArgs` whenever a target ID is resolved, and fail closed with `FLASH_DEVICE_NOT_IN_LOADER`, `FLASH_AMBIGUOUS_DEVICE`, or `FLASH_TARGET_NOT_FOUND` before entering `Protected`.
+- **FR-005**: Desktop UI MUST surface async `SessionWrite` denials instead of dropping them with only a log line, **except** during normal `Protected` operations (such as active firmware flashing), where `terminal-protected-banner` informs the operator and `serialWriteBlockedProtected` toasts, actor `[lease]` error notes, and background heartbeat probes are suppressed/deferred.
+- **FR-006**: `flash_list` and `flash_update` MUST execute through the active preset's `FlashDriver` implementation, exclude driver-defined non-BootROM gadgets, select targets statelessly (explicit `targetId` or unique detected download-mode device), and fail closed with `FLASH_DEVICE_NOT_IN_DOWNLOAD`, `FLASH_AMBIGUOUS_DEVICE`, or `FLASH_TARGET_NOT_FOUND` before entering `Protected`. There is no `flash_reboot` tool or implicit cross-action baseline tracker.
 
 ## Error & Failure Semantics
 
 | Error Variant / Code | Trigger Condition | Caller Recovery | Panic / `expect` Risk |
 | --- | --- | --- | --- |
-| `FLASH_DEVICE_NOT_IN_LOADER` | `flash_list` reports neither Loader nor MaskROM | Enter Loader/MaskROM (`adb_exec reboot_loader`, `enter_download`, or manual), verify via `flash_list`, retry | None |
+| `FLASH_DEVICE_NOT_IN_DOWNLOAD` | `flash_list` reports no download-mode device | Enter download mode explicitly (`adb_exec reboot_loader`, `dut_control(action="enter_download")`, or manual), verify via `flash_list`, retry | None |
 | `FLASH_PREFLIGHT_FAILED` | `flash_list` failed to run (preset/exe error) | Check flash preset config and executable path; DUT was not locked | None |
 | `DUT_PROTECTED` | Active protected op (e.g. `flash_update`) | Wait and poll `dut_status` until `dutState == "ready"` | None |
 

@@ -144,10 +144,6 @@ impl McpState for FixtureState {
         Err("fixture is read-only".into())
     }
 
-    fn flash_test(&self, _preset_id: &str) -> Result<ProcessResultDto, String> {
-        Err("fixture is read-only".into())
-    }
-
     fn approval_issue(&self, dut_id: &str, action: &str, _args_json: &str) -> ApprovalIssueResult {
         ApprovalIssueResult {
             token: "apr-fixture".into(),

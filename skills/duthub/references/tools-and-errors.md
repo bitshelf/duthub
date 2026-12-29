@@ -13,7 +13,7 @@ Takes no parameters (`{}`). Returns `{ scope, domains: [{ domainId, name, parent
 | `offset` | `number` | Pagination offset (default `0`). |
 | `limit` | `number` | Page size (`1..=200`, default `80`). |
 
-Returns `{ domainId, files: [{ id, filename, domainId, domainName, bytes, mtimeUnixMs, sha256, resourceUri, inherited }], total, nextOffset }`. Returned `id` values (`domain:<domainId>/image/<filename>`) can be passed directly to `dut_control(action="flash_update")`.
+Returns `{ domainId, files: [{ id, filename, domainId, domainName, bytes, mtimeUnixMs, sha256, resourceUri, inherited }], total, nextOffset }`. Returned `id` values (`domain:<domainId>/image/<filename>`) can be passed directly to `flash_update`.
 
 ### `dut_files` (Read-Only, Plan-Allowed)
 | Field | Type | Notes |
@@ -98,13 +98,29 @@ Response diagnostics: `rebootTriggered` (`"soft" | "reset" | "powerCycle" | "dow
 
 Response: `segmentCount`, `totalRawBytes`, `exportBytes`, `sha256`, `snapshotAtUnixMs`, `downloadUrl`, `gzipDownloadUrl`, and optional `inlineText`. For large multi-MB logs, download `downloadUrl` or `gzipDownloadUrl` in one HTTP `GET` with `Authorization: Bearer <TOKEN>`.
 
-### `dut_control` (`power` / `reset` / `relay` / `flash`)
-- `action`: `power_on` | `power_off` | `power_cycle` | `reset` | `power_key_short` | `power_key_long` | `enter_download` | `custom_key` | `relay_test` | `flash_list` | `flash_update` | `flash_reboot` | `acquire_lease` | `renew_lease` | `release_lease`.
+### `flash_list` (Read-Only, Plan-Allowed, `idempotentHint: true`)
+| Field | Type | Notes |
+|---|---|---|
+| `dutId` | `string` (required) | Target DUT ID. |
+| `presetId` | `string` | Optional preset ID from `dut_status.flashPresets`. |
+
+Stateless probe via the configured `FlashDriver`. Excludes driver-defined non-BootROM gadgets (e.g., Rockchip `2207:5000` and `Maskrom` devices with non-empty `SerialNo`) and returns `{ driver, socVendor, inDownload, targetId, selectionSource, ambiguous, devices, candidates, excluded, stdout, stderr, exitCode }`.
+
+### `flash_update` (`flash`, Destructive, `destructiveHint: true`, `idempotentHint: false`)
+| Field | Type | Notes |
+|---|---|---|
+| `dutId` | `string` (required) | Target DUT ID. |
+| `fileId` | `string` (required) | Image from `dut_files(category="image")` or `domain_files`: explicit DUT-private `"image/update.img"`, explicit shared `"domain:<domainId>/image/update.img"` (must be an ancestor of `dutId`), or bare `"update.img"` (resolved nearest-first: DUT private `image/` → legacy bare → ancestor domains → `root`). |
+| `presetId` | `string` | Optional preset ID from `dut_status.flashPresets`. |
+| `targetId` | `string` | Optional tool-native target selector (e.g., Rockchip `LocationID`) from `flash_list`. Required when multiple download-mode boards are attached. |
+| `leaseId` / `sessionName` / `waitMs` / `notifyOnBlocked` | lease controls | Reuse an acquired lease or wait in FIFO queue. |
+
+Large 1.5–5.5 GB images take 45–240s — set MCP HTTP client timeout ≥ 300s. Runs `flash_list` preflight and target selection before entering `Protected`; responses report factual `ok`, `driver`, `targetId`, `selectionSource`, `exitCode`, `elapsedMs`, `stdout`, `stderr`, `waitedMs`, `leaseReleasedAfterProtected`, and `nextActionHint`. `Protected` always exits cleanly back to `Free` on completion, failure, or error — the Agent decides whether to retry, switch image, or escalate via `notify_user`. Missing image returns `IMAGE_NOT_FOUND`, non-ancestor domain returns `DOMAIN_IMAGE_UNAUTHORIZED`, missing/excluded device returns `FLASH_DEVICE_NOT_IN_DOWNLOAD`, multiple ambiguous devices return `FLASH_AMBIGUOUS_DEVICE` (never defaulting to `DevNo=1`), and an unknown explicit `targetId` returns `FLASH_TARGET_NOT_FOUND` (`FLASH_PREFLIGHT_FAILED` if `flash_list` fails) without entering `Protected`.
+
+### `dut_control` (`power` / `reset` / `relay`)
+- `action`: `power_on` | `power_off` | `power_cycle` | `reset` | `power_key_short` | `power_key_long` | `enter_download` | `custom_key` | `relay_test` | `acquire_lease` | `renew_lease` | `release_lease`.
 - `custom_key`: pass `keyId` (from `dut_status.relay.keys` or `dut_list`) and optional `holdMs` (`200..=10000`, default `1500`).
 - **`acquire_lease` requires `sessionName`** (non-empty, ≤128 chars, no control characters). Records `acquiredAtUnixMs` so other Agents see `sessionName` and `occupiedSecs` in `dut_list` / `dut_status`.
-- `flash_list`: accepts optional `presetId` and `captureBaseline: true` (snapshots the current device list before manually entering download mode). Excludes preset-configured non-BootROM gadgets (e.g. `2207:5000` and `Maskrom` devices with non-empty `SerialNo` on `upgrade_tool`) and reports `inLoader`, `inMaskrom`, `targetLocationId`, `selectionSource`, `ambiguous`, `devices`, `candidates`, and `addedDevices`.
-- `flash_update` / `flash_reboot`: accept optional `presetId` (from `dut_status.flashPresets`) and explicit `locationId` (tool-native target selector such as Rockchip `LocationID`). `flash_update` passes `fileId` from `dut_files(category="image")` or `domain_files`: explicit DUT-private `"image/update.img"`, explicit shared `"domain:<domainId>/image/update.img"` (must be an ancestor of `dutId`), or bare `"update.img"` (resolved nearest-first: DUT private `image/` → legacy bare → ancestor domains → `root`). Large 1.5–5.5 GB images take 45–240s — set MCP HTTP client timeout ≥ 300s. Runs `flash_list` preflight and target selection before entering `Protected`; responses include `targetLocationId` and `selectionSource`.
-- Missing image returns `IMAGE_NOT_FOUND` (with available private/shared images and upload endpoint hints), referencing a non-ancestor domain returns `DOMAIN_IMAGE_UNAUTHORIZED`, missing/excluded device returns `FLASH_DEVICE_NOT_IN_LOADER`, multiple ambiguous devices return `FLASH_AMBIGUOUS_DEVICE` (never defaulting to `DevNo=1`), and an unknown explicit `locationId` returns `FLASH_TARGET_NOT_FOUND` (`FLASH_PREFLIGHT_FAILED` if `flash_list` fails) without entering `Protected`.
 
 ### HTTP Binary Transfer & Bulk Export Endpoints (Same MCP Port)
 - **Streaming `PUT` (DUT / Domain)**: `PUT /dut/{dutId}/image/{filename}` and `PUT /domain/{domainId}/image/{filename}` (`?overwrite=true` optional, `X-Content-SHA256: <64-hex>` optional). Requires `DutAction::Flash` grant; accepts `.img`, `.bin`, `.iso` up to 30 GiB; returns `201 Created` with `fileId` and `sha256`. Shared domain downloads use `GET /domain/{domainId}/image/{filename}` (readable by self and descendants).
@@ -140,7 +156,7 @@ Response: `segmentCount`, `totalRawBytes`, `exportBytes`, `sha256`, `snapshotAtU
 | `domain_not_found` (`404` HTTP) | Target `domainId` does not exist in workspace topology | Call `domain_list` to discover valid `domainId` values (`"root"` or `dom-*`). |
 | `DOMAIN_IMAGE_UNAUTHORIZED` | `flash_update` referenced `domain:<domainId>/image/<file>` where `<domainId>` is not an ancestor of `dutId` | Use `dut_files(dutId, category="image")` or `domain_files(domainId)` to pick a shared image from an ancestor domain (or upload to this DUT/domain). |
 | `MANUAL_CONTROL` | Human Manual Takeover is enabled | Stop all write/control calls (relay, power, serial input, ADB, flash, upload). Reading the console, screenshots and recording keep working. Wait until the operator turns off Manual Takeover. |
-| `FLASH_DEVICE_NOT_IN_LOADER` / `FLASH_AMBIGUOUS_DEVICE` / `FLASH_TARGET_NOT_FOUND` / `FLASH_PREFLIGHT_FAILED` | `flash_update` / `flash_reboot` preflight detected zero flashable/newly-added devices, multiple ambiguous devices, a missing explicit `locationId`, or a `flash_list` error before entering `Protected` (DUT NOT locked, explicit lease preserved) | Capture a pre-entry baseline (`flash_list(captureBaseline=true)` or automatic on `enter_download` / `adb_exec(op="reboot_loader")`), confirm `targetLocationId` via `flash_list`, and pass `locationId` when multiple flashable boards are attached. |
+| `FLASH_DEVICE_NOT_IN_DOWNLOAD` / `FLASH_AMBIGUOUS_DEVICE` / `FLASH_TARGET_NOT_FOUND` / `FLASH_PREFLIGHT_FAILED` | `flash_update` preflight detected zero download-mode devices, multiple ambiguous devices, a missing explicit `targetId`, or a `flash_list` error before entering `Protected` (DUT NOT locked, explicit lease preserved) | Enter download mode explicitly (`dut_control(action="enter_download")`, `adb_exec(op="reboot_loader")`, or relay-reset + U-Boot), confirm `targetId` via `flash_list`, and pass `targetId` when multiple download-mode boards are attached. |
 | `INVALID_FILE_ID` / `IMAGE_NOT_FOUND` | Bad image filename/path or image not staged inside the DUT folder | Pass a plain filename or `image/<name>` (`.img`/`.bin`/`.iso`) from `dut_files(category="image")`; if absent, upload via `PUT /dut/{dutId}/image/{filename}` (`curl -T`) or tus 1.0.0 `/dut/{dutId}/transfer` (`ztus`). |
 | `DUT_DIR_OWNED_BY_ANOTHER` (`data.directory`, `data.ownerDutId`, `data.humanNotified`) | The folder named after the DUT carries the owner marker of another DUT: a removed one (`humanNotified: true`, the operator got a desktop decision alert) or a configured DUT with the same name | **Do not retry.** Wait for the operator to take the folder over, or ask them to rename the DUT that owns it. `agent_feedback` still succeeds and reports `stored: "workspace"`. |
 | `PLAN_MODE_ONLY` / `UNAUTHORIZED` | Credential lacks the required DUT/domain/action grant. A `reboot` trigger needs the grant of the channel it drives on top of `serialWrite` (`reset`, `power` or `relay`). | Do not brute-force retries. Inspect `dut_status.grants`, `dut_status.capabilities`, and `domain_list`. Switch to a token covering that domain/DUT (e.g. a DUT-dedicated endpoint holds the 8 standard actions for that DUT), or ask the operator to adjust the domain's allowed actions / token under `Settings → Domains`. |

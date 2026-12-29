@@ -303,10 +303,6 @@ impl McpState for DomainFixtureState {
         Err("unavailable".into())
     }
 
-    fn flash_test(&self, _preset_id: &str) -> Result<ProcessResultDto, String> {
-        Err("unavailable".into())
-    }
-
     fn approval_issue(
         &self,
         _dut_id: &str,
@@ -692,10 +688,9 @@ async fn domain_mcp_enforces_scope_shared_images_and_write_boundary() {
     assert!(deny_sibling_df.is_err(), "sibling domain_files must fail");
     let deny_sibling_flash = client
         .call_tool(
-            CallToolRequestParams::new("dut_control").with_arguments(
+            CallToolRequestParams::new("flash_update").with_arguments(
                 json!({
                     "dutId": "dut-rk-1",
-                    "action": "flash_update",
                     "fileId": "domain:dom-other/image/sec.img"
                 })
                 .as_object()
@@ -797,10 +792,9 @@ async fn domain_mcp_enforces_scope_shared_images_and_write_boundary() {
 
     let blocked_flash = client
         .call_tool(
-            CallToolRequestParams::new("dut_control").with_arguments(
+            CallToolRequestParams::new("flash_update").with_arguments(
                 json!({
                     "dutId": "dut-rk-1",
-                    "action": "flash_update",
                     "fileId": "domain:dom-rk/image/tus_shared.img"
                 })
                 .as_object()
@@ -967,10 +961,9 @@ async fn domain_mcp_enforces_scope_shared_images_and_write_boundary() {
     // Flashing with an explicit shared domain image reference succeeds and forwards the canonical ref.
     let fu = client
         .call_tool(
-            CallToolRequestParams::new("dut_control").with_arguments(
+            CallToolRequestParams::new("flash_update").with_arguments(
                 json!({
                     "dutId": "dut-rk-1",
-                    "action": "flash_update",
                     "fileId": "domain:dom-rk/image/rk.img"
                 })
                 .as_object()

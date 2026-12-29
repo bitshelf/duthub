@@ -69,6 +69,11 @@ impl Workbench {
                 .relay_boards
                 .get(self.conn.relay_board_selected)
                 .map(|b| b.id.as_str()),
+            In::FlashPresetName | In::FlashPresetExe => self
+                .settings
+                .flash_tools
+                .get(self.settings_ui.flash_preset_selected)
+                .map(|pr| pr.id.as_str()),
             _ => self.selected_dut_view().map(|d| d.id.as_str()),
         };
         entity.map(|e| format!("{server_id}::{e}"))
@@ -141,6 +146,23 @@ impl Workbench {
                         b.name.clone()
                     } else {
                         b.node.clone()
+                    }
+                })
+            }
+            In::FlashPresetName | In::FlashPresetExe => {
+                let saved = self
+                    .settings
+                    .flash_tools
+                    .get(self.settings_ui.flash_preset_selected);
+                let preset = match (&self.settings_ui.flash_preset_draft, saved) {
+                    (Some(draft), Some(s)) if draft.id == s.id => Some(draft),
+                    _ => saved,
+                };
+                preset.map_or_default(|pr| {
+                    if id == In::FlashPresetName {
+                        pr.name.clone()
+                    } else {
+                        pr.executable.clone()
                     }
                 })
             }
@@ -232,6 +254,24 @@ impl Workbench {
                         draft.name = value;
                     } else {
                         draft.node = value;
+                    }
+                }
+            }
+            In::FlashPresetName | In::FlashPresetExe => {
+                if let Some(saved) = self
+                    .settings
+                    .flash_tools
+                    .get(self.settings_ui.flash_preset_selected)
+                    .cloned()
+                {
+                    let draft = match &mut self.settings_ui.flash_preset_draft {
+                        Some(existing) if existing.id == saved.id => existing,
+                        slot => slot.insert(saved),
+                    };
+                    if id == In::FlashPresetName {
+                        draft.name = value;
+                    } else {
+                        draft.executable = value;
                     }
                 }
             }
@@ -524,6 +564,7 @@ impl Workbench {
             {
                 self.form.boot_reference_edits.remove(&prev);
                 self.form.boot_similarity_drafts.remove(&prev);
+                self.conn.flash_output.clear();
             }
             self.selected_dut_id = Some(dut.id.clone());
             self.conn.editing_dut = Some(dut.clone());
@@ -2028,15 +2069,9 @@ fn flash_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Workbenc
         .enumerate()
         .map(|(i, pr)| (pr.name.clone(), i))
         .collect();
-    let active_preset = selected_preset
-        .map(|pr| pr.id.clone())
-        .or_else(|| dut.flash.preset_id.clone());
-    let show_test = selected_preset.is_some_and(duthub_core::model::FlashToolPreset::has_test);
-    let show_list = selected_preset.is_some_and(duthub_core::model::FlashToolPreset::has_list);
-    let show_reboot = selected_preset.is_some_and(duthub_core::model::FlashToolPreset::has_reboot);
-    let test_exe =
-        selected_preset.map_or_else(|| dut.flash.executable.clone(), |pr| pr.executable.clone());
-    let test_args = selected_preset.map(|pr| pr.test_args.clone());
+    let selected_action = selected_preset
+        .filter(|pr| !pr.executable.trim().is_empty())
+        .map(|pr| (pr.driver, pr.executable.clone(), pr.id.clone()));
     let preset_copies: Vec<(String, String)> = presets
         .iter()
         .map(|pr| (pr.id.clone(), pr.executable.clone()))
@@ -2067,21 +2102,20 @@ fn flash_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Workbenc
         p,
     ));
 
-    if show_test || show_list || show_reboot {
-        let mut actions = div().flex().flex_wrap().gap(px(6.));
-        if show_test {
-            let exe = test_exe.clone();
-            let args = test_args.clone().unwrap_or_default();
-            actions = actions.child(
+    if let Some((driver, exe, pid)) = selected_action {
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .child(
                 btn(
                     "flash-test-btn",
                     i18n::label("testAction"),
                     BtnVariant::Tiny,
                     p,
                 )
-                .disabled(exe.trim().is_empty())
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    match this.core.flash_test_preset(&exe, &args) {
+                    match this.core.flash_test_preset(driver, &exe) {
                         Ok(res) => {
                             this.conn.flash_output = if res.stdout.trim().is_empty() {
                                 res.stderr
@@ -2093,38 +2127,16 @@ fn flash_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Workbenc
                     }
                     cx.notify();
                 })),
-            );
-        }
-        if show_list {
-            let pid = active_preset.clone();
-            actions = actions.child(btn("flash-list-btn", "List", BtnVariant::Tiny, p).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    match this.core.flash_list(pid.as_deref()) {
-                        Ok(res) => {
-                            this.conn.flash_output = if res.stdout.trim().is_empty() {
-                                res.stderr
-                            } else {
-                                res.stdout
-                            };
-                        }
-                        Err(err) => this.conn.flash_output = err.to_string(),
-                    }
-                    cx.notify();
-                }),
-            ));
-        }
-        if show_reboot {
-            let reboot_dut = dut.id.clone();
-            let pid = active_preset.clone();
-            actions = actions.child(
+            )
+            .child(
                 btn(
-                    "flash-reboot-btn",
-                    i18n::label("reset"),
+                    "flash-list-btn",
+                    i18n::label("flashListAction"),
                     BtnVariant::Tiny,
                     p,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    match this.core.flash_reboot(&reboot_dut, pid.as_deref()) {
+                    match this.core.flash_list(Some(&pid)) {
                         Ok(res) => {
                             this.conn.flash_output = if res.stdout.trim().is_empty() {
                                 res.stderr
@@ -2137,7 +2149,6 @@ fn flash_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Workbenc
                     cx.notify();
                 })),
             );
-        }
         body = body.child(actions);
     }
 

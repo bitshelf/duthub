@@ -111,10 +111,6 @@ impl McpState for WorkspaceFixtureState {
         Err("adb is unavailable in the workspace fixture".into())
     }
 
-    fn flash_test(&self, _preset_id: &str) -> Result<ProcessResultDto, String> {
-        Err("flash is unavailable in the workspace fixture".into())
-    }
-
     fn approval_issue(
         &self,
         _dut_id: &str,

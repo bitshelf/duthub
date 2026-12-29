@@ -112,10 +112,6 @@ impl McpState for IoFixtureState {
         Err("adb is unavailable in the IO fixture".into())
     }
 
-    fn flash_test(&self, _preset_id: &str) -> Result<ProcessResultDto, String> {
-        Err("flash is unavailable in the IO fixture".into())
-    }
-
     fn approval_issue(
         &self,
         _dut_id: &str,

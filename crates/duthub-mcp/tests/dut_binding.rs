@@ -32,12 +32,13 @@ use duthub_mcp::state::{
 use duthub_mcp::transport::http_router_for_scope;
 
 /// Streamlined Plan tools (aligned with `server::PLAN_TOOL_NAMES`).
-const PLAN_TOOLS: [&str; 16] = [
+const PLAN_TOOLS: [&str; 17] = [
     "dut_list",
     "dut_status",
     "domain_list",
     "domain_files",
     "list_com_ports",
+    "flash_list",
     "serial_read",
     "log_segments",
     "log_segment_read",
@@ -203,10 +204,6 @@ impl McpState for FixtureState {
         _approval_token: &str,
         _writer: duthub_core::lease::WriteIdentity,
     ) -> Result<(), String> {
-        Err("fixture is read-only".into())
-    }
-
-    fn flash_test(&self, _preset_id: &str) -> Result<ProcessResultDto, String> {
         Err("fixture is read-only".into())
     }
 

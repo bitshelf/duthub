@@ -1,25 +1,23 @@
 //! Built-in tool downloads (live byte progress & proxy policy), Flash tool presets,
 //! and USB Debug (ADB / HDC) executable settings.
 
-use duthub_core::model::{DownloadProxyMode, FlashListParser, FlashToolPreset};
+use duthub_core::model::{DownloadProxyMode, FlashDriverKind, FlashToolPreset};
 use duthub_proto::dto::ToolStatusDto;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AppContext, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, TestSupportExt, Window, div, px,
 };
 
-use crate::components::{BtnVariant, btn, field, icon_btn, panel_head, subtle};
+use crate::components::{BtnVariant, btn, field, subtle};
 use crate::i18n;
 use crate::inputs::In;
 use crate::theme::{MONO_FONT, Palette};
 use crate::workbench::Workbench;
 
-use super::{setting_row, settings_panel, settings_panel_with_header};
+use super::{setting_row, settings_panel};
 
 /// Format byte counters cleanly (`B`, `KiB`, `MiB`).
 #[must_use]
@@ -97,172 +95,363 @@ pub fn tool_install_controls(
     )
 }
 
-/// Render Flash Tool presets page (`Flash` tab in Settings).
+/// Localized display label for a built-in [`FlashDriverKind`].
+fn flash_driver_label(kind: FlashDriverKind) -> String {
+    match kind {
+        FlashDriverKind::RockchipUpgradeTool => {
+            i18n::label("flashDriverRockchipUpgradeTool").to_owned()
+        }
+        // `FlashDriverKind` is non-exhaustive; show future variants by id.
+        _ => kind.id().to_owned(),
+    }
+}
+
+/// Render Flash Tool presets page (`Flash` tab in Settings) using a Master-Detail layout.
 pub fn render_flash_tools(
     w: &mut Workbench,
     p: &'static Palette,
+    window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
-    let page = div()
-        .flex()
-        .flex_col()
-        .min_h_0()
-        .max_w(px(980.))
-        .mx_auto()
-        .w_full()
-        .pb(px(12.))
-        .child(
-            div()
-                .text_size(px(21.))
-                .font_weight(FontWeight(650.0))
-                .text_color(p.text)
-                .child(i18n::label("flashTitle")),
-        );
-    div().child(page).child(flash_preset_panel(w, p, cx))
-}
-
-fn flash_preset_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<Workbench>) -> Div {
-    let mut body = div().flex().flex_col();
-    if w.settings.flash_tools.is_empty() {
-        body = body.child(
-            div()
-                .py(px(10.))
-                .text_size(px(12.))
-                .text_color(p.muted)
-                .child(i18n::label("noFlashPresets")),
-        );
+    let preset_count = w.settings.flash_tools.len();
+    if preset_count > 0 && w.settings_ui.flash_preset_selected >= preset_count {
+        w.settings_ui.flash_preset_selected = preset_count - 1;
+        w.settings_ui.flash_preset_draft = None;
     }
+    let saved_preset = w
+        .settings
+        .flash_tools
+        .get(w.settings_ui.flash_preset_selected)
+        .cloned();
+    let edit_preset = match (&w.settings_ui.flash_preset_draft, &saved_preset) {
+        (Some(draft), Some(saved)) if draft.id == saved.id => Some(draft.clone()),
+        _ => saved_preset.clone(),
+    };
+    let dirty = matches!((&edit_preset, &saved_preset), (Some(a), Some(b)) if a != b);
+    let saved_id = saved_preset.as_ref().map(|pr| pr.id.clone());
 
-    for (index, preset) in w.settings.flash_tools.clone().into_iter().enumerate() {
-        let id = preset.id.clone();
-        let edit_preset = preset.clone();
-        let test_out = w.settings_ui.flash_probe_outputs.get(&id).cloned();
-        let badges: Vec<&'static str> = [
-            (preset.has_test(), "test"),
-            (preset.has_list(), "list"),
-            (preset.has_reboot(), "reboot"),
-            (preset.has_flash(), "flash"),
-        ]
-        .into_iter()
-        .filter_map(|(enabled, label)| enabled.then_some(label))
-        .collect();
-        let row = div()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .py(px(9.))
-            .px(px(11.))
-            .child(
-                div()
-                    .min_w(px(105.))
-                    .font_weight(FontWeight(600.0))
-                    .text_size(px(12.))
-                    .text_color(p.text)
-                    .child(SharedString::from(preset.name.clone())),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_size(px(11.))
-                            .font_family(MONO_FONT)
-                            .text_color(p.muted)
-                            .overflow_hidden()
-                            .child(SharedString::from(preset.executable.clone())),
-                    )
-                    .child(div().flex().flex_shrink_0().gap(px(4.)).children(
-                        badges.into_iter().map(|b| {
-                            div()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(p.raised)
-                                .border_1()
-                                .border_color(p.line)
-                                .text_size(px(10.))
-                                .font_family(MONO_FONT)
-                                .text_color(p.muted)
-                                .child(b)
-                        }),
-                    )),
-            )
-            .when(preset.has_test(), |r| {
-                r.child(
-                    btn(
-                        SharedString::from(format!("preset-test-{id}")),
-                        i18n::label("flashProbeRun"),
-                        BtnVariant::Tiny,
-                        p,
-                    )
-                    .flex_shrink_0()
-                    .disabled(preset.executable.trim().is_empty())
-                    .on_click(cx.listener({
-                        let probe_id = id.clone();
-                        let exe = preset.executable.clone();
-                        let args = preset.test_args.clone();
-                        move |this, _, _, cx| {
-                            this.run_flash_preset_probe(&probe_id, &exe, &args);
-                            cx.notify();
-                        }
-                    })),
-                )
-            })
-            .child(
-                icon_btn(format!("preset-edit-{}", preset.id), "pencil", p)
-                    .tooltip(i18n::label("editFlashTool"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        open_flash_preset_dialog(this, Some(&edit_preset), p, window, cx);
-                    })),
-            )
-            .child(
-                icon_btn(
-                    SharedString::from(format!("preset-del-{index}")),
-                    "trash",
-                    p,
-                )
+    let mut list = div().flex().flex_col().w(px(220.)).flex_none().child(
+        div()
+            .px(px(10.))
+            .pb(px(6.))
+            .text_size(px(10.5))
+            .font_family(MONO_FONT)
+            .text_color(p.faint)
+            .child(i18n::label("flashPresets")),
+    );
+    for (index, preset) in w.settings.flash_tools.iter().enumerate() {
+        let active = index == w.settings_ui.flash_preset_selected;
+        let here_dirty = active && dirty;
+        let subtitle = if preset.executable.trim().is_empty() {
+            preset.driver.soc_vendor().to_owned()
+        } else {
+            format!("{} · {}", preset.driver.soc_vendor(), preset.executable)
+        };
+        list = list.child(
+            div()
+                .id(SharedString::from(format!("flash-preset-row-{index}")))
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .when(active, |row| row.bg(p.hover))
+                .hover(|row| row.bg(p.hover))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let mut next = this.settings.clone();
-                    if let Some(removed) = next.flash_tools.try_remove(index) {
-                        this.settings_ui.flash_probe_outputs.remove(&removed.id);
-                        this.persist_settings(next);
+                    if this.settings_ui.flash_preset_selected != index {
+                        this.settings_ui.flash_preset_selected = index;
+                        this.settings_ui.flash_preset_draft = None;
+                        this.form.reset_field(In::FlashPresetName);
+                        this.form.reset_field(In::FlashPresetExe);
                     }
                     cx.notify();
-                })),
-            );
-
-        let mut card = div()
-            .mt(px(8.))
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_size(px(12.5))
+                                .text_color(if active { p.text } else { p.muted })
+                                .child(SharedString::from(preset.name.clone())),
+                        )
+                        .when(here_dirty, |row| {
+                            row.child(div().flex_none().size(px(6.)).rounded(px(3.)).bg(p.accent))
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_family(MONO_FONT)
+                        .text_color(p.faint)
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .child(SharedString::from(subtitle)),
+                ),
+        );
+    }
+    list = list.child(
+        div()
+            .id("flash-preset-add")
+            .test_support()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(10.))
+            .py(px(8.))
             .rounded(px(8.))
-            .border_1()
-            .border_color(p.border)
-            .bg(p.bg)
-            .child(row);
+            .cursor_pointer()
+            .text_size(px(12.))
+            .text_color(p.accent)
+            .hover(|row| row.bg(p.hover))
+            .on_click(cx.listener(|this, _, _, cx| {
+                let mut next = this.settings.clone();
+                let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+                let mut preset = FlashToolPreset::for_driver(FlashDriverKind::RockchipUpgradeTool);
+                preset.id = format!("preset-{short_id}");
+                next.flash_tools.push(preset);
+                let new_index = next.flash_tools.len() - 1;
+                if this.try_persist_settings(next).is_ok() {
+                    this.settings_ui.flash_preset_selected = new_index;
+                    this.settings_ui.flash_preset_draft = None;
+                    this.form.reset_field(In::FlashPresetName);
+                    this.form.reset_field(In::FlashPresetExe);
+                }
+                cx.notify();
+            }))
+            .child(
+                crate::icons::icon("plus")
+                    .size(px(14.))
+                    .text_color(p.accent),
+            )
+            .child(i18n::label("addFlashTool")),
+    );
 
-        if let Some(res) = test_out {
+    let mut detail = div()
+        .flex_1()
+        .min_w_0()
+        .bg(p.surface)
+        .border_1()
+        .border_color(p.border)
+        .rounded(px(12.))
+        .px(px(20.))
+        .py(px(18.));
+
+    if let Some(edit) = edit_preset {
+        let name_input = w.conn_text_field(
+            In::FlashPresetName,
+            &edit.name,
+            "upgrade_tool",
+            false,
+            p,
+            window,
+            cx,
+        );
+        let exe_input = w.conn_text_field(
+            In::FlashPresetExe,
+            &edit.executable,
+            edit.driver.default_executable(),
+            true,
+            p,
+            window,
+            cx,
+        );
+        let driver_label = flash_driver_label(edit.driver);
+        let driver_options: Vec<(String, usize)> = FlashDriverKind::ALL
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, kind)| (flash_driver_label(kind), index))
+            .collect();
+        let driver_selected = FlashDriverKind::ALL
+            .iter()
+            .position(|kind| *kind == edit.driver);
+        let driver_select = w.conn_select_field(
+            "flash-preset-driver",
+            driver_label,
+            driver_options,
+            driver_selected,
+            std::sync::Arc::new(|this, index, _, cx| {
+                if let Some(kind) = FlashDriverKind::ALL.get(index).copied()
+                    && let Some(saved) = this
+                        .settings
+                        .flash_tools
+                        .get(this.settings_ui.flash_preset_selected)
+                        .cloned()
+                {
+                    let draft = match &mut this.settings_ui.flash_preset_draft {
+                        Some(existing) if existing.id == saved.id => existing,
+                        slot => slot.insert(saved),
+                    };
+                    draft.driver = kind;
+                }
+                cx.notify();
+            }),
+            p,
+            cx,
+        );
+
+        let extensions = edit.driver.allowed_image_extensions().join(", ");
+        let soc_vendor = edit.driver.soc_vendor();
+        let probe_id = edit.id.clone();
+        let probe_driver = edit.driver;
+        let probe_exe = edit.executable.clone();
+        let list_id = edit.id.clone();
+        let list_driver = edit.driver;
+        let list_exe = edit.executable.clone();
+        let can_run = !edit.executable.trim().is_empty() && w.is_live();
+        let probe_out = w.settings_ui.flash_probe_outputs.get(&edit.id).cloned();
+
+        detail = detail
+            .child(setting_row(
+                i18n::label("presetName"),
+                "",
+                div().w(px(280.)).child(name_input),
+                p,
+            ))
+            .child(setting_row(
+                i18n::label("flashDriver"),
+                i18n::label("flashDriverHint"),
+                div().w(px(280.)).child(driver_select),
+                p,
+            ))
+            .child(
+                div()
+                    .my(px(6.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .bg(p.bg)
+                    .border_1()
+                    .border_color(p.line)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(11.5))
+                            .child(
+                                div()
+                                    .text_color(p.muted)
+                                    .child(i18n::label("flashDriverExtensions")),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT)
+                                    .text_color(p.text)
+                                    .child(SharedString::from(extensions)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(11.5))
+                            .child(
+                                div()
+                                    .text_color(p.muted)
+                                    .child(i18n::label("flashDriverVendor")),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT)
+                                    .text_color(p.text)
+                                    .child(SharedString::from(soc_vendor)),
+                            ),
+                    ),
+            )
+            .child(setting_row(
+                i18n::label("presetExe"),
+                i18n::label("flashExeHint"),
+                div()
+                    .w(px(280.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(exe_input)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                btn(
+                                    "flash-preset-probe-btn",
+                                    i18n::label("flashProbeRun"),
+                                    BtnVariant::Tiny,
+                                    p,
+                                )
+                                .disabled(!can_run)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.run_flash_preset_probe(
+                                            &probe_id,
+                                            probe_driver,
+                                            &probe_exe,
+                                        );
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                btn(
+                                    "flash-preset-list-btn",
+                                    i18n::label("flashListAction"),
+                                    BtnVariant::Tiny,
+                                    p,
+                                )
+                                .disabled(!can_run)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.run_flash_preset_list(
+                                            &list_id,
+                                            list_driver,
+                                            &list_exe,
+                                        );
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    ),
+                p,
+            ));
+
+        if let Some(res) = probe_out {
             let mut output = div()
-                .border_t_1()
+                .mt(px(8.))
+                .rounded(px(8.))
+                .border_1()
                 .border_color(p.line)
+                .bg(p.term)
                 .p(px(11.))
-                .text_size(px(12.));
+                .text_size(px(11.5));
             match res {
                 Ok((exit_code, elapsed_ms, stdout, stderr)) => {
                     let code = exit_code.map_or_else(|| "—".to_owned(), |c| c.to_string());
-                    output = output.child(i18n::message(
+                    output = output.child(div().text_color(p.muted).child(i18n::message(
                         "flashProbeExit",
                         &[("code", &code), ("elapsed", &elapsed_ms.to_string())],
-                    ));
+                    )));
                     let mut streams = div()
-                        .id(SharedString::from(format!("preset-output-{}", preset.id)))
+                        .id(SharedString::from(format!("preset-output-{}", edit.id)))
                         .mt(px(6.))
-                        .max_h(px(180.))
+                        .max_h(px(220.))
                         .overflow_y_scroll()
-                        .font_family(MONO_FONT);
+                        .font_family(MONO_FONT)
+                        .text_color(p.text);
                     for (name, stream) in [("stdout", stdout.as_str()), ("stderr", stderr.as_str())]
                     {
                         let trimmed = stream.trim_end();
@@ -290,427 +479,198 @@ fn flash_preset_panel(w: &mut Workbench, p: &'static Palette, cx: &mut Context<W
                     );
                 }
             }
-            card = card.child(output);
+            detail = detail.child(output);
         }
-        body = body.child(card);
-    }
 
-    let add = btn(
-        "add-preset",
-        i18n::label("addFlashTool"),
-        BtnVariant::Tiny,
-        p,
-    )
-    .on_click(cx.listener(move |this, _, window, cx| {
-        open_flash_preset_dialog(this, None, p, window, cx);
-    }));
-    let header = panel_head("hard-drive", i18n::label("flashPresets"), p)
-        .child(div().flex_none().child(add));
-    settings_panel_with_header(header, body, p)
-}
-
-fn split_csv(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-fn open_flash_preset_dialog(
-    w: &mut Workbench,
-    existing: Option<&FlashToolPreset>,
-    p: &'static Palette,
-    window: &mut Window,
-    cx: &mut Context<Workbench>,
-) {
-    let editing_id = existing.map(|pr| pr.id.clone());
-    w.settings_ui.preset_editor_id.clone_from(&editing_id);
-
-    let init_name = existing.map_or_else(String::new, |pr| pr.name.clone());
-    let init_exe = existing.map_or_else(String::new, |pr| pr.executable.clone());
-    let init_test = existing.map_or_else(|| "--help".to_owned(), |pr| pr.test_args.clone());
-    let init_list = existing.map_or_else(String::new, |pr| pr.list_args.clone());
-    let init_reboot = existing.map_or_else(String::new, |pr| pr.reboot_args.clone());
-    let init_flash = existing.map_or_else(String::new, |pr| pr.flash_args.clone());
-    let init_target_sel = existing.map_or_else(String::new, |pr| pr.target_select_args.clone());
-    let init_regex = existing.map_or_else(String::new, |pr| pr.list_parser.line_regex.clone());
-    let init_loader =
-        existing.map_or_else(String::new, |pr| pr.list_parser.loader_modes.join(", "));
-    let init_maskrom =
-        existing.map_or_else(String::new, |pr| pr.list_parser.maskrom_modes.join(", "));
-    let init_exclude =
-        existing.map_or_else(String::new, |pr| pr.list_parser.exclude_vid_pids.join(", "));
-    let init_empty_serial = existing.is_some_and(|pr| pr.list_parser.maskrom_requires_empty_serial);
-    let init_markers = existing.map_or_else(String::new, |pr| pr.no_device_markers.join(", "));
-
-    let name_s = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("upgrade_tool")
-            .default_value(init_name)
-    });
-    let exe_s = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("upgrade_tool")
-            .default_value(init_exe)
-    });
-    let test_s = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("--help")
-            .default_value(init_test)
-    });
-    let list_s = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("ld")
-            .default_value(init_list)
-    });
-    let reboot_s = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("rd")
-            .default_value(init_reboot)
-    });
-    let flash_s = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("uf {image}")
-            .default_value(init_flash)
-    });
-    let target_s = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("-s {target}")
-            .default_value(init_target_sel)
-    });
-    let regex_s = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("(?P<target>...) (?P<mode>...)")
-            .default_value(init_regex)
-    });
-    let loader_s = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("loader")
-            .default_value(init_loader)
-    });
-    let maskrom_s = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("maskrom")
-            .default_value(init_maskrom)
-    });
-    let exclude_s = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("2207:5000")
-            .default_value(init_exclude)
-    });
-    let markers_s = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("no found any rockusb device")
-            .default_value(init_markers)
-    });
-    let empty_serial_state = cx.new(|_| init_empty_serial);
-
-    let title = i18n::label(if editing_id.is_some() {
-        "editFlashTool"
-    } else {
-        "addFlashTool"
-    });
-    let view = cx.entity().downgrade();
-
-    window.open_dialog(cx, move |dialog, _, cx| {
-        let require_empty = *empty_serial_state.read(cx);
-        let v_save = view.clone();
-        let (ns, es, ts, ls, rs, fs, tgs, rgs, lds, mks, exs, mrs, ess) = (
-            name_s.clone(),
-            exe_s.clone(),
-            test_s.clone(),
-            list_s.clone(),
-            reboot_s.clone(),
-            flash_s.clone(),
-            target_s.clone(),
-            regex_s.clone(),
-            loader_s.clone(),
-            maskrom_s.clone(),
-            exclude_s.clone(),
-            markers_s.clone(),
-            empty_serial_state.clone(),
-        );
-        let (
-            fill_name,
-            fill_exe,
-            fill_test,
-            fill_list,
-            fill_reboot,
-            fill_flash,
-            fill_target,
-            fill_regex,
-            fill_loader,
-            fill_maskrom,
-            fill_exclude,
-            fill_markers,
-            fill_empty_serial,
-        ) = (
-            name_s.clone(),
-            exe_s.clone(),
-            test_s.clone(),
-            list_s.clone(),
-            reboot_s.clone(),
-            flash_s.clone(),
-            target_s.clone(),
-            regex_s.clone(),
-            loader_s.clone(),
-            maskrom_s.clone(),
-            exclude_s.clone(),
-            markers_s.clone(),
-            empty_serial_state.clone(),
-        );
-        let es_toggle = empty_serial_state.clone();
-
-        dialog.width(px(620.)).child(
+        detail = detail.child(
             div()
+                .pt(px(16.))
                 .flex()
-                .flex_col()
-                .gap(px(10.))
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .id("flash-preset-delete")
+                        .test_support()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .text_size(px(12.))
+                        .text_color(p.red)
+                        .cursor_pointer()
+                        .hover(|el| el.bg(p.hover))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(id) = saved_id.clone() {
+                                if let Some(dut) = this
+                                    .duts_file
+                                    .duts
+                                    .iter()
+                                    .find(|dut| dut.flash.preset_id.as_deref() == Some(id.as_str()))
+                                {
+                                    this.status_toast = Some(i18n::message(
+                                        "flashToolInUse",
+                                        &[("dut", dut.name.as_str())],
+                                    ));
+                                    cx.notify();
+                                    return;
+                                }
+                                let view = cx.entity().downgrade();
+                                window.open_dialog(cx, move |dialog, _, _| {
+                                    let v = view.clone();
+                                    let del = id.clone();
+                                    dialog.width(px(380.)).child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(12.))
+                                            .child(i18n::label("deleteFlashTool"))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .justify_end()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        Button::new("fp-del-cancel")
+                                                            .label(i18n::label("cancel"))
+                                                            .on_click(|_, w, c| w.close_dialog(c)),
+                                                    )
+                                                    .child(
+                                                        Button::new("fp-del-ok")
+                                                            .danger()
+                                                            .label(i18n::label("delete"))
+                                                            .on_click(move |_, w, c| {
+                                                                w.close_dialog(c);
+                                                                // Ignore Err if the workbench entity was already dropped.
+                                                                let _ = v.update(c, |this, c| {
+                                                                    let mut next =
+                                                                        this.settings.clone();
+                                                                    next.flash_tools
+                                                                        .retain(|pr| pr.id != del);
+                                                                    if this
+                                                                        .try_persist_settings(next)
+                                                                        .is_ok()
+                                                                    {
+                                                                        this.settings_ui
+                                                                            .flash_probe_outputs
+                                                                            .remove(&del);
+                                                                        this.settings_ui
+                                                                            .flash_preset_draft =
+                                                                            None;
+                                                                        if this
+                                                                            .settings_ui
+                                                                            .flash_preset_selected
+                                                                            >= this
+                                                                                .settings
+                                                                                .flash_tools
+                                                                                .len()
+                                                                        {
+                                                                            this.settings_ui
+                                                                                .flash_preset_selected =
+                                                                                this.settings
+                                                                                    .flash_tools
+                                                                                    .len()
+                                                                                    .saturating_sub(
+                                                                                        1,
+                                                                                    );
+                                                                        }
+                                                                        this.form.reset_field(
+                                                                            In::FlashPresetName,
+                                                                        );
+                                                                        this.form.reset_field(
+                                                                            In::FlashPresetExe,
+                                                                        );
+                                                                    }
+                                                                    c.notify();
+                                                                });
+                                                            }),
+                                                    ),
+                                            ),
+                                    )
+                                });
+                            }
+                        }))
+                        .child(i18n::label("deleteFlashTool")),
+                )
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
                         .gap(px(8.))
                         .child(
                             div()
-                                .text_size(px(15.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(title),
+                                .id("flash-preset-revert")
+                                .test_support()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(6.))
+                                .text_size(px(12.))
+                                .text_color(if dirty { p.muted } else { p.faint })
+                                .cursor_pointer()
+                                .when(dirty, |el| el.hover(|s| s.bg(p.hover).text_color(p.text)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings_ui.flash_preset_draft = None;
+                                    this.form.reset_field(In::FlashPresetName);
+                                    this.form.reset_field(In::FlashPresetExe);
+                                    cx.notify();
+                                }))
+                                .child(i18n::label("revertChanges")),
                         )
                         .child(
-                            Button::new("preset-fill-upgrade-tool")
-                                .compact()
-                                .label(i18n::label("presetFillUpgradeTool"))
-                                .on_click(move |_, w, c| {
-                                    let d = FlashToolPreset::builtin_upgrade_tool();
-                                    fill_name.update(c, |s, c| s.set_value(d.name, w, c));
-                                    fill_exe.update(c, |s, c| s.set_value(d.executable, w, c));
-                                    fill_test.update(c, |s, c| s.set_value(d.test_args, w, c));
-                                    fill_list.update(c, |s, c| s.set_value(d.list_args, w, c));
-                                    fill_reboot.update(c, |s, c| s.set_value(d.reboot_args, w, c));
-                                    fill_flash.update(c, |s, c| s.set_value(d.flash_args, w, c));
-                                    fill_target.update(c, |s, c| {
-                                        s.set_value(d.target_select_args, w, c);
-                                    });
-                                    fill_regex.update(c, |s, c| {
-                                        s.set_value(d.list_parser.line_regex, w, c);
-                                    });
-                                    fill_loader.update(c, |s, c| {
-                                        s.set_value(d.list_parser.loader_modes.join(", "), w, c);
-                                    });
-                                    fill_maskrom.update(c, |s, c| {
-                                        s.set_value(d.list_parser.maskrom_modes.join(", "), w, c);
-                                    });
-                                    fill_exclude.update(c, |s, c| {
-                                        s.set_value(
-                                            d.list_parser.exclude_vid_pids.join(", "),
-                                            w,
-                                            c,
-                                        );
-                                    });
-                                    fill_markers.update(c, |s, c| {
-                                        s.set_value(d.no_device_markers.join(", "), w, c);
-                                    });
-                                    fill_empty_serial.update(c, |v, c| {
-                                        *v = d.list_parser.maskrom_requires_empty_serial;
-                                        c.notify();
-                                    });
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("flash-preset-dlg-scroll")
-                        .max_h(px(480.))
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .pr(px(4.))
-                        .child(
-                            div()
-                                .grid()
-                                .grid_cols(2)
-                                .gap(px(10.))
-                                .child(field(
-                                    i18n::label("presetName"),
-                                    Input::new(&name_s).w_full(),
-                                    None,
-                                    p,
-                                ))
-                                .child(field(
-                                    i18n::label("presetExe"),
-                                    Input::new(&exe_s).w_full().font_family(MONO_FONT),
-                                    None,
-                                    p,
-                                )),
-                        )
-                        .child(subtle(i18n::label("presetCmdHint"), p))
-                        .child(
-                            div()
-                                .grid()
-                                .grid_cols(3)
-                                .gap(px(10.))
-                                .child(field(
-                                    i18n::label("presetTestArgs"),
-                                    Input::new(&test_s).w_full().font_family(MONO_FONT),
-                                    None,
-                                    p,
-                                ))
-                                .child(field(
-                                    i18n::label("presetListArgs"),
-                                    Input::new(&list_s).w_full().font_family(MONO_FONT),
-                                    None,
-                                    p,
-                                ))
-                                .child(field(
-                                    i18n::label("presetRebootArgs"),
-                                    Input::new(&reboot_s).w_full().font_family(MONO_FONT),
-                                    None,
-                                    p,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .grid()
-                                .grid_cols(2)
-                                .gap(px(10.))
-                                .child(field(
-                                    i18n::label("presetFlashArgs"),
-                                    Input::new(&flash_s).w_full().font_family(MONO_FONT),
-                                    None,
-                                    p,
-                                ))
-                                .child(field(
-                                    i18n::label("presetTargetSelectArgs"),
-                                    Input::new(&target_s).w_full().font_family(MONO_FONT),
-                                    None,
-                                    p,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .mt(px(4.))
-                                .pt(px(8.))
-                                .border_t_1()
-                                .border_color(p.line)
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text)
-                                        .child(i18n::label("presetParserSection")),
-                                )
-                                .child(field(
-                                    i18n::label("presetLineRegex"),
-                                    Input::new(&regex_s).w_full().font_family(MONO_FONT),
-                                    None,
-                                    p,
-                                ))
-                                .child(
-                                    div()
-                                        .grid()
-                                        .grid_cols(2)
-                                        .gap(px(10.))
-                                        .child(field(
-                                            i18n::label("presetLoaderModes"),
-                                            Input::new(&loader_s).w_full().font_family(MONO_FONT),
-                                            Some(i18n::label("presetListSepHint")),
-                                            p,
-                                        ))
-                                        .child(field(
-                                            i18n::label("presetMaskromModes"),
-                                            Input::new(&maskrom_s).w_full().font_family(MONO_FONT),
-                                            Some(i18n::label("presetListSepHint")),
-                                            p,
-                                        )),
-                                )
-                                .child(field(
-                                    i18n::label("presetExcludeVidPids"),
-                                    Input::new(&exclude_s).w_full().font_family(MONO_FONT),
-                                    Some(i18n::label("presetListSepHint")),
-                                    p,
-                                ))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .py(px(2.))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .text_color(p.text)
-                                                .child(i18n::label("presetMaskromEmptySerial")),
-                                        )
-                                        .child(
-                                            Switch::new("preset-maskrom-empty-serial")
-                                                .checked(require_empty)
-                                                .on_click(move |checked, _, c| {
-                                                    es_toggle.update(c, |v, c| {
-                                                        *v = *checked;
-                                                        c.notify();
-                                                    });
-                                                }),
-                                        ),
-                                )
-                                .child(field(
-                                    i18n::label("presetNoDeviceMarkers"),
-                                    Input::new(&markers_s).w_full().font_family(MONO_FONT),
-                                    Some(i18n::label("presetListSepHint")),
-                                    p,
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap(px(8.))
-                        .pt(px(6.))
-                        .child(
-                            Button::new("preset-dlg-cancel")
-                                .label(i18n::label("cancel"))
-                                .on_click(|_, w, c| w.close_dialog(c)),
-                        )
-                        .child(
-                            Button::new("preset-dlg-save")
-                                .primary()
-                                .label(i18n::label("save"))
-                                .on_click(move |_, w, c| {
-                                    let draft = FlashToolPreset {
-                                        id: String::new(),
-                                        name: ns.read(c).value().trim().to_owned(),
-                                        executable: es.read(c).value().trim().to_owned(),
-                                        test_args: ts.read(c).value().trim().to_owned(),
-                                        list_args: ls.read(c).value().trim().to_owned(),
-                                        reboot_args: rs.read(c).value().trim().to_owned(),
-                                        flash_args: fs.read(c).value().trim().to_owned(),
-                                        target_select_args: tgs.read(c).value().trim().to_owned(),
-                                        list_parser: FlashListParser {
-                                            line_regex: rgs.read(c).value().trim().to_owned(),
-                                            loader_modes: split_csv(&lds.read(c).value()),
-                                            maskrom_modes: split_csv(&mks.read(c).value()),
-                                            exclude_vid_pids: split_csv(&exs.read(c).value()),
-                                            maskrom_requires_empty_serial: *ess.read(c),
-                                        },
-                                        no_device_markers: split_csv(&mrs.read(c).value()),
-                                    };
-                                    w.close_dialog(c);
-                                    let _ = v_save.update(c, |this, c| {
-                                        this.save_flash_preset(draft);
-                                        c.notify();
-                                    });
-                                }),
+                            btn(
+                                "flash-preset-save",
+                                i18n::label("saveFlashTool"),
+                                BtnVariant::Primary,
+                                p,
+                            )
+                            .disabled(!dirty)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_active_flash_preset();
+                                cx.notify();
+                            })),
                         ),
                 ),
+        );
+    } else {
+        detail = detail.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .py(px(24.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(p.muted)
+                        .child(i18n::label("noFlashPresets")),
+                )
+                .child(subtle(i18n::label("addAFlashToolToBind"), p)),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .min_h_0()
+        .max_w(px(980.))
+        .mx_auto()
+        .w_full()
+        .pb(px(12.))
+        .child(
+            div()
+                .text_size(px(21.))
+                .font_weight(FontWeight(650.0))
+                .text_color(p.text)
+                .child(i18n::label("flashTitle")),
         )
-    });
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(16.))
+                .child(list)
+                .child(detail),
+        )
 }
 
 /// Render USB Debug tools configuration (ADB path + installer, HDC path).
@@ -1171,31 +1131,63 @@ impl Workbench {
         self.status_toast = Some(i18n::label("debugToolsSaved").to_owned());
     }
 
-    pub(crate) fn save_flash_preset(&mut self, mut draft: FlashToolPreset) {
-        if draft.name.trim().is_empty() || draft.executable.trim().is_empty() {
-            self.status_toast = Some("Preset name and executable cannot be empty".to_owned());
+    pub(crate) fn save_active_flash_preset(&mut self) {
+        let Some(draft) = self.settings_ui.flash_preset_draft.as_ref() else {
+            return;
+        };
+        let draft_id = draft.id.clone();
+        let name = draft.name.trim().to_owned();
+        let executable = draft.executable.trim().to_owned();
+        let driver = draft.driver;
+        if name.is_empty() || executable.is_empty() {
+            self.status_toast = Some(i18n::label("flashToolIncomplete").to_owned());
             return;
         }
         let mut next = self.settings.clone();
-        if let Some(editing_id) = self.settings_ui.preset_editor_id.take()
-            && let Some(existing) = next.flash_tools.iter_mut().find(|p| p.id == editing_id)
-        {
-            draft.id = editing_id;
-            *existing = draft;
-        } else {
-            draft.id = format!("preset-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-            next.flash_tools.push(draft);
+        let Some(slot) = next.flash_tools.iter_mut().find(|pr| pr.id == draft_id) else {
+            self.settings_ui.flash_preset_draft = None;
+            return;
+        };
+        slot.name = name;
+        slot.executable = executable;
+        slot.driver = driver;
+        if self.try_persist_settings(next).is_ok() {
+            self.settings_ui.flash_preset_draft = None;
+            self.status_toast = Some(i18n::label("saved").to_owned());
         }
-        self.persist_settings(next);
     }
 
-    pub(crate) fn run_flash_preset_probe(&mut self, id: &str, executable: &str, test_args: &str) {
+    pub(crate) fn run_flash_preset_probe(
+        &mut self,
+        id: &str,
+        driver: FlashDriverKind,
+        executable: &str,
+    ) {
         if !self.is_live() {
             return;
         }
         let result = self
             .core
-            .flash_test_preset(executable, test_args)
+            .flash_test_preset(driver, executable)
+            .map(|r| (r.exit_code, u128::from(r.elapsed_ms), r.stdout, r.stderr))
+            .map_err(|e| e.to_string());
+        self.settings_ui
+            .flash_probe_outputs
+            .insert(id.to_owned(), result);
+    }
+
+    pub(crate) fn run_flash_preset_list(
+        &mut self,
+        id: &str,
+        driver: FlashDriverKind,
+        executable: &str,
+    ) {
+        if !self.is_live() {
+            return;
+        }
+        let result = self
+            .core
+            .flash_list_driver(driver, executable)
             .map(|r| (r.exit_code, u128::from(r.elapsed_ms), r.stdout, r.stderr))
             .map_err(|e| e.to_string());
         self.settings_ui

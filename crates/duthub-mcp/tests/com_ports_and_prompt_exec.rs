@@ -437,10 +437,6 @@ impl McpState for MockComAndConsoleState {
         Err("unused".into())
     }
 
-    fn flash_test(&self, _preset_id: &str) -> Result<ProcessResultDto, String> {
-        Err("unused".into())
-    }
-
     fn approval_issue(&self, dut_id: &str, action: &str, _args_json: &str) -> ApprovalIssueResult {
         ApprovalIssueResult {
             token: "apr-test".into(),

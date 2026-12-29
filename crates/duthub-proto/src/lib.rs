@@ -204,8 +204,6 @@ pub enum Method {
     FlashList,
     #[serde(rename = "flash.update")]
     FlashUpdate,
-    #[serde(rename = "flash.reboot")]
-    FlashReboot,
 
     // DutNode, OpenOCD, HID
     #[serde(rename = "node.describe")]

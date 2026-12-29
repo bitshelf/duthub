@@ -1381,10 +1381,27 @@ impl CoreHandle {
 
     // --- Flash Tools ---
 
-    pub fn flash_test_preset(&self, executable: &str, test_args: &str) -> Result<ProcessResultDto> {
+    pub fn flash_test_preset(
+        &self,
+        driver: duthub_core::model::FlashDriverKind,
+        executable: &str,
+    ) -> Result<ProcessResultDto> {
         let val = self.call_with_timeout(
             Method::FlashTestPreset,
-            json!({ "executable": executable, "testArgs": test_args }),
+            json!({ "driver": driver.id(), "executable": executable }),
+            Duration::from_secs(30),
+        )?;
+        serde_json::from_value(val).context("parse ProcessResultDto")
+    }
+
+    pub fn flash_list_driver(
+        &self,
+        driver: duthub_core::model::FlashDriverKind,
+        executable: &str,
+    ) -> Result<ProcessResultDto> {
+        let val = self.call_with_timeout(
+            Method::FlashList,
+            json!({ "driver": driver.id(), "executable": executable }),
             Duration::from_secs(30),
         )?;
         serde_json::from_value(val).context("parse ProcessResultDto")
@@ -1409,15 +1426,6 @@ impl CoreHandle {
             Method::FlashUpdate,
             json!({ "dutId": dut_id, "imagePath": image_path, "presetId": preset_id }),
             Duration::from_secs(610),
-        )?;
-        serde_json::from_value(val).context("parse ProcessResultDto")
-    }
-
-    pub fn flash_reboot(&self, dut_id: &str, preset_id: Option<&str>) -> Result<ProcessResultDto> {
-        let val = self.call_with_timeout(
-            Method::FlashReboot,
-            json!({ "dutId": dut_id, "presetId": preset_id }),
-            Duration::from_secs(30),
         )?;
         serde_json::from_value(val).context("parse ProcessResultDto")
     }

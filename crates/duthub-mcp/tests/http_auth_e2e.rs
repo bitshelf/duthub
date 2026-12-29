@@ -274,10 +274,6 @@ impl McpState for RecordingState {
         })
     }
 
-    fn flash_test(&self, _preset_id: &str) -> Result<ProcessResultDto, String> {
-        Err("test double：未开放".into())
-    }
-
     fn approval_issue(&self, dut_id: &str, action: &str, args_json: &str) -> ApprovalIssueResult {
         let t = self.approval.issue(dut_id, action, args_json);
         ApprovalIssueResult {

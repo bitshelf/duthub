@@ -486,10 +486,6 @@ impl McpState for InteractiveTestState {
         Ok(())
     }
 
-    fn flash_test(&self, _preset_id: &str) -> Result<ProcessResultDto, String> {
-        Err("disabled".into())
-    }
-
     fn flash_list(&self, _preset_id: Option<&str>) -> Result<ProcessResultDto, String> {
         Ok(ProcessResultDto {
             exit_code: Some(0),
@@ -1119,12 +1115,12 @@ async fn mcp_board_control_reset_loader_and_manual_takeover() {
         status["captures"][0]["description"],
         "Main HDMI capture feed"
     );
-    assert_eq!(status["bootModes"]["canEnterDownload"], false);
-    assert_eq!(status["bootModes"]["canEnterLoaderBySerial"], true);
-    assert_eq!(
-        status["bootModes"]["recommendedLoaderFlow"],
-        "adb_exec_reboot_loader_or_serial_exec"
-    );
+    assert_eq!(status["capabilities"]["enterDownload"], false);
+    assert_eq!(status["capabilities"]["adb"], false);
+    assert_eq!(status["capabilities"]["reset"], false);
+    assert_eq!(status["hardware"]["adbBound"], true);
+    assert_eq!(status["hardware"]["hasResetChannel"], true);
+    assert_eq!(status["hardware"]["hasDownloadChannel"], false);
 
     // 2) Read-only token is denied `dut_control` and `serial_exec`.
     let err = call_json(
@@ -1322,10 +1318,7 @@ async fn manual_takeover_leaves_a_full_grant_dut_endpoint_token_read_only() {
             json!({"action": "custom_key", "keyId": "vol-up"}),
         ),
         ("dut_control", json!({"action": "relay_test", "channel": 1})),
-        (
-            "dut_control",
-            json!({"action": "flash_update", "fileId": "test-firmware.img"}),
-        ),
+        ("flash_update", json!({"fileId": "test-firmware.img"})),
         ("serial_exec", json!({"text": "reboot\r"})),
         (
             "serial_exec",
@@ -1370,13 +1363,9 @@ async fn manual_takeover_leaves_a_full_grant_dut_endpoint_token_read_only() {
     )
     .await
     .expect("serial_read stays readable under manual takeover");
-    let listed = call_json(
-        &client,
-        "dut_control",
-        json!({"dutId": TEST_DUT_ID, "action": "flash_list"}),
-    )
-    .await
-    .expect("flash_list only reads and stays available");
+    let listed = call_json(&client, "flash_list", json!({"dutId": TEST_DUT_ID}))
+        .await
+        .expect("flash_list only reads and stays available");
     assert_eq!(listed["exitCode"], 0, "{listed}");
     call_json(&client, "adb_list_devices", json!({}))
         .await
@@ -2191,20 +2180,16 @@ async fn mcp_adb_and_flash_respect_grants_and_file_fence() {
     .unwrap();
 
     // Read-only client may query `flash_list`, but is denied `flash_update` and `adb_exec`.
-    let listed = call_json(
-        &ro_client,
-        "dut_control",
-        json!({"dutId": TEST_DUT_ID, "action": "flash_list"}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(listed["inLoader"], true);
+    let listed = call_json(&ro_client, "flash_list", json!({"dutId": TEST_DUT_ID}))
+        .await
+        .unwrap();
+    assert_eq!(listed["inDownload"], true);
 
     assert!(
         call_json(
             &ro_client,
-            "dut_control",
-            json!({"dutId": TEST_DUT_ID, "action": "flash_update", "fileId": "test-firmware.img"})
+            "flash_update",
+            json!({"dutId": TEST_DUT_ID, "fileId": "test-firmware.img"})
         )
         .await
         .is_err(),
@@ -2234,8 +2219,8 @@ async fn mcp_adb_and_flash_respect_grants_and_file_fence() {
     // Legitimate owned image flashes cleanly.
     let flashed = call_json(
         &ops_client,
-        "dut_control",
-        json!({"dutId": TEST_DUT_ID, "action": "flash_update", "fileId": "test-firmware.img"}),
+        "flash_update",
+        json!({"dutId": TEST_DUT_ID, "fileId": "test-firmware.img"}),
     )
     .await
     .unwrap();
@@ -2250,8 +2235,8 @@ async fn mcp_adb_and_flash_respect_grants_and_file_fence() {
         assert!(
             call_json(
                 &ops_client,
-                "dut_control",
-                json!({"dutId": TEST_DUT_ID, "action": "flash_update", "fileId": bad})
+                "flash_update",
+                json!({"dutId": TEST_DUT_ID, "fileId": bad})
             )
             .await
             .is_err(),
@@ -2649,8 +2634,8 @@ async fn mcp_multi_agent_arbitration_and_human_intervention_alerts() {
         assert_localized_block(
             &client_ro,
             &notifier,
-            "dut_control",
-            json!({"dutId": TEST_DUT_ID, "action": "flash_update", "fileId": "test.img"}),
+            "flash_update",
+            json!({"dutId": TEST_DUT_ID, "fileId": "test.img"}),
             "agent-gamma",
             grant,
         )
@@ -3280,10 +3265,6 @@ impl McpState for MultiDutAdbState {
         _approval_token: &str,
         _writer: WriteIdentity,
     ) -> Result<(), String> {
-        Err("unused".into())
-    }
-
-    fn flash_test(&self, _dut_id: &str) -> Result<ProcessResultDto, String> {
         Err("unused".into())
     }
 

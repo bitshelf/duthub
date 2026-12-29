@@ -145,6 +145,8 @@ impl McpState for FlashTransferFixture {
         vec![FlashPresetSummaryDto {
             id: "preset-upgrade_tool".into(),
             name: "Rockchip upgrade_tool".into(),
+            driver: "rockchip_upgrade_tool".into(),
+            soc_vendor: "Rockchip".into(),
             is_default: true,
         }]
     }
@@ -309,10 +311,6 @@ impl McpState for FlashTransferFixture {
         _args_json: &str,
     ) -> Result<(), ApprovalErr> {
         Ok(())
-    }
-
-    fn flash_test(&self, _preset_id: &str) -> Result<ProcessResultDto, String> {
-        Err("deprecated".into())
     }
 
     fn flash_list(&self, _preset_id: Option<&str>) -> Result<ProcessResultDto, String> {
@@ -717,10 +715,9 @@ async fn streaming_put_tus_h2c_flash_and_log_export_enforce_least_privilege() {
 
     let missing_err = call_tool_json(
         &mcp_client,
-        "dut_control",
+        "flash_update",
         json!({
             "dutId": "dut-2",
-            "action": "flash_update",
             "fileId": "image/missing.img",
             "leaseId": lease_id
         }),
@@ -733,10 +730,9 @@ async fn streaming_put_tus_h2c_flash_and_log_export_enforce_least_privilege() {
     // flash_update succeeds with canonical `image/update.img`.
     let flashed = call_tool_json(
         &mcp_client,
-        "dut_control",
+        "flash_update",
         json!({
             "dutId": "dut-2",
-            "action": "flash_update",
             "fileId": "image/update.img",
             "leaseId": lease_id
         }),
@@ -895,10 +891,9 @@ async fn streaming_put_tus_h2c_flash_and_log_export_enforce_least_privilege() {
     let fresh_lease_id = fresh_lease["leaseId"].as_str().unwrap().to_owned();
     let race_err = call_tool_json(
         &mcp_client,
-        "dut_control",
+        "flash_update",
         json!({
             "dutId": "dut-2",
-            "action": "flash_update",
             "fileId": "image/staging.img",
             "leaseId": fresh_lease_id
         }),
@@ -921,10 +916,10 @@ async fn streaming_put_tus_h2c_flash_and_log_export_enforce_least_privilege() {
     // Stale/wrong leaseId while another lease is held (`NOT_HOLDER`) must NOT pop a desktop alert.
     let wrong_lease_err = call_tool_json(
         &mcp_client,
-        "dut_control",
+        "flash_update",
         json!({
             "dutId": "dut-2",
-            "action": "flash_reboot",
+            "fileId": "image/update.img",
             "leaseId": "lease-stale-does-not-exist"
         }),
     )
@@ -949,10 +944,10 @@ async fn streaming_put_tus_h2c_flash_and_log_export_enforce_least_privilege() {
     .unwrap();
     let stale_err = call_tool_json(
         &mcp_client,
-        "dut_control",
+        "flash_update",
         json!({
             "dutId": "dut-2",
-            "action": "flash_reboot",
+            "fileId": "image/update.img",
             "leaseId": "lease-stale-does-not-exist"
         }),
     )
@@ -980,8 +975,8 @@ async fn streaming_put_tus_h2c_flash_and_log_export_enforce_least_privilege() {
     state.set_locale(duthub_mcp::i18n::McpLocale::ZhCn);
     let _ = call_tool_json(
         &ro_client,
-        "dut_control",
-        json!({"dutId": "dut-2", "action": "flash_reboot"}),
+        "flash_update",
+        json!({"dutId": "dut-2", "fileId": "image/update.img"}),
     )
     .await
     .unwrap_err();
@@ -996,8 +991,8 @@ async fn streaming_put_tus_h2c_flash_and_log_export_enforce_least_privilege() {
     state.set_locale(duthub_mcp::i18n::McpLocale::EnUs);
     let _ = call_tool_json(
         &ro_client,
-        "dut_control",
-        json!({"dutId": "dut-2", "action": "flash_reboot"}),
+        "flash_update",
+        json!({"dutId": "dut-2", "fileId": "image/update.img"}),
     )
     .await
     .unwrap_err();
@@ -1120,7 +1115,7 @@ async fn flash_update_preflight_and_non_destructive_failure_avoid_false_lock() {
     .await
     .unwrap();
 
-    // Case 1: Board not in Loader/MaskROM -> FLASH_DEVICE_NOT_IN_LOADER without calling flash_update or locking DUT.
+    // Case 1: Board not in download mode -> FLASH_DEVICE_NOT_IN_DOWNLOAD without calling flash_update or locking DUT.
     *state.flash_list_result.lock().unwrap() = Ok(ProcessResultDto {
         exit_code: Some(0),
         stdout: "List of rockusb connected(0)\r\n".into(),
@@ -1138,17 +1133,16 @@ async fn flash_update_preflight_and_non_destructive_failure_avoid_false_lock() {
 
     let err = call_tool_json(
         &client,
-        "dut_control",
+        "flash_update",
         json!({
             "dutId": "dut-2",
-            "action": "flash_update",
             "fileId": "image/update.img",
             "leaseId": lease_id
         }),
     )
     .await
     .unwrap_err();
-    assert!(err.contains("FLASH_DEVICE_NOT_IN_LOADER"), "{err}");
+    assert!(err.contains("FLASH_DEVICE_NOT_IN_DOWNLOAD"), "{err}");
     assert!(err.contains("reboot_loader"), "{err}");
     assert!(state.flashed.lock().unwrap().is_empty());
     assert_eq!(
@@ -1172,10 +1166,9 @@ async fn flash_update_preflight_and_non_destructive_failure_avoid_false_lock() {
     }));
     let toctou = call_tool_json(
         &client,
-        "dut_control",
+        "flash_update",
         json!({
             "dutId": "dut-2",
-            "action": "flash_update",
             "fileId": "image/update.img",
             "leaseId": lease_id
         }),
@@ -1200,10 +1193,9 @@ async fn flash_update_preflight_and_non_destructive_failure_avoid_false_lock() {
     }));
     let fault = call_tool_json(
         &client,
-        "dut_control",
+        "flash_update",
         json!({
             "dutId": "dut-2",
-            "action": "flash_update",
             "fileId": "image/update.img"
         }),
     )
@@ -1235,8 +1227,8 @@ async fn flash_update_preflight_and_non_destructive_failure_avoid_false_lock() {
         }));
     let retry = call_tool_json(
         &client,
-        "dut_control",
-        json!({"dutId": "dut-2", "action": "flash_reboot"}),
+        "flash_update",
+        json!({"dutId": "dut-2", "fileId": "image/update.img"}),
     )
     .await
     .unwrap();
@@ -1321,70 +1313,64 @@ async fn flash_multi_device_excludes_openharmony_gadget_and_locks_new_bootrom_ta
     let both_devs = "List of rockusb connected(2)\r\nDevNo=1\tVid=0x2207,Pid=0x5000,LocationID=212\tMode=Maskrom\tSerialNo=ff01ffdeadbeef\r\nDevNo=2\tVid=0x2207,Pid=0x350b,LocationID=3133\tMode=Maskrom\tSerialNo=\r\n";
     let two_real = "List of rockusb connected(2)\r\nDevNo=1\tVid=0x2207,Pid=0x350b,LocationID=1111\tMode=Maskrom\tSerialNo=\r\nDevNo=2\tVid=0x2207,Pid=0x350b,LocationID=2222\tMode=Maskrom\tSerialNo=\r\n";
 
-    // 1. OpenHarmony gadget alone must report `inMaskrom: false` and refuse `flash_update`.
+    // 1. OpenHarmony gadget alone must report `inDownload: false` and refuse `flash_update`.
     *state.flash_list_result.lock().unwrap() = Ok(ProcessResultDto {
         exit_code: Some(0),
         stdout: oh_only.into(),
         stderr: String::new(),
         elapsed_ms: 5,
     });
-    let pre = call_tool_json(
-        &client,
-        "dut_control",
-        json!({"dutId": "dut-2", "action": "flash_list", "captureBaseline": true}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(pre["inMaskrom"], false);
-    assert_eq!(pre["inLoader"], false);
-    assert_eq!(pre["baselineCaptured"], true);
+    let pre = call_tool_json(&client, "flash_list", json!({"dutId": "dut-2"}))
+        .await
+        .unwrap();
+    assert_eq!(pre["inDownload"], false);
+    assert_eq!(pre["driver"], "rockchip_upgrade_tool");
+    assert_eq!(pre["excluded"].as_array().unwrap().len(), 1);
+    assert_eq!(pre["excluded"][0]["vid"], "2207");
+    assert_eq!(pre["excluded"][0]["pid"], "5000");
 
     let err_oh = call_tool_json(
         &client,
-        "dut_control",
-        json!({"dutId": "dut-2", "action": "flash_update", "fileId": "image/update.img"}),
+        "flash_update",
+        json!({"dutId": "dut-2", "fileId": "image/update.img"}),
     )
     .await
     .unwrap_err();
-    assert!(err_oh.contains("FLASH_DEVICE_NOT_IN_LOADER"), "{err_oh}");
+    assert!(err_oh.contains("FLASH_DEVICE_NOT_IN_DOWNLOAD"), "{err_oh}");
     assert_eq!(
         lease.status("dut-2").phase,
         duthub_core::lease::LeasePhase::Free
     );
 
-    // 2. Real RK3588 BootROM appears alongside OpenHarmony gadget -> diff locks LocationID=3133.
+    // 2. Real RK3588 BootROM appears alongside OpenHarmony gadget -> stateless list selects 3133.
     *state.flash_list_result.lock().unwrap() = Ok(ProcessResultDto {
         exit_code: Some(0),
         stdout: both_devs.into(),
         stderr: String::new(),
         elapsed_ms: 5,
     });
-    let after_list = call_tool_json(
-        &client,
-        "dut_control",
-        json!({"dutId": "dut-2", "action": "flash_list"}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(after_list["inMaskrom"], true);
-    assert_eq!(after_list["targetLocationId"], "3133");
-    assert_eq!(after_list["selectionSource"], "baseline_diff");
+    let after_list = call_tool_json(&client, "flash_list", json!({"dutId": "dut-2"}))
+        .await
+        .unwrap();
+    assert_eq!(after_list["inDownload"], true);
+    assert_eq!(after_list["targetId"], "3133");
+    assert_eq!(after_list["selectionSource"], "single_candidate");
 
     let flashed = call_tool_json(
         &client,
-        "dut_control",
-        json!({"dutId": "dut-2", "action": "flash_update", "fileId": "image/update.img"}),
+        "flash_update",
+        json!({"dutId": "dut-2", "fileId": "image/update.img"}),
     )
     .await
     .unwrap();
     assert_eq!(flashed["ok"], true);
-    assert_eq!(flashed["targetLocationId"], "3133");
+    assert_eq!(flashed["targetId"], "3133");
     assert_eq!(
         *state.flash_targets.lock().unwrap(),
         vec![Some("3133".to_owned())]
     );
 
-    // 3. Two real MaskROM devices without baseline -> fail closed with FLASH_AMBIGUOUS_DEVICE.
+    // 3. Two real MaskROM devices -> fail closed without explicit targetId, succeed with targetId.
     *state.flash_list_result.lock().unwrap() = Ok(ProcessResultDto {
         exit_code: Some(0),
         stdout: two_real.into(),
@@ -1393,12 +1379,57 @@ async fn flash_multi_device_excludes_openharmony_gadget_and_locks_new_bootrom_ta
     });
     let amb = call_tool_json(
         &client,
-        "dut_control",
-        json!({"dutId": "dut-2", "action": "flash_update", "fileId": "image/update.img"}),
+        "flash_update",
+        json!({"dutId": "dut-2", "fileId": "image/update.img"}),
     )
     .await
     .unwrap_err();
     assert!(amb.contains("FLASH_AMBIGUOUS_DEVICE"), "{amb}");
+    assert_eq!(
+        lease.status("dut-2").phase,
+        duthub_core::lease::LeasePhase::Free
+    );
+
+    let explicit_ok = call_tool_json(
+        &client,
+        "flash_update",
+        json!({"dutId": "dut-2", "fileId": "image/update.img", "targetId": "2222"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(explicit_ok["ok"], true);
+    assert_eq!(explicit_ok["targetId"], "2222");
+
+    // 4. Unknown explicit targetId fails closed with FLASH_TARGET_NOT_FOUND without locking.
+    let missing_target = call_tool_json(
+        &client,
+        "flash_update",
+        json!({"dutId": "dut-2", "fileId": "image/update.img", "targetId": "9999"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        missing_target.contains("FLASH_TARGET_NOT_FOUND"),
+        "{missing_target}"
+    );
+    assert_eq!(
+        lease.status("dut-2").phase,
+        duthub_core::lease::LeasePhase::Free
+    );
+
+    // 5. flash_list error fails closed with FLASH_PREFLIGHT_FAILED without locking.
+    *state.flash_list_result.lock().unwrap() = Err("upgrade_tool not found".into());
+    let preflight_err = call_tool_json(
+        &client,
+        "flash_update",
+        json!({"dutId": "dut-2", "fileId": "image/update.img"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        preflight_err.contains("FLASH_PREFLIGHT_FAILED"),
+        "{preflight_err}"
+    );
     assert_eq!(
         lease.status("dut-2").phase,
         duthub_core::lease::LeasePhase::Free

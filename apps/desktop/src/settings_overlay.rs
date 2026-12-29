@@ -211,7 +211,7 @@ pub fn render_settings_overlay(
         SettingsPage::Domains => render_domains_page(w, p, window, cx).into_any_element(),
         SettingsPage::Agent => render_agent_settings(w, p, window, cx).into_any_element(),
         SettingsPage::Mcp => render_mcp_settings(w, p, window, cx).into_any_element(),
-        SettingsPage::Flash => render_flash_tools(w, p, cx).into_any_element(),
+        SettingsPage::Flash => render_flash_tools(w, p, window, cx).into_any_element(),
         SettingsPage::UsbDebug => render_usb_debug(w, p, window, cx).into_any_element(),
         SettingsPage::Relay => render_relay_boards(w, p, window, cx).into_any_element(),
         SettingsPage::Serial => render_serial_settings(w, p, window, cx).into_any_element(),

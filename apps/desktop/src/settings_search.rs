@@ -718,9 +718,9 @@ pub const SEARCH_INDEX: &[SearchEntry] = &[
     ),
     SearchEntry::new(
         SettingsPage::Flash,
-        "presetTestArgs",
-        None,
-        &["args", "参数", "test", "测试", "preset"],
+        "flashDriver",
+        Some("flashDriverHint"),
+        &["driver", "驱动", "soc", "rockchip", "upgrade_tool"],
     ),
     SearchEntry::new(
         SettingsPage::Flash,

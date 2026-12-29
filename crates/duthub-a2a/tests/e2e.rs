@@ -169,10 +169,6 @@ impl McpState for StubState {
         Err("stub rejects power key".to_owned())
     }
 
-    fn flash_test(&self, _preset_id: &str) -> Result<ProcessResultDto, String> {
-        Err("stub rejects flash".to_owned())
-    }
-
     fn approval_issue(&self, dut_id: &str, action: &str, _args_json: &str) -> ApprovalIssueResult {
         ApprovalIssueResult {
             token: "apr-stub".to_owned(),

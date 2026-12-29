@@ -168,13 +168,7 @@ impl DaemonCore {
         settings
             .flash_tools
             .iter()
-            .find(|p| !p.executable.trim().is_empty() && p.is_upgrade_tool_like())
-            .or_else(|| {
-                settings
-                    .flash_tools
-                    .iter()
-                    .find(|p| !p.executable.trim().is_empty())
-            })
+            .find(|p| !p.executable.trim().is_empty())
             .cloned()
             .ok_or_else(|| "no configured flash tool preset".to_owned())
     }
@@ -473,42 +467,45 @@ impl DaemonCore {
         }
     }
 
-    /// Test a flash-tool preset safely using read-only flags.
+    /// Probe a flash tool executable through its built-in driver adapter.
     pub fn flash_test_preset(
         &self,
+        driver: duthub_core::model::FlashDriverKind,
         executable: &str,
-        test_args: &str,
     ) -> Result<ProcessResult, String> {
         duthub_flash::FlashTester::real()
-            .run_preset_test(executable, test_args)
+            .probe_driver(driver, executable)
             .map_err(|err| err.to_string())
     }
 
-    /// List flashable devices via the selected (or default) flash preset.
+    /// List flashable devices via an unsaved driver and executable draft.
+    pub fn flash_list_driver(
+        &self,
+        driver: duthub_core::model::FlashDriverKind,
+        executable: &str,
+    ) -> Result<ProcessResult, String> {
+        duthub_flash::FlashTester::real()
+            .list_devices_driver(driver, executable)
+            .map(|outcome| outcome.process)
+            .map_err(|err| err.to_string())
+    }
+
+    /// List flashable devices via the selected (or first configured) flash preset.
     pub fn flash_list(&self, preset_id: Option<&str>) -> Result<ProcessResult, String> {
         let preset = self.resolve_flash_preset(None, preset_id)?;
         duthub_flash::FlashTester::real()
             .list_devices_preset(&preset)
+            .map(|outcome| outcome.process)
             .map_err(|err| err.to_string())
     }
 
     fn resolve_unique_flash_target(
         preset: &duthub_core::model::FlashToolPreset,
     ) -> Result<Option<String>, String> {
-        if !preset.has_list() {
-            return Ok(None);
-        }
         let preflight = duthub_flash::FlashTester::real()
             .list_devices_preset(preset)
             .map_err(|err| err.to_string())?;
-        let resolution = duthub_flash::resolve_flash_target(
-            &preset.list_parser,
-            &preflight.stdout,
-            &preflight.stderr,
-            None,
-            None,
-            None,
-        );
+        let resolution = duthub_flash::select_flash_target(preflight.devices, None);
         if resolution.ambiguous {
             let candidates: Vec<String> = resolution
                 .candidates
@@ -527,7 +524,7 @@ impl DaemonCore {
         }
         if resolution.selected.is_none() {
             return Err(
-                "FLASH_DEVICE_NOT_IN_LOADER: no flashable device detected in Loader or MaskROM mode"
+                "FLASH_DEVICE_NOT_IN_DOWNLOAD: no flashable device detected in download mode"
                     .to_owned(),
             );
         }
@@ -582,24 +579,6 @@ impl DaemonCore {
         };
         let _ = self.device().log_mark(dut_id, &format!("flash {status}"));
         Ok(res)
-    }
-
-    /// Reboot a connected flashing device via the configured flash preset.
-    pub fn flash_reboot(
-        &self,
-        dut_id: &str,
-        preset_id: Option<&str>,
-    ) -> Result<ProcessResult, String> {
-        let _gui = self
-            .leases()
-            .admit_queued_write(dut_id, &WriteIdentity::gui())
-            .map_err(|err| err.message())?;
-        let preset = self.resolve_flash_preset(Some(dut_id), preset_id)?;
-        let target_id = Self::resolve_unique_flash_target(&preset)?;
-        let _ = self.device().log_mark(dut_id, "flash reboot");
-        duthub_flash::FlashTester::real()
-            .reboot_device_preset(&preset, target_id.as_deref())
-            .map_err(|err| err.to_string())
     }
 
     /// Snapshot heartbeat configuration and latest probe state for `dut_id`.

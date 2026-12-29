@@ -2371,8 +2371,8 @@ name = "duthub-flash"
 version = "0.2.0"
 dependencies = [
  "duthub-core",
- "fancy-regex",
  "serde",
+ "tempfile",
 ]
 
 [[package]]
@@ -2462,6 +2462,7 @@ dependencies = [
  "tokio-util",
  "tower",
  "tower-service",
+ "tracing",
  "uuid",
  "yaml_serde",
 ]

@@ -1100,21 +1100,15 @@ fn connection_flash_panel_buttons_follow_preset_commands(cx: &mut TestAppContext
     let harness = open_test_workbench(cx);
     harness.workbench.update(cx, |wb, cx| {
         let mut dut = sample_dut("dut-a", "Board Alpha");
-        dut.flash.preset_id = Some("preset-list-only".to_owned());
-        dut.flash.executable = "custom_flash".to_owned();
+        dut.flash.preset_id = Some("preset-upgrade_tool".to_owned());
+        dut.flash.executable = "upgrade_tool".to_owned();
         wb.duts = vec![dut.clone()];
         wb.selected_dut_id = Some("dut-a".to_owned());
         wb.settings.flash_tools = vec![duthub_core::model::FlashToolPreset {
-            id: "preset-list-only".to_owned(),
-            name: "custom_flash".to_owned(),
-            executable: "custom_flash".to_owned(),
-            test_args: String::new(),
-            list_args: "ls".to_owned(),
-            reboot_args: String::new(),
-            flash_args: "write {image}".to_owned(),
-            target_select_args: "-s {target}".to_owned(),
-            list_parser: duthub_core::model::FlashListParser::default(),
-            no_device_markers: Vec::new(),
+            id: "preset-upgrade_tool".to_owned(),
+            name: "upgrade_tool".to_owned(),
+            driver: duthub_core::model::FlashDriverKind::RockchipUpgradeTool,
+            executable: "upgrade_tool".to_owned(),
         }];
         wb.conn.open = true;
         wb.conn.editing_dut = Some(dut);
@@ -1123,10 +1117,154 @@ fn connection_flash_panel_buttons_follow_preset_commands(cx: &mut TestAppContext
     cx.update_window(harness.window.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("flash-list-btn").is_some());
+        assert!(window.try_find("flash-test-btn").is_some());
+        assert!(window.try_find("flash-reboot-btn").is_none());
+    })
+    .expect("verify flash panel follows Settings preset without reboot button");
+
+    harness.workbench.update(cx, |wb, cx| {
+        wb.settings.flash_tools.clear();
+        cx.notify();
+    });
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("flash-list-btn").is_none());
         assert!(window.try_find("flash-test-btn").is_none());
         assert!(window.try_find("flash-reboot-btn").is_none());
     })
-    .expect("verify flash panel buttons match preset config");
+    .expect("verify flash panel hides buttons when preset is absent from Settings");
+
+    // Empty executable hides action buttons even when a preset matches by ID.
+    harness.workbench.update(cx, |wb, cx| {
+        wb.settings.flash_tools = vec![duthub_core::model::FlashToolPreset {
+            id: "preset-upgrade_tool".to_owned(),
+            name: "upgrade_tool".to_owned(),
+            driver: duthub_core::model::FlashDriverKind::RockchipUpgradeTool,
+            executable: "   ".to_owned(),
+        }];
+        wb.conn.flash_output = "stale output from dut-a".to_owned();
+        wb.duts.push(sample_dut("dut-b", "Board Beta"));
+        cx.notify();
+    });
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("flash-list-btn").is_none());
+        assert!(window.try_find("flash-test-btn").is_none());
+    })
+    .expect("verify flash panel hides buttons when executable is blank");
+
+    // Switching DUT in Connection Management clears stale flash_output.
+    harness.workbench.update(cx, |wb, cx| {
+        wb.select_connection(1, cx);
+        assert_eq!(wb.conn.flash_output, "");
+    });
+}
+
+#[gpui_kit::test]
+fn settings_flash_tools_master_detail_renders(cx: &mut TestAppContext) {
+    let harness = open_test_workbench(cx);
+    let mut bound_dut = sample_dut("dut-a", "Board Alpha");
+    bound_dut.flash.preset_id = Some("preset-upgrade_tool".to_owned());
+    harness.workbench.update(cx, |wb, cx| {
+        wb.duts_file.duts = vec![bound_dut.clone()];
+        wb.settings.flash_tools =
+            vec![duthub_core::model::FlashToolPreset::builtin_rockchip_upgrade_tool()];
+        wb.open_settings_page(SettingsPage::Flash);
+        cx.notify();
+    });
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("flash-preset-row-0").is_some());
+        assert!(window.try_find("flash-preset-add").is_some());
+        assert!(window.try_find("flash-preset-driver-btn").is_some());
+        assert!(window.try_find("flash-preset-probe-btn").is_some());
+        assert!(window.try_find("flash-preset-list-btn").is_some());
+        assert!(window.try_find("flash-preset-save").is_some());
+        assert!(window.try_find("flash-preset-revert").is_some());
+        assert!(window.try_find("flash-preset-delete").is_some());
+    })
+    .expect("verify Settings -> Flashing Tool Master-Detail controls render");
+
+    // Dirty draft edit, empty-name validation, stale-draft ID guard, and failed-save preservation.
+    harness.workbench.update(cx, |wb, cx| {
+        wb.conn_input_set(crate::inputs::In::FlashPresetName, "custom_rk".to_owned());
+        assert_eq!(
+            wb.settings_ui
+                .flash_preset_draft
+                .as_ref()
+                .map(|d| d.name.as_str()),
+            Some("custom_rk")
+        );
+        // Empty name fails validation without dropping draft.
+        wb.conn_input_set(crate::inputs::In::FlashPresetName, "  ".to_owned());
+        wb.save_active_flash_preset();
+        assert!(wb.settings_ui.flash_preset_draft.is_some());
+        assert_eq!(
+            wb.status_toast.as_deref(),
+            Some(crate::i18n::label("flashToolIncomplete"))
+        );
+        // Stale draft with mismatched ID is replaced cleanly on edit.
+        wb.settings_ui.flash_preset_draft = Some(duthub_core::model::FlashToolPreset {
+            id: "stale-id".to_owned(),
+            name: "stale".to_owned(),
+            driver: duthub_core::model::FlashDriverKind::RockchipUpgradeTool,
+            executable: "stale".to_owned(),
+        });
+        wb.conn_input_set(crate::inputs::In::FlashPresetExe, "rk_new".to_owned());
+        let draft = wb.settings_ui.flash_preset_draft.as_ref().unwrap();
+        assert_eq!(draft.id, "preset-upgrade_tool");
+        assert_eq!(draft.executable, "rk_new");
+        // Failed persistence in offline test mode keeps the draft intact.
+        wb.save_active_flash_preset();
+        assert!(wb.settings_ui.flash_preset_draft.is_some());
+        assert!(
+            wb.status_toast
+                .as_deref()
+                .is_some_and(|msg| msg.contains("Save settings failed")),
+            "unexpected toast: {:?}",
+            wb.status_toast
+        );
+        cx.notify();
+    });
+
+    // Deleting a preset still bound by a DUT is blocked (no confirm dialog opens, toast pushed).
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.click("flash-preset-delete", cx);
+        assert!(
+            !window.has_active_dialog(cx),
+            "DUT-bound preset deletion must be blocked before opening confirm dialog"
+        );
+    })
+    .expect("click delete on DUT-bound preset");
+    harness.workbench.read_with(cx, |wb, _| {
+        assert_eq!(wb.settings.flash_tools.len(), 1);
+    });
+
+    // Reverting clears the draft cleanly.
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.click("flash-preset-revert", cx);
+        window.render_frame(cx);
+    })
+    .expect("click revert on flash preset");
+    harness.workbench.read_with(cx, |wb, _| {
+        assert!(wb.settings_ui.flash_preset_draft.is_none());
+    });
+
+    // Deleting an unbound preset opens the confirm dialog.
+    harness.workbench.update(cx, |wb, cx| {
+        wb.duts_file.duts.clear();
+        cx.notify();
+    });
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("flash-preset-delete", cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "unbound preset deletion should open confirmation dialog"
+        );
+        window.close_dialog(cx);
+    })
+    .expect("click delete on unbound preset");
 }
 
 #[gpui_kit::test]

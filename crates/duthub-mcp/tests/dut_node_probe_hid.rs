@@ -187,10 +187,6 @@ impl McpState for NodeMockState {
         Ok(())
     }
 
-    fn flash_test(&self, _preset_id: &str) -> Result<ProcessResultDto, String> {
-        Err("unused".into())
-    }
-
     fn approval_issue(&self, dut_id: &str, action: &str, _args_json: &str) -> ApprovalIssueResult {
         ApprovalIssueResult {
             token: "tok".into(),
@@ -366,8 +362,9 @@ async fn call_tool(
 
 #[tokio::test]
 async fn plan_tool_surface_stays_at_expected_count() {
-    assert_eq!(PLAN_TOOL_NAMES.len(), 16);
+    assert_eq!(PLAN_TOOL_NAMES.len(), 17);
     assert!(PLAN_TOOL_NAMES.contains(&"list_com_ports"));
+    assert!(PLAN_TOOL_NAMES.contains(&"flash_list"));
     assert!(PLAN_TOOL_NAMES.contains(&"domain_list"));
     assert!(PLAN_TOOL_NAMES.contains(&"domain_files"));
 }

@@ -205,10 +205,6 @@ impl McpState for SnapshotState {
         Err("stdio snapshot mode is read-only; connect to the desktop Streamable HTTP endpoint for control operations".into())
     }
 
-    fn flash_test(&self, _preset_id: &str) -> Result<ProcessResultDto, String> {
-        Err("stdio snapshot mode is read-only; connect to the desktop Streamable HTTP endpoint for flash.test".into())
-    }
-
     fn approval_issue(
         &self,
         _dut_id: &str,
@@ -354,10 +350,6 @@ impl McpState for ReloadingSnapshotState {
     ) -> Result<(), String> {
         self.fresh()
             .control_power_key(dut_id, long_press, approval_token, writer)
-    }
-
-    fn flash_test(&self, preset_id: &str) -> Result<ProcessResultDto, String> {
-        self.fresh().flash_test(preset_id)
     }
 
     fn skill_export(&self) -> Result<String, String> {

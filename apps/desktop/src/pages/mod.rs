@@ -15,7 +15,9 @@ use std::time::Instant;
 
 use duthub_core::agent_config::{AgentBindingsFile, AgentDefinition, AgentsFile};
 use duthub_core::alerts::AlertSource;
-use duthub_core::model::{AlertSettings, DownloadProxyMode, DutConfig, PromptRule};
+use duthub_core::model::{
+    AlertSettings, DownloadProxyMode, DutConfig, FlashToolPreset, PromptRule,
+};
 use duthub_proto::dto::{
     DomainDetailDto, DomainImageDto, ExportedClientConfigDto, HeartbeatStatusDto, LeaseStatusDto,
     MediaDeviceChoicesDto, SandboxStatusDto, UsbDeviceDto, VideoModesDto,
@@ -234,7 +236,8 @@ pub struct SettingsUiState {
     pub scroll_speed_slider: Option<BoundSlider>,
     pub tool_progress: HashMap<String, (u64, Option<u64>)>,
     pub tool_proxy_mode_draft: Option<DownloadProxyMode>,
-    pub preset_editor_id: Option<String>,
+    pub flash_preset_selected: usize,
+    pub flash_preset_draft: Option<FlashToolPreset>,
     pub flash_probe_outputs: HashMap<String, FlashProbeOutput>,
     pub agent_reg_selected: usize,
     pub agent_reg_edit: Option<AgentDefinition>,
@@ -288,6 +291,8 @@ impl SettingsUiState {
         self.scroll_speed_slider = None;
         self.tool_progress.clear();
         self.tool_proxy_mode_draft = None;
+        self.flash_preset_selected = 0;
+        self.flash_preset_draft = None;
         self.flash_probe_outputs.clear();
         self.agent_reg_edit = None;
         self.agent_probe_result = None;

@@ -1406,18 +1406,29 @@ async fn dispatch_request(
         }
         Method::FlashTestPreset => {
             let executable = req_str(&params, "executable")?.to_owned();
-            let test_args = params
-                .get("testArgs")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
+            let driver = match params.get("driver") {
+                None | Some(Value::Null) => {
+                    duthub_core::model::FlashDriverKind::RockchipUpgradeTool
+                }
+                Some(Value::String(raw)) if raw.trim().is_empty() => {
+                    duthub_core::model::FlashDriverKind::RockchipUpgradeTool
+                }
+                Some(Value::String(raw)) => duthub_core::model::FlashDriverKind::from_id(raw)
+                    .ok_or_else(|| {
+                        IpcError::invalid_params(format!("unknown flash driver: {raw}"))
+                    })?,
+                Some(other) => {
+                    return Err(IpcError::invalid_params(format!(
+                        "flash driver must be a string, got {other}"
+                    )));
+                }
+            };
             let core = core.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                core.flash_test_preset(&executable, &test_args)
-            })
-            .await
-            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
-            .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            let res =
+                tokio::task::spawn_blocking(move || core.flash_test_preset(driver, &executable))
+                    .await
+                    .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+                    .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
             serde_json::to_value(process_result_to_dto(res))
                 .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
         }
@@ -1426,11 +1437,39 @@ async fn dispatch_request(
                 .get("presetId")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            let draft_exe = params
+                .get("executable")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let draft_driver = match params.get("driver") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) if raw.trim().is_empty() => None,
+                Some(Value::String(raw)) => Some(
+                    duthub_core::model::FlashDriverKind::from_id(raw).ok_or_else(|| {
+                        IpcError::invalid_params(format!("unknown flash driver: {raw}"))
+                    })?,
+                ),
+                Some(other) => {
+                    return Err(IpcError::invalid_params(format!(
+                        "flash driver must be a string, got {other}"
+                    )));
+                }
+            };
             let core = core.clone();
-            let res = tokio::task::spawn_blocking(move || core.flash_list(preset_id.as_deref()))
-                .await
-                .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
-                .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
+            let res = tokio::task::spawn_blocking(move || {
+                if let Some(exe) = draft_exe {
+                    let driver = draft_driver
+                        .unwrap_or(duthub_core::model::FlashDriverKind::RockchipUpgradeTool);
+                    core.flash_list_driver(driver, &exe)
+                } else {
+                    core.flash_list(preset_id.as_deref())
+                }
+            })
+            .await
+            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
+            .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
             serde_json::to_value(process_result_to_dto(res))
                 .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
         }
@@ -1451,22 +1490,6 @@ async fn dispatch_request(
             let core = core.clone();
             let res = tokio::task::spawn_blocking(move || {
                 core.flash_update(&dut_id, &image_file, preset_id.as_deref())
-            })
-            .await
-            .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?
-            .map_err(|msg| IpcError::new(ErrorCode::Io, msg))?;
-            serde_json::to_value(process_result_to_dto(res))
-                .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))
-        }
-        Method::FlashReboot => {
-            let dut_id = req_str(&params, "dutId")?.to_owned();
-            let preset_id = params
-                .get("presetId")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let core = core.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                core.flash_reboot(&dut_id, preset_id.as_deref())
             })
             .await
             .map_err(|e| IpcError::new(ErrorCode::Internal, e.to_string()))?

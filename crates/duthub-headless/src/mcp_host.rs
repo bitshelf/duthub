@@ -292,13 +292,17 @@ impl RuntimeMcpState {
                         })
                         .flatten()
                 })
-                .or_else(|| cfg.flash_tools.iter().find(|p| p.is_upgrade_tool_like()))
+                .or_else(|| {
+                    cfg.flash_tools
+                        .iter()
+                        .find(|p| !p.executable.trim().is_empty())
+                })
                 .or_else(|| cfg.flash_tools.first())
                 .ok_or_else(|| "no flash tool preset is configured in settings.json".to_string())?
         } else {
             cfg.flash_tools
                 .iter()
-                .find(|p| p.is_upgrade_tool_like())
+                .find(|p| !p.executable.trim().is_empty())
                 .or_else(|| cfg.flash_tools.first())
                 .ok_or_else(|| "no flash tool preset is configured in settings.json".to_string())?
         };
@@ -1280,11 +1284,7 @@ impl McpState for RuntimeMcpState {
         let default_id = cfg
             .flash_tools
             .iter()
-            .find(|p| {
-                p.executable.to_ascii_lowercase().contains("upgrade_tool")
-                    || p.name.to_ascii_lowercase().contains("upgrade_tool")
-            })
-            .or_else(|| cfg.flash_tools.first())
+            .find(|p| !p.executable.trim().is_empty())
             .map(|p| p.id.as_str());
         cfg.flash_tools
             .iter()
@@ -1292,13 +1292,11 @@ impl McpState for RuntimeMcpState {
             .map(|p| FlashPresetSummaryDto {
                 id: p.id.clone(),
                 name: p.name.clone(),
+                driver: p.driver.id().to_owned(),
+                soc_vendor: p.driver.soc_vendor().to_owned(),
                 is_default: default_id == Some(p.id.as_str()),
             })
             .collect()
-    }
-
-    fn flash_test(&self, _preset_id: &str) -> Result<ProcessResultDto, String> {
-        Err("flash_test is deprecated; use dut_control(action=\"flash_list\")".into())
     }
 
     fn flash_preset_config(
@@ -1313,7 +1311,8 @@ impl McpState for RuntimeMcpState {
         let preset = self.resolve_flash_preset(None, preset_id)?;
         let out = duthub_flash::FlashTester::real()
             .list_devices_preset(&preset)
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| err.to_string())?
+            .process;
         Ok(ProcessResultDto {
             exit_code: out.exit_code,
             stdout: out.stdout,
@@ -1330,7 +1329,8 @@ impl McpState for RuntimeMcpState {
         let preset = self.resolve_flash_preset(Some(dut_id), preset_id)?;
         let out = duthub_flash::FlashTester::real()
             .list_devices_preset(&preset)
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| err.to_string())?
+            .process;
         Ok(ProcessResultDto {
             exit_code: out.exit_code,
             stdout: out.stdout,
@@ -1415,44 +1415,6 @@ impl McpState for RuntimeMcpState {
                 Err(msg)
             }
         }
-    }
-
-    fn flash_reboot(
-        &self,
-        dut_id: &str,
-        preset_id: Option<&str>,
-        writer: WriteIdentity,
-    ) -> Result<ProcessResultDto, String> {
-        self.flash_reboot_target(dut_id, preset_id, None, writer)
-    }
-
-    fn flash_reboot_target(
-        &self,
-        dut_id: &str,
-        preset_id: Option<&str>,
-        target_id: Option<&str>,
-        _writer: WriteIdentity,
-    ) -> Result<ProcessResultDto, String> {
-        let lease = self.device.lease_manager();
-        let _agent_action = Self::begin_agent_action(lease.as_ref())?;
-        let preset = self.resolve_flash_preset(Some(dut_id), preset_id)?;
-        let mark_label = target_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map_or_else(
-                || "flash reboot".to_owned(),
-                |tid| format!("flash reboot [target={tid}]"),
-            );
-        let _ = self.device.log_mark(dut_id, &mark_label);
-        let out = duthub_flash::FlashTester::real()
-            .reboot_device_preset(&preset, target_id)
-            .map_err(|err| err.to_string())?;
-        Ok(ProcessResultDto {
-            exit_code: out.exit_code,
-            stdout: out.stdout,
-            stderr: out.stderr,
-            elapsed_ms: out.elapsed_ms,
-        })
     }
 
     fn node_describe(&self, dut_id: &str) -> Result<DutNodeSummary, String> {

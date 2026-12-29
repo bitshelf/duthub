@@ -174,6 +174,10 @@ pub struct AdbDeviceDto {
 pub struct FlashPresetSummaryDto {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub driver: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub soc_vendor: String,
     pub is_default: bool,
 }
 
@@ -732,17 +736,14 @@ pub trait McpState: Send + Sync + 'static {
         Vec::new()
     }
 
-    /// Run the allowlisted read-only probe for the specified flash preset ID.
-    fn flash_test(&self, preset_id: &str) -> Result<ProcessResultDto, String>;
-
-    /// Return the full tool-agnostic configuration for a flash preset (falling back to the
-    /// built-in `upgrade_tool` preset for mocks/older state sources that do not override this).
+    /// Return the full configuration for a flash preset (falling back to the built-in
+    /// Rockchip `upgrade_tool` preset for mocks/older state sources that do not override this).
     fn flash_preset_config(
         &self,
         _dut_id: Option<&str>,
         _preset_id: Option<&str>,
     ) -> Option<duthub_core::model::FlashToolPreset> {
-        Some(duthub_core::model::FlashToolPreset::builtin_upgrade_tool())
+        Some(duthub_core::model::FlashToolPreset::builtin_rockchip_upgrade_tool())
     }
 
     /// List connected flashing devices using a host-configured flash preset.
@@ -760,8 +761,8 @@ pub trait McpState: Send + Sync + 'static {
         self.flash_list(preset_id)
     }
 
-    /// Flash a firmware image strictly inside the DUT's owned directory using a
-    /// host-configured flash preset (`upgrade_tool uf <verified_dut_image>`).
+    /// Flash a firmware image strictly inside the DUT's owned directory (or an authorized
+    /// ancestor domain) using a host-configured flash preset.
     fn flash_update(
         &self,
         _dut_id: &str,
@@ -782,27 +783,6 @@ pub trait McpState: Send + Sync + 'static {
         writer: duthub_core::lease::WriteIdentity,
     ) -> Result<ProcessResultDto, String> {
         self.flash_update(dut_id, file_id, preset_id, writer)
-    }
-
-    /// Reboot a connected Rockusb/Loader device back to normal boot (`upgrade_tool rd`).
-    fn flash_reboot(
-        &self,
-        _dut_id: &str,
-        _preset_id: Option<&str>,
-        _writer: duthub_core::lease::WriteIdentity,
-    ) -> Result<ProcessResultDto, String> {
-        Err("flash_reboot is unavailable on this state source".into())
-    }
-
-    /// Reboot a connected flashing device targeting a specific tool-native device selector.
-    fn flash_reboot_target(
-        &self,
-        dut_id: &str,
-        preset_id: Option<&str>,
-        _target_id: Option<&str>,
-        writer: duthub_core::lease::WriteIdentity,
-    ) -> Result<ProcessResultDto, String> {
-        self.flash_reboot(dut_id, preset_id, writer)
     }
 
     /// Bound-DUT ADB debugging action (`shell` | `reboot` | `reboot_loader` | `logcat` | `push` | `pull`).

@@ -199,10 +199,6 @@ impl McpState for ScopedTestState {
         Err("test double".into())
     }
 
-    fn flash_test(&self, _preset_id: &str) -> Result<ProcessResultDto, String> {
-        Err("test double".into())
-    }
-
     fn approval_issue(&self, dut_id: &str, action: &str, _args_json: &str) -> ApprovalIssueResult {
         ApprovalIssueResult {
             token: "apr-test".into(),

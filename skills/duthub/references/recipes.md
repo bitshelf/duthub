@@ -26,7 +26,7 @@ NO_PROXY=<LAN-IP> curl -s -D - -X POST 'http://<LAN-IP>:<PORT>/mcp' \
 // Tool: dut_status
 {"dutId": "<id>"}
 ```
-Verify `dutState == "ready"`, `capabilities`, `bootModes`, `flashPresets`, and `transfer` before issuing write/upload/flash commands.
+Verify `dutState == "ready"`, `capabilities` (including `enterDownload`), `flashPresets`, and `transfer` before issuing write/upload/flash commands.
 
 ## 1b. Bulk Export All Archived Logs (Single Request)
 
@@ -115,7 +115,7 @@ Pass `sinceSeq` from your previous `serial_read` / `serial_exec` `lastSeq`:
 
 ## 6. Relay Reset + U-Boot Intercept to Enter Rockchip Loader
 
-When only a `reset` relay is wired (check `dut_status.bootModes`), press the key
+When only a `reset` relay is wired (check `dut_status.capabilities` and `dut_status.hardware`), press the key
 **through** the reset instead of waiting for the banner: many boards count down
 in zero seconds (`Hit key to stop autoboot('CTRL+C'):  0`), so a wait-then-press
 always arrives too late. `keys` is sent the moment the reset returns and repeated
@@ -140,7 +140,7 @@ every 100 ms until `waitFor` matches or `keysRepeatMs` runs out:
   `output` so a silent device still shows the send, but never satisfy a match.
 - Raise `keysRepeatMs` (up to 10000) if the board takes long to print its
   banner; lower it if the repeated Ctrl+C would interrupt something later.
-- Confirm with `dut_control(action="flash_list")`: `inLoader == true`.
+- Confirm with `flash_list({"dutId": "<id>"})`: `inDownload == true`.
 - If the board is already in Linux with a shell on the serial console,
   `serial_exec(text="reboot loader\r")` needs no reset.
 
@@ -183,23 +183,19 @@ in the duthub terminal as a `[TX] <text>` line ahead of the device's own echo.
   "waitMs": 15000
 }
 ```
-4. Enter Loader/MaskROM (duthub automatically snapshots the pre-entry device list baseline before `enter_download`, `adb reboot_loader`, and `serial_exec(reboot="download")`), confirm `inLoader == true` or `inMaskrom == true` and note `targetLocationId`, then flash (set HTTP client timeout ≥ 300s). Pick the path from `dut_status.bootModes`:
-   - `canEnterDownload == true` → `dut_control(action="enter_download", leaseId)`.
-   - `canEnterLoaderByAdb == true` → **first** call `adb_list_devices` and only use `adb_exec(op="reboot_loader", leaseId)` if this DUT's serial is listed with state `device`. The flag reflects configuration, not presence; an unlisted or `unauthorized` device makes the call fail.
-   - otherwise → call `dut_control(action="flash_list", captureBaseline=true)` first, then run the relay-reset + U-Boot recipe in section 6.
+4. Enter download mode explicitly, confirm `inDownload == true` and note `targetId`, then flash (set HTTP client timeout ≥ 300s). Pick the path from `dut_status.capabilities` / `dut_status.hardware`:
+   - `capabilities.enterDownload == true` → `dut_control(action="enter_download", leaseId)`.
+   - `hardware.adbBound == true` → **first** call `adb_list_devices` and only use `adb_exec(op="reboot_loader", leaseId)` if this DUT's serial is listed with state `device`.
+   - otherwise → run the relay-reset + U-Boot recipe in section 6.
 ```json
-// Tool: dut_control
-{"dutId": "<id>", "action": "flash_list", "leaseId": "<leaseId>"}
+// Tool: flash_list
+{"dutId": "<id>"}
 ```
 ```json
-// Tool: dut_control (pass locationId to override or confirm the baseline-diffed target)
-{"dutId": "<id>", "action": "flash_update", "fileId": "image/update.img", "locationId": "<optional-targetLocationId>", "leaseId": "<leaseId>"}
+// Tool: flash_update (pass targetId to override or confirm when multiple boards are in download mode)
+{"dutId": "<id>", "fileId": "image/update.img", "targetId": "<optional-targetId>", "leaseId": "<leaseId>"}
 ```
-5. Reboot into the flashed image and verify boot via `serial_read(sinceSeq, waitRegex)` / `adb_exec(op="shell", command="uname -a")`:
-```json
-// Tool: dut_control
-{"dutId": "<id>", "action": "flash_reboot", "leaseId": "<leaseId>"}
-```
+5. Reboot explicitly if the board does not auto-reboot (via `dut_control(action="reset")` / `power_cycle`) and verify boot via `serial_read(sinceSeq, waitRegex)` / `adb_exec(op="shell", command="uname -a")`.
 6. Always release the lease so waiting Agents proceed immediately:
 ```json
 // Tool: dut_control
@@ -253,8 +249,8 @@ Before calling `agent_feedback`, check `dut_files(dutId="<id>", category="feedba
   "category": "usability",
   "severity": "medium",
   "title": "Concise single-issue summary (<=120 chars)",
-  "detail": "1. Goal & preflight: dutState=ready, capabilities.flash=true.\n2. Exact call & error: dut_control(action=flash_update, fileId=...) returned IMAGE_NOT_FOUND.\n3. Impact: Blocked automated flash step.\n4. Suggestion: Keep available image list and upload hint in the error response.",
-  "toolName": "dut_control",
+  "detail": "1. Goal & preflight: dutState=ready, capabilities.flash=true.\n2. Exact call & error: flash_update(dutId=..., fileId=...) returned IMAGE_NOT_FOUND.\n3. Impact: Blocked automated flash step.\n4. Suggestion: Keep available image list and upload hint in the error response.",
+  "toolName": "flash_update",
   "sessionName": "rk3576-flash-verify"
 }
 ```
@@ -310,14 +306,13 @@ NO_PROXY=<LAN-IP> curl -fS -D - \
   'http://<LAN-IP>:<PORT>/domain/<domainId>/image/update.img' \
   -o .duthub/logs/<domainId>-update.img
 ```
-4. Flash a DUT inside `<domainId>` (or a child domain) after acquiring a lease and entering Loader/MaskROM:
+4. Flash a DUT inside `<domainId>` (or a child domain) after acquiring a lease and entering download mode:
 ```json
-// Tool: dut_control (explicit canonical reference from domain_files / dut_files)
+// Tool: flash_update (explicit canonical reference from domain_files / dut_files)
 {
   "dutId": "<dutId>",
-  "action": "flash_update",
   "fileId": "domain:<domainId>/image/update.img",
-  "locationId": "<optional-targetLocationId>",
+  "targetId": "<optional-targetId>",
   "leaseId": "<leaseId>"
 }
 ```

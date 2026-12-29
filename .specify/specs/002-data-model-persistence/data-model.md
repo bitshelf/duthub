@@ -12,7 +12,7 @@ Defined at `crates/duthub-core/src/model.rs:12-58`:
 | `appearance` | `Appearance` | Required (`theme`, `language`, `platform`) |
 | `terminal` | `TerminalSettings` | `#[serde(default)]` |
 | `commands` | `Vec<QuickCommand>` | `#[serde(default)]` |
-| `flashTools` | `Vec<FlashToolPreset>` | `#[serde(default)]` |
+| `flashTools` | `Vec<FlashToolPreset>` | `#[serde(default)]` (`{ id, name, driver, executable }`, seeded with `FlashToolPreset::builtin_rockchip_upgrade_tool()`) |
 | `agent` | `AgentSettings` | `#[serde(default)]` |
 | `tools` | `ToolsSettings` | `#[serde(default)]` (includes optional `capture` & `download`) |
 | `a2a` | `Option<A2aConfig>` | Omitted when `None` (tokens stay in OS keyring) |

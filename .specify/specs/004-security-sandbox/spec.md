@@ -54,7 +54,7 @@
 ### 4. Process Execution & Path Confinement
 
 - `ProcessRunner` `[crates/duthub-core/src/process.rs:1-25]` executes `Command::new(resolved).args(argv)` directly (never via shell strings), blocks `.bat`/`.cmd` implicit shell execution on Windows, caps stdout/stderr (`MAX_OUTPUT = 65_536`), kills the full process tree on timeout, and bounds pipe draining (`DRAIN_TIMEOUT = 5s`).
-- `duthub-flash::SAFE_ARGS` allowlists read-only probe flags (`["--help", "-h", "--version", "-V", "-v", "-?"]`) `[crates/duthub-flash/src/lib.rs:30]`. Target device selectors (`LocationID` / serial) pass strict ASCII validation (no leading `-`, no whitespace or shell metacharacters) and command templates expand strictly into argv arrays with zero shell interpolation.
+- `duthub-flash::SAFE_ARGS` allowlists read-only probe flags (`["--help", "-h", "--version", "-V", "-v", "-?"]`) `[crates/duthub-flash/src/lib.rs]`. Target device selectors (`targetId`, e.g., Rockchip `LocationID` or serial) pass strict ASCII validation (no leading `-`, no whitespace or shell metacharacters) and each `FlashDriver` constructs argv arrays directly with zero shell interpolation.
 - `workspace_fs` `[crates/duthub-core/src/workspace_fs.rs:1-80]` confines virtual `/` to `workDir` via `cap_std::fs::Dir`, rejecting dot-entries (`.duthub`, `.duthub-dut-id`, `.git`, `.env`), `..`, backslashes, `:`, control chars, symlinks/reparse points, Windows DOS reserved names, and unauthorized DUT folders.
 
 ### 5. Memory Safety & `mxc-sdk` OS Sandboxing

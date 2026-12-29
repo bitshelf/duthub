@@ -1907,6 +1907,26 @@ impl Workbench {
         self.refresh_connection_caches(cx);
     }
 
+    pub(crate) fn try_persist_settings(&mut self, next: SettingsFile) -> Result<(), String> {
+        if !self.is_live() {
+            let msg = "Not connected to duthubd".to_owned();
+            self.status_toast = Some(format!("Save settings failed: {msg}"));
+            return Err(msg);
+        }
+        if let Err(err) = self
+            .core
+            .config_save_settings(&next, Some(self.settings_revision))
+        {
+            let msg = err.to_string();
+            self.status_toast = Some(format!("Save settings failed: {msg}"));
+            return Err(msg);
+        }
+        self.settings = next;
+        self.refresh_config();
+        self.refresh_mcp();
+        Ok(())
+    }
+
     pub(crate) fn persist_settings(&mut self, next: SettingsFile) {
         if !self.is_live() {
             return;
