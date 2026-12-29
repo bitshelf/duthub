@@ -2706,7 +2706,13 @@ impl Drop for ScopedLeaseGuard {
 #[tool_router]
 impl McpServerCore {
     #[tool(
-        description = "查询视频流状态，或带 op 执行截屏/录屏（参数均 camelCase）。示例：① 查状态 {\"dutId\":\"<id>\"}；② 截屏 {\"dutId\":\"<id>\",\"op\":{\"kind\":\"snapshot\"}}（返回 fileId 与 resourceUri，可直接 resources/read 读 PNG）；③ 录屏 {\"dutId\":\"<id>\",\"op\":{\"kind\":\"recordStart\"}} → 停止 {\"dutId\":\"<id>\",\"op\":{\"kind\":\"recordStop\",\"recordingId\":1}}。op 需该 DUT 的 capture 授权。"
+        description = "查询视频流状态，或带 op 执行截屏/录屏（参数均 camelCase）。示例：① 查状态 {\"dutId\":\"<id>\"}；② 截屏 {\"dutId\":\"<id>\",\"op\":{\"kind\":\"snapshot\"}}（返回 fileId 与 resourceUri，可直接 resources/read 读 PNG）；③ 录屏 {\"dutId\":\"<id>\",\"op\":{\"kind\":\"recordStart\"}} → 停止 {\"dutId\":\"<id>\",\"op\":{\"kind\":\"recordStop\",\"recordingId\":1}}。op 需该 DUT 的 capture 授权。",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn media_streams(
         &self,
@@ -2789,7 +2795,13 @@ impl McpServerCore {
     }
 
     #[tool(
-        description = "列出当前凭据有权读取的 DUT、机读状态（dutState + nextActionHint）、串口摘要、已配置的继电器控制能力及当前串口占用信息（只读，不含凭据）"
+        description = "列出当前凭据有权读取的 DUT、机读状态（dutState + nextActionHint）、串口摘要、已配置的继电器控制能力及当前串口占用信息（只读，不含凭据）",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     #[expect(
         clippy::needless_pass_by_value,
@@ -3200,7 +3212,13 @@ impl McpServerCore {
     }
 
     #[tool(
-        description = "列出 DUT 已落盘的串口日志段，包含已关闭的会话。按 offset 分页，返回下一页游标。"
+        description = "列出 DUT 已落盘的串口日志段，包含已关闭的会话。按 offset 分页，返回下一页游标。",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     #[expect(
         clippy::needless_pass_by_value,
@@ -3238,7 +3256,13 @@ impl McpServerCore {
     }
 
     #[tool(
-        description = "读取已落盘的 DUT 日志段。segmentId 来自 log_segments，offset 使用上次返回的 nextOffset。"
+        description = "读取已落盘的 DUT 日志段。segmentId 来自 log_segments，offset 使用上次返回的 nextOffset。",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     #[expect(
         clippy::needless_pass_by_value,
@@ -3265,7 +3289,13 @@ impl McpServerCore {
 
     #[tool(
         name = "log_export",
-        description = "一次性导出 DUT 全部或指定范围的归档串口日志快照（固定各段快照边界、默认剥离 ANSI 高亮、返回 SHA-256 与 HTTP 单次下载链接，免去逐段分页 RPC）。小日志（<=256 KiB）直接内联返回，大日志通过 downloadUrl / gzipDownloadUrl 一步拉取。无法读取的段会被跳过并在 skippedSegments 中披露原因。"
+        description = "一次性导出 DUT 全部或指定范围的归档串口日志快照（固定各段快照边界、默认剥离 ANSI 高亮、返回 SHA-256 与 HTTP 单次下载链接，免去逐段分页 RPC）。小日志（<=256 KiB）直接内联返回，大日志通过 downloadUrl / gzipDownloadUrl 一步拉取。无法读取的段会被跳过并在 skippedSegments 中披露原因。",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn log_export(
         &self,
@@ -3373,7 +3403,13 @@ impl McpServerCore {
     }
 
     #[tool(
-        description = "读取工作目录内各 DUT 的资料目录。省略 dutId 时列出 DUT（DUT 专用端点默认到绑定 DUT），指定 dutId 时分页列出该目录内的普通文件，支持按 category（image/TEST/压力&老化/串口日志/misc/feedback）过滤。"
+        description = "读取工作目录内各 DUT 的资料目录。省略 dutId 时列出 DUT（DUT 专用端点默认到绑定 DUT），指定 dutId 时分页列出该目录内的普通文件，支持按 category（image/TEST/压力&老化/串口日志/misc/feedback）过滤。",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     #[expect(
         clippy::needless_pass_by_value,
@@ -3527,7 +3563,13 @@ impl McpServerCore {
     }
 
     #[tool(
-        description = "只读获取工作目录内 DUT 文件的分块。fileId 来自 dut_files，返回 Base64 内容和续读偏移。"
+        description = "只读获取工作目录内 DUT 文件的分块。fileId 来自 dut_files，返回 Base64 内容和续读偏移。",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     #[expect(
         clippy::needless_pass_by_value,
@@ -3562,7 +3604,13 @@ impl McpServerCore {
     }
 
     #[tool(
-        description = "List visible cgroup-style DUT domains (including built-in 'root' for all devices), member DUTs, effective actions, and shared image upload HTTP endpoints."
+        description = "List visible cgroup-style DUT domains (including built-in 'root' for all devices), member DUTs, effective actions, and shared image upload HTTP endpoints.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     #[expect(
         clippy::needless_pass_by_value,
@@ -3611,7 +3659,13 @@ impl McpServerCore {
     }
 
     #[tool(
-        description = "List shared firmware images stored under a domain (and optionally its ancestor domains). Returned fileId values ('domain:<id>/image/<file>') can be passed directly to dut_control(action='flash_update')."
+        description = "List shared firmware images stored under a domain (and optionally its ancestor domains). Returned fileId values ('domain:<id>/image/<file>') can be passed directly to flash_update.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     #[expect(
         clippy::needless_pass_by_value,
@@ -3686,7 +3740,13 @@ impl McpServerCore {
     }
 
     #[tool(
-        description = "浏览工作目录（对 Agent 等同于根路径 `/`）下的文件与子目录。严格限制在工作目录内，自动隐藏 `.duthub`/点文件及无权访问的 DUT/域目录，并返回 HTTP 下载路径。"
+        description = "浏览工作目录（对 Agent 等同于根路径 `/`）下的文件与子目录。严格限制在工作目录内，自动隐藏 `.duthub`/点文件及无权访问的 DUT/域目录，并返回 HTTP 下载路径。",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn workspace_list(
         &self,
@@ -3769,7 +3829,13 @@ impl McpServerCore {
     }
 
     #[tool(
-        description = "按只读 UTF-8 文本分块读取工作目录（根路径 `/`）下的文本文件，返回 text、nextOffset 与 HTTP 下载地址；二进制或越界路径将被拒绝。"
+        description = "按只读 UTF-8 文本分块读取工作目录（根路径 `/`）下的文本文件，返回 text、nextOffset 与 HTTP 下载地址；二进制或越界路径将被拒绝。",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn workspace_read_text(
         &self,
@@ -4052,7 +4118,12 @@ impl McpServerCore {
     #[tool(
         name = "list_com_ports",
         description = "Read-only discovery of serial/COM ports with USB metadata (vid:pid, manufacturer, product, serialNumber), non-destructive availability status (free/in_use/unknown), and DUT binding/session state. DUT-scoped credentials see only ports bound to readable DUTs.",
-        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn list_com_ports(
         &self,
@@ -4170,7 +4241,13 @@ impl McpServerCore {
     }
 
     #[tool(
-        description = "从已运行的本机 ADB 服务读取设备列表。Agent 只会看到绑定到其可读 DUT 的 ADB 序列号。"
+        description = "从已运行的本机 ADB 服务读取设备列表。Agent 只会看到绑定到其可读 DUT 的 ADB 序列号。",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn adb_list_devices(
         &self,
@@ -4553,7 +4630,15 @@ impl McpServerCore {
         })))
     }
 
-    #[tool(description = "读取当前监听器的 MCP 使用说明 SKILL.md，返回 Markdown 正文。")]
+    #[tool(
+        description = "读取当前监听器的 MCP 使用说明 SKILL.md，返回 Markdown 正文。",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     #[expect(
         clippy::needless_pass_by_value,
         reason = "required by rmcp #[tool] extractor signature"
@@ -4609,7 +4694,13 @@ impl McpServerCore {
     /// and suppresses it like any other alert.
     #[tool(
         name = "notify_user",
-        description = "向 duthub 用户界面发送一条通知。不触设备、不写串口、无需审批。message 必填（去控制字符后 ≤200 字符），title 可选（≤48 字符），level 取 info|warning|error（其他值报 invalid_params），dutId 可选。返回 outcome=queued|throttled|suppressed|disabled、queued 布尔值、uiConnected（是否已有桌面端连接）及 hint：queued 仅表示已进入待呈现队列，若返回 throttled(dedup) 说明首条通知仍在待确认队列中，请勿重复重发。"
+        description = "向 duthub 用户界面发送一条通知。不触设备、不写串口、无需审批。message 必填（去控制字符后 ≤200 字符），title 可选（≤48 字符），level 取 info|warning|error（其他值报 invalid_params），dutId 可选。返回 outcome=queued|throttled|suppressed|disabled、queued 布尔值、uiConnected（是否已有桌面端连接）及 hint：queued 仅表示已进入待呈现队列，若返回 throttled(dedup) 说明首条通知仍在待确认队列中，请勿重复重发。",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     #[expect(
         clippy::needless_pass_by_value,
@@ -4677,7 +4768,13 @@ impl McpServerCore {
 
     #[tool(
         name = "agent_feedback",
-        description = "记录 Agent 使用反馈到 feedback 目录（仅用户配置监听器开放，参数 camelCase）。提交前先调用 dut_files(category=\"feedback\") 检查避免重复刷屏；一件事一条。category 取 bug | usability | missing_feature | performance | doc | other；severity 取 low | medium | high；title 1–120 字符；detail 1–8192 字符，建议按四段编写：①目标与前置状态(dutState/capabilities)、②实测调用与原始错误码、③阻塞影响、④最小可行建议（严禁包含 Token 或宿主机敏感路径）。DUT 目录不可写时改存工作区 feedback 目录，返回以 stored=\"workspace\" 与 warning 标明。"
+        description = "记录 Agent 使用反馈到 feedback 目录（仅用户配置监听器开放，参数 camelCase）。提交前先调用 dut_files(category=\"feedback\") 检查避免重复刷屏；一件事一条。category 取 bug | usability | missing_feature | performance | doc | other；severity 取 low | medium | high；title 1–120 字符；detail 1–8192 字符，建议按四段编写：①目标与前置状态(dutState/capabilities)、②实测调用与原始错误码、③阻塞影响、④最小可行建议（严禁包含 Token 或宿主机敏感路径）。DUT 目录不可写时改存工作区 feedback 目录，返回以 stored=\"workspace\" 与 warning 标明。",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     #[expect(
         clippy::needless_pass_by_value,
@@ -5596,7 +5693,13 @@ impl McpServerCore {
 
     #[tool(
         name = "adb_exec",
-        description = "通过绑定 DUT 的 ADB 序列号在目标开发板上调试（仅用户配置监听器且具 adb 权限，参数 camelCase）。op 支持 shell | reboot | reboot_loader | logcat | push | pull。示例：① {\"dutId\":\"<id>\",\"op\":\"shell\",\"command\":\"uname -a\"}；② {\"dutId\":\"<id>\",\"op\":\"reboot_loader\"}（直接切入 Rockchip Loader）；③ {\"dutId\":\"<id>\",\"op\":\"pull\",\"remotePath\":\"/proc/cmdline\",\"fileId\":\"cmdline.txt\"}（文件严格限定在 DUT 目录内，返回 resourceUri）。绝不执行宿主机命令。"
+        description = "通过绑定 DUT 的 ADB 序列号在目标开发板上调试（仅用户配置监听器且具 adb 权限，参数 camelCase）。op 支持 shell | reboot | reboot_loader | logcat | push | pull。示例：① {\"dutId\":\"<id>\",\"op\":\"shell\",\"command\":\"uname -a\"}；② {\"dutId\":\"<id>\",\"op\":\"reboot_loader\"}（直接切入引导/下载模式）；③ {\"dutId\":\"<id>\",\"op\":\"pull\",\"remotePath\":\"/proc/cmdline\",\"fileId\":\"cmdline.txt\"}（文件严格限定在 DUT 目录内，返回 resourceUri）。绝不执行宿主机命令。",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn adb_exec(
         &self,
@@ -5709,7 +5812,13 @@ impl McpServerCore {
 
     #[tool(
         name = "serial_exec",
-        description = "Send commands or validated logical keys to a DUT serial console, add `[mark]` log boundaries, run prompt-aware interactions (`waitForPrompt`, `promptRegex`, `autoPage`, `raw`, `wake`, `commandTag`, sequential `commands` batching under one lease) with early interactive `subPrompt` return and `--More--` auto-pagination, or run reboot+repeat-keys boot interception (`reboot`: soft|reset|powerCycle|download). Matches device output only (`[TX] ` echoes are ignored). Returns `matchedBy`, `matchedPrompt`, `subPrompt`, `bytesObserved`, `stalled`, `durationMs`, and `screenTail` on timeout/stall."
+        description = "Send commands or validated logical keys to a DUT serial console, add `[mark]` log boundaries, run prompt-aware interactions (`waitForPrompt`, `promptRegex`, `autoPage`, `raw`, `wake`, `commandTag`, sequential `commands` batching under one lease) with early interactive `subPrompt` return and `--More--` auto-pagination, or run reboot+repeat-keys boot interception (`reboot`: soft|reset|powerCycle|download). Matches device output only (`[TX] ` echoes are ignored). Returns `matchedBy`, `matchedPrompt`, `subPrompt`, `bytesObserved`, `stalled`, `durationMs`, and `screenTail` on timeout/stall.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn serial_exec(
         &self,
@@ -6513,7 +6622,13 @@ impl McpServerCore {
     }
 
     #[tool(
-        description = "Temporarily override a DUT's live serial baud rate with a TTL lease (never modifies human-configured `duts.json`). Sends zero TX bytes so U-Boot autoboot is not interrupted. Auto-reverts on TTL expiry, `revert: true`, bound explicit `leaseId` release/expiry, Manual Takeover, human baud edits, or session close. Pass `verifyMs` (default 300, max 3000) to passively confirm readability; auto-reverts if garbled when `revertOnGarble` is true."
+        description = "Temporarily override a DUT's live serial baud rate with a TTL lease (never modifies human-configured `duts.json`). Sends zero TX bytes so U-Boot autoboot is not interrupted. Auto-reverts on TTL expiry, `revert: true`, bound explicit `leaseId` release/expiry, Manual Takeover, human baud edits, or session close. Pass `verifyMs` (default 300, max 3000) to passively confirm readability; auto-reverts if garbled when `revertOnGarble` is true.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn serial_set_baud(
         &self,
@@ -6885,7 +7000,13 @@ impl McpServerCore {
 
     #[tool(
         name = "dut_node",
-        description = "Inspect a DUT's aggregated hardware topology (UART, relay channels/keys with descriptions, ADB, capture devices with descriptions, OpenOCD probe, HID) or run a declarative compound board recipe (reboot, reboot_into_download) by stable dutId without manually tracking COM ports or relay channels."
+        description = "Inspect a DUT's aggregated hardware topology (UART, relay channels/keys with descriptions, ADB, capture devices with descriptions, OpenOCD probe, HID) or run a declarative compound board recipe (reboot, reboot_into_download) by stable dutId without manually tracking COM ports or relay channels.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn dut_node(
         &self,
@@ -6979,7 +7100,13 @@ impl McpServerCore {
 
     #[tool(
         name = "openocd",
-        description = "Control the DUT's bound OpenOCD SWD/JTAG debug probe over Tcl RPC: status (read-only), halt, resume, reset, reset_halt, flash_write, mdw, mww, regs."
+        description = "Control the DUT's bound OpenOCD SWD/JTAG debug probe over Tcl RPC: status (read-only), halt, resume, reset, reset_halt, flash_write, mdw, mww, regs.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn openocd(
         &self,
@@ -7115,7 +7242,13 @@ impl McpServerCore {
 
     #[tool(
         name = "hid",
-        description = "Inject USB HID keyboard or mouse input into the DUT's bound HID injector: key_tap, key_chord, type_text, mouse_move, mouse_click."
+        description = "Inject USB HID keyboard or mouse input into the DUT's bound HID injector: key_tap, key_chord, type_text, mouse_move, mouse_click.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn hid(
         &self,
@@ -7622,6 +7755,11 @@ impl ServerHandler for McpServerCore {
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         let started = Instant::now();
         let tool_name = request.name.to_string();
+        let request_bytes = request
+            .arguments
+            .as_ref()
+            .and_then(|args| serde_json::to_vec(args).ok())
+            .map_or(0, |buf| buf.len());
         let dut_id = request
             .arguments
             .as_ref()
@@ -7642,23 +7780,42 @@ impl ServerHandler for McpServerCore {
         } else {
             Err(plan_mode_error())
         };
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let (outcome, summary) = audit_tool_result(&result);
+        let response_bytes = match &result {
+            Ok(CallToolResponse::Complete(resp)) => serde_json::to_vec(resp).map_or(0, |v| v.len()),
+            Ok(_) => 0,
+            Err(err) => serde_json::to_vec(err).map_or(0, |v| v.len()),
+        };
+        let error_code = result
+            .as_ref()
+            .err()
+            .and_then(|err| err.data.as_ref())
+            .and_then(|data| data.get("code"))
+            .and_then(serde_json::Value::as_str);
+        let tool_for_audit = truncate_audit_field(&tool_name);
+        tracing::info!(
+            target: "duthub_mcp::call",
+            tool = %tool_for_audit,
+            dut_id = dut_id.as_deref().unwrap_or("-"),
+            duration_ms,
+            request_bytes,
+            response_bytes,
+            outcome = outcome.as_str(),
+            error_code = error_code.unwrap_or("-"),
+            "mcp tool call"
+        );
         if let Some(access) = audit {
-            let (outcome, summary) = audit_tool_result(&result);
             let identity = principal.as_ref().and_then(Principal::audit_identity);
             let (agent, credential_id) = match identity {
                 Some((agent, credential_id)) => (Some(agent), Some(credential_id)),
                 None => (None, None),
             };
-            let tool_for_audit = truncate_audit_field(&tool_name);
             let detail = match dut_id.as_deref() {
-                Some(dut) => format!(
-                    "tool={tool_for_audit} dut={dut} duration_ms={} {summary}",
-                    started.elapsed().as_millis()
-                ),
-                None => format!(
-                    "tool={tool_for_audit} duration_ms={} {summary}",
-                    started.elapsed().as_millis()
-                ),
+                Some(dut) => {
+                    format!("tool={tool_for_audit} dut={dut} duration_ms={duration_ms} {summary}")
+                }
+                None => format!("tool={tool_for_audit} duration_ms={duration_ms} {summary}"),
             };
             access.audit.record(
                 "tool.call",

@@ -17,6 +17,36 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::bridge;
 
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_DEBUGGER_WAIT_SECS: u64 = 10;
+const MAX_DEBUGGER_WAIT_SECS: u64 = 60;
+
+fn parse_debugger_wait_secs(raw: Option<&str>) -> Option<u64> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+        return None;
+    }
+    if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+        return Some(DEFAULT_DEBUGGER_WAIT_SECS);
+    }
+    trimmed
+        .parse::<u64>()
+        .ok()
+        .filter(|secs| *secs > 0)
+        .map(|secs| secs.min(MAX_DEBUGGER_WAIT_SECS))
+}
+
+async fn maybe_wait_for_debugger() {
+    let raw = std::env::var("DUTHUB_MCP_WAIT_DEBUGGER")
+        .ok()
+        .or_else(|| std::env::var("MCP_WAIT_DEBUGGER").ok());
+    if let Some(secs) = parse_debugger_wait_secs(raw.as_deref()) {
+        eprintln!(
+            "[duthub mcp-stdio] pid={} waiting {secs}s for debugger attach",
+            std::process::id()
+        );
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+    }
+}
 
 /// Run the direct-IPC `mcp-stdio` client and return a process exit code.
 pub async fn run_mcp_stdio(
@@ -26,6 +56,7 @@ pub async fn run_mcp_stdio(
     domain_id: Option<&str>,
     allow_autostart: bool,
 ) -> i32 {
+    maybe_wait_for_debugger().await;
     let autostart = allow_autostart && std::env::var("DUTHUB_AUTOSTART").as_deref() != Ok("0");
     let (stream, record) =
         match bridge::connect_or_autostart(config_dir, explicit_workdir, autostart).await {
@@ -156,5 +187,23 @@ pub async fn run_mcp_stdio(
             Ok(()) => 0,
             Err(_) => bridge::EXIT_IO_ERROR,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_debugger_wait_secs;
+
+    #[test]
+    fn debugger_wait_env_parsing_handles_flags_and_clamping() {
+        assert_eq!(parse_debugger_wait_secs(None), None);
+        assert_eq!(parse_debugger_wait_secs(Some("")), None);
+        assert_eq!(parse_debugger_wait_secs(Some("0")), None);
+        assert_eq!(parse_debugger_wait_secs(Some("false")), None);
+        assert_eq!(parse_debugger_wait_secs(Some("1")), Some(10));
+        assert_eq!(parse_debugger_wait_secs(Some("true")), Some(10));
+        assert_eq!(parse_debugger_wait_secs(Some("5")), Some(5));
+        assert_eq!(parse_debugger_wait_secs(Some("120")), Some(60));
+        assert_eq!(parse_debugger_wait_secs(Some("invalid")), None);
     }
 }

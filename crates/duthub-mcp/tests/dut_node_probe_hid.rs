@@ -361,12 +361,119 @@ async fn call_tool(
 }
 
 #[tokio::test]
-async fn plan_tool_surface_stays_at_expected_count() {
+async fn plan_tool_surface_stays_at_expected_count_and_annotations() {
     assert_eq!(PLAN_TOOL_NAMES.len(), 17);
     assert!(PLAN_TOOL_NAMES.contains(&"list_com_ports"));
     assert!(PLAN_TOOL_NAMES.contains(&"flash_list"));
     assert!(PLAN_TOOL_NAMES.contains(&"domain_list"));
     assert!(PLAN_TOOL_NAMES.contains(&"domain_files"));
+
+    let tok_plan = duthub_core::agent_access::generate_token();
+    let tok_full = duthub_core::agent_access::generate_token();
+    let leases = Arc::new(ControlLeaseManager::new(None));
+    let access = make_access(
+        vec![
+            cred_with("plan-reader", &tok_plan, vec![DutAction::Read]),
+            cred_with(
+                "full-operator",
+                &tok_full,
+                vec![
+                    DutAction::Read,
+                    DutAction::SerialWrite,
+                    DutAction::Adb,
+                    DutAction::Relay,
+                    DutAction::Power,
+                    DutAction::Reset,
+                    DutAction::Flash,
+                    DutAction::Capture,
+                    DutAction::Probe,
+                    DutAction::Hid,
+                ],
+            ),
+        ],
+        leases.clone(),
+    );
+    let state = Arc::new(NodeMockState::new(vec![RecipeStep::PowerCycle], leases));
+    let plan_router = duthub_mcp::transport::http_router(state.clone(), Some(access.clone()));
+    let user_router = http_router_for_scope(
+        state,
+        Some(access),
+        None,
+        EndpointScope::root_domain(),
+        Some(Arc::new(NoopNotifier)),
+    );
+
+    let (plan_client, t_plan) = connect_client(plan_router, &tok_plan).await;
+    let plan_tools = plan_client.list_all_tools().await.unwrap();
+    assert_eq!(plan_tools.len(), 17);
+    for tool in &plan_tools {
+        let ann = tool
+            .annotations
+            .as_ref()
+            .unwrap_or_else(|| panic!("plan tool '{}' missing MCP annotations", tool.name));
+        assert!(
+            ann.read_only_hint.is_some()
+                && ann.destructive_hint.is_some()
+                && ann.idempotent_hint.is_some()
+                && ann.open_world_hint.is_some(),
+            "plan tool '{}' must declare all 4 MCP annotation hints: {ann:?}",
+            tool.name
+        );
+    }
+    let plan_flash_list = plan_tools
+        .iter()
+        .find(|t| t.name == "flash_list")
+        .expect("flash_list must be exposed on Plan surface");
+    let list_ann = plan_flash_list.annotations.as_ref().unwrap();
+    assert_eq!(list_ann.read_only_hint, Some(true));
+    assert_eq!(list_ann.destructive_hint, Some(false));
+    assert_eq!(list_ann.idempotent_hint, Some(true));
+    assert!(!plan_tools.iter().any(|t| t.name == "flash_update"));
+    assert!(!plan_tools.iter().any(|t| t.name == "flash_reboot"));
+    assert!(!plan_tools.iter().any(|t| t.name == "flash_test"));
+    let plan_json_len = serde_json::to_vec(&plan_tools).unwrap().len();
+    assert!(
+        plan_json_len < 48 * 1024,
+        "plan tools/list JSON exceeded 48 KiB budget: {plan_json_len} bytes"
+    );
+
+    let (full_client, t_full) = connect_client(user_router, &tok_full).await;
+    let full_tools = full_client.list_all_tools().await.unwrap();
+    assert_eq!(full_tools.len(), 27);
+    for tool in &full_tools {
+        let ann = tool
+            .annotations
+            .as_ref()
+            .unwrap_or_else(|| panic!("user tool '{}' missing MCP annotations", tool.name));
+        assert!(
+            ann.read_only_hint.is_some()
+                && ann.destructive_hint.is_some()
+                && ann.idempotent_hint.is_some()
+                && ann.open_world_hint.is_some(),
+            "user tool '{}' must declare all 4 MCP annotation hints: {ann:?}",
+            tool.name
+        );
+    }
+    let flash_update = full_tools
+        .iter()
+        .find(|t| t.name == "flash_update")
+        .expect("flash_update must be exposed on User surface");
+    let update_ann = flash_update.annotations.as_ref().unwrap();
+    assert_eq!(update_ann.read_only_hint, Some(false));
+    assert_eq!(update_ann.destructive_hint, Some(true));
+    assert_eq!(update_ann.idempotent_hint, Some(false));
+    assert!(!full_tools.iter().any(|t| t.name == "flash_reboot"));
+    assert!(!full_tools.iter().any(|t| t.name == "flash_test"));
+    let full_json_len = serde_json::to_vec(&full_tools).unwrap().len();
+    assert!(
+        full_json_len < 48 * 1024,
+        "full tools/list JSON exceeded 48 KiB budget: {full_json_len} bytes"
+    );
+
+    let _ = plan_client.cancel().await;
+    let _ = full_client.cancel().await;
+    t_plan.abort();
+    t_full.abort();
 }
 
 #[tokio::test]

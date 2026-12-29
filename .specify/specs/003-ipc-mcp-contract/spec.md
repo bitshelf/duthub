@@ -62,6 +62,7 @@
 - **FR-003**: `media_streams` MUST support `notifyOnBlocked` and return localized block notices like `serial_exec` and `adb_exec`.
 - **FR-004**: `notify_user` MUST report `uiConnected: bool` and include a `hint` when queued without connected UI clients or throttled (`dedup`, `rate`, `capacity`).
 - **FR-005**: HTTP binary routes (`/dut/{dutId}/image/{filename}`, `/dut/{dutId}/transfer`, `/dut/{dutId}/logs/export`, `/domain/{domainId}/image/{filename}`, `/domain/{domainId}/transfer`, `/workspace/files/{*path}`) MUST share the MCP listener with mandatory Bearer, `Host`/`Origin`, and scope checks `[crates/duthub-mcp/src/http_transfer.rs]`, `[crates/duthub-mcp/src/domain_transfer.rs]`.
+- **FR-006**: Every exposed MCP tool MUST carry explicit MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), serialized `tools/list` output MUST stay under `48 KiB`, `duthubd` / `mcp-stdio` tracing MUST write strictly to `stderr` (ANSI off) emitting structured `duthub_mcp::call` events without secrets or payloads, and `mcp-stdio` MUST support `DUTHUB_MCP_WAIT_DEBUGGER` / `MCP_WAIT_DEBUGGER` attach waits `[docs/MCP_DEBUGGING.md]`.
 
 ## Error & Failure Semantics
 
