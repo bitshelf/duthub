@@ -73,10 +73,13 @@ pub enum SessionCommand {
     /// The lease context comes from write admission and can be absent on permitted unleased paths.
     /// `annotate` marks a write an operator cannot see being typed (an Agent's),
     /// so the session publishes it as a `[TX]` line.
+    /// `osc_highlight` asks the VT actor to bracket this write with OSC 3008 / OSC 133
+    /// command boundaries so no `# [agent]` suffix is needed.
     Write {
         text: String,
         lease: Option<WriteCtx>,
         annotate: bool,
+        osc_highlight: bool,
     },
     /// A complete multiline heartbeat probe with its source script for the demo.
     WriteHeartbeatBatch {
@@ -103,6 +106,8 @@ pub enum SessionCommand {
     Resize { cols: usize, rows: usize },
     /// Reset local terminal emulation.
     ResetTerminal,
+    /// Clear tracked OSC 3008 / OSC 133 semantic context (e.g. after a hardware reset).
+    ClearContext,
     ReadTerminalHistory {
         skip: usize,
         reply: tokio::sync::oneshot::Sender<crate::term::TerminalHistoryPage>,
@@ -122,11 +127,13 @@ impl std::fmt::Debug for SessionCommand {
                 text,
                 lease,
                 annotate,
+                osc_highlight,
             } => f
                 .debug_struct("Write")
                 .field("text_len", &text.len())
                 .field("lease", lease)
                 .field("annotate", annotate)
+                .field("osc_highlight", osc_highlight)
                 .finish(),
             Self::WriteHeartbeatBatch { text, lease, .. } => f
                 .debug_struct("WriteHeartbeatBatch")
@@ -154,6 +161,7 @@ impl std::fmt::Debug for SessionCommand {
                 .field("rows", rows)
                 .finish(),
             Self::ResetTerminal => f.write_str("ResetTerminal"),
+            Self::ClearContext => f.write_str("ClearContext"),
             Self::ReadTerminalHistory { skip, .. } => f
                 .debug_struct("ReadTerminalHistory")
                 .field("skip", skip)
@@ -600,6 +608,21 @@ impl SessionCtx {
         self
     }
 
+    /// Whether passive VT100 terminal query replies (e.g., CPR for `resize`) may transmit
+    /// on the UART. Blocked while RX garble is active/paused or while the DUT is write-locked
+    /// (`Protected`).
+    #[must_use]
+    pub(crate) fn allow_vt_reply(&self) -> bool {
+        let garble = self.garble_stats();
+        if garble.level != duthub_core::ipc::GarbleLevel::Clean || garble.log_guard_paused {
+            return false;
+        }
+        !self
+            .lease_authority
+            .as_ref()
+            .is_some_and(|authority| authority.is_write_locked(&self.dut_id))
+    }
+
     /// Recheck any command lease immediately before the serial write.
     /// On failure, return false and record an error annotation and denial.
     pub fn admit_actor_write(&self, lease: &Option<WriteCtx>) -> bool {
@@ -726,15 +749,9 @@ impl SessionCtx {
         }
         let vt_bytes = decision.emit_bytes.filter(|b| !b.is_empty());
         if let Some(clean) = &vt_bytes {
-            let text = String::from_utf8_lossy(clean).to_string();
-            self.bus.publish(
-                &self.session_id,
-                &self.dut_id,
-                crate::bus::chunk(text.clone(), ChunkStyle::Normal),
-            );
             self.enqueue_log(LogMsg::Raw {
                 bytes: clean.clone(),
-                text,
+                text: String::from_utf8_lossy(clean).to_string(),
             });
         }
         RawEmitOutcome {
@@ -743,9 +760,22 @@ impl SessionCtx {
         }
     }
 
-    /// Filter raw RX bytes through [`crate::garbled::RxGarbleGuard`] before
-    /// logging to disk, publishing to `EventBus`, or feeding the VT100 emulator.
-    pub fn emit_raw(&self, bytes: &[u8]) -> RawEmitOutcome {
+    /// Publish a previously filtered raw RX chunk to `EventBus`.
+    ///
+    /// Splitting `filter_raw` from `publish_raw_chunk` lets real serial sessions feed
+    /// ESC-bearing chunks through the VT emulator before waking MCP prompt waiters.
+    pub(crate) fn publish_raw_chunk(&self, clean: &[u8]) {
+        let text = String::from_utf8_lossy(clean).to_string();
+        self.bus.publish(
+            &self.session_id,
+            &self.dut_id,
+            crate::bus::chunk(text, ChunkStyle::Normal),
+        );
+    }
+
+    /// Filter raw RX bytes through [`crate::garbled::RxGarbleGuard`] and persist
+    /// to disk without yet publishing `SerialChunk` to `EventBus`.
+    pub(crate) fn filter_raw(&self, bytes: &[u8]) -> RawEmitOutcome {
         let garble_on = self.garble_on();
         let now = std::time::Instant::now();
         let decision = self.with_garble_guard(|guard| {
@@ -755,8 +785,19 @@ impl SessionCtx {
         self.apply_guard_decision(decision)
     }
 
-    /// Resolve staged glitches or quiet clean prompts after a silence interval.
-    pub fn poll_garble_quiet(&self) -> RawEmitOutcome {
+    /// Filter raw RX bytes through [`crate::garbled::RxGarbleGuard`] before
+    /// logging to disk, publishing to `EventBus`, or feeding the VT100 emulator.
+    pub fn emit_raw(&self, bytes: &[u8]) -> RawEmitOutcome {
+        let outcome = self.filter_raw(bytes);
+        if let Some(clean) = &outcome.vt_bytes {
+            self.publish_raw_chunk(clean);
+        }
+        outcome
+    }
+
+    /// Resolve staged glitches or quiet clean prompts after a silence interval without
+    /// publishing the recovered chunk to `EventBus`.
+    pub(crate) fn filter_garble_quiet(&self) -> RawEmitOutcome {
         let garble_on = self.garble_on();
         let now = std::time::Instant::now();
         let decision = self.with_garble_guard(|guard| {
@@ -764,6 +805,15 @@ impl SessionCtx {
             guard.poll_quiet_recovery(now)
         });
         self.apply_guard_decision(decision)
+    }
+
+    /// Resolve staged glitches or quiet clean prompts after a silence interval.
+    pub fn poll_garble_quiet(&self) -> RawEmitOutcome {
+        let outcome = self.filter_garble_quiet();
+        if let Some(clean) = &outcome.vt_bytes {
+            self.publish_raw_chunk(clean);
+        }
+        outcome
     }
 
     /// Track keyboard activity without echoing the keys locally.
@@ -1013,6 +1063,7 @@ pub async fn run_demo_session(
             }
             SessionCommand::Resize { .. }
             | SessionCommand::ResetTerminal
+            | SessionCommand::ClearContext
             | SessionCommand::ReadTerminalHistory { .. } => {
                 // Demo has no terminal grid; ignore.
             }
@@ -1102,6 +1153,7 @@ mod tests {
             text: "uname -a\n".into(),
             lease: None,
             annotate: false,
+            osc_highlight: false,
         })
         .await
         .unwrap();
@@ -1144,6 +1196,7 @@ mod tests {
             text: "echo-a".into(),
             lease: None,
             annotate: false,
+            osc_highlight: false,
         })
         .await
         .unwrap();
@@ -1154,6 +1207,7 @@ mod tests {
             text: "echo-b".into(),
             lease: None,
             annotate: false,
+            osc_highlight: false,
         })
         .await
         .unwrap();
@@ -1203,6 +1257,7 @@ mod tests {
             text: "stale-cmd".into(),
             lease: stale,
             annotate: false,
+            osc_highlight: false,
         })
         .await
         .unwrap();
@@ -2082,5 +2137,73 @@ mod tests {
         assert!(text.contains("[garble-guard] resumed disk logging"));
         assert!(text.contains("Linux version 6.1.118"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ut_session_ctx_blocks_vt_reply_when_garbled_or_write_locked() {
+        let bus = Arc::new(EventBus::new(16));
+        let leases = Arc::new(duthub_core::lease::ControlLeaseManager::new(None));
+        let switch = Arc::new(Mutex::new(HashMap::new()));
+        let ctx = SessionCtx::new("dut-vt", "sess-vt", bus)
+            .with_garble(switch)
+            .with_lease_authority(Some(leases.clone()));
+
+        assert!(ctx.allow_vt_reply(), "free clean session allows VT replies");
+
+        let _grant = leases
+            .acquire(
+                "dut-vt",
+                &duthub_core::lease::LeaseHolder::Agent {
+                    agent_name: "a".into(),
+                    credential_id: "c".into(),
+                },
+                None,
+            )
+            .expect("acquire lease");
+        assert!(ctx.allow_vt_reply(), "held session allows VT replies");
+
+        leases
+            .set_manual_control(true)
+            .expect("enable manual takeover");
+        assert!(
+            ctx.allow_vt_reply(),
+            "manual takeover allows human resize VT replies"
+        );
+        leases
+            .set_manual_control(false)
+            .expect("disable manual takeover");
+
+        let _grant = leases
+            .acquire(
+                "dut-vt",
+                &duthub_core::lease::LeaseHolder::Agent {
+                    agent_name: "a".into(),
+                    credential_id: "c".into(),
+                },
+                None,
+            )
+            .expect("re-acquire lease after manual takeover");
+        leases
+            .enter_protected("dut-vt", "flash")
+            .expect("enter protected");
+        assert!(
+            !ctx.allow_vt_reply(),
+            "protected flash phase must block VT replies"
+        );
+        leases.exit_protected("dut-vt").expect("exit protected");
+        assert!(ctx.allow_vt_reply(), "recovered session allows VT replies");
+
+        let noise: Vec<u8> = [0x00u8, 0xfe, 0x80, 0xfc, 0xff]
+            .iter()
+            .copied()
+            .cycle()
+            .take(4096)
+            .collect();
+        let _ = ctx.emit_raw(&noise);
+        let _ = ctx.emit_raw(&noise);
+        assert!(
+            !ctx.allow_vt_reply(),
+            "garbled paused RX must block VT replies"
+        );
     }
 }

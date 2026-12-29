@@ -13,6 +13,7 @@ pub mod garbled;
 pub mod heartbeat;
 pub mod highlight;
 pub mod logs;
+pub(crate) mod osc_context;
 #[cfg(feature = "real-hardware")]
 pub mod real;
 pub mod relay_watch;
@@ -37,6 +38,7 @@ use duthub_core::{DeviceError, DeviceResult, SerialPortInfo, SerialPortStatus};
 
 use crate::bus::EventBus;
 use crate::logs::SessionLogWriter;
+pub use crate::osc_context::SemanticProtocol;
 use crate::session::Registry;
 pub use crate::session::{LineEnding, SessionCommand, SessionKind};
 
@@ -271,6 +273,54 @@ impl DeviceService {
     pub fn garble_stats(&self, dut_id: &str) -> Option<duthub_core::ipc::GarbledStats> {
         self.serial_screen_snapshot(dut_id)
             .map(|snap| snap.garbled.clone())
+    }
+
+    /// Return the latest passive OSC 3008 terminal context stamped onto an open session snapshot.
+    #[must_use]
+    pub fn terminal_context(
+        &self,
+        dut_id: &str,
+    ) -> Option<duthub_core::ipc::TerminalContextSnapshot> {
+        self.serial_screen_snapshot(dut_id)
+            .and_then(|snap| snap.terminal_context.as_deref().cloned())
+    }
+
+    /// Active semantic shell protocol (`Osc3008` | `Osc133`) on the live console, if healthy.
+    #[must_use]
+    pub fn semantic_shell_protocol(
+        &self,
+        dut_id: &str,
+    ) -> Option<crate::osc_context::SemanticProtocol> {
+        let registry = duthub_core::util::lock_unpoisoned(&self.registry);
+        let raw = registry
+            .get(dut_id)?
+            .semantic_shell_protocol
+            .load(Ordering::Acquire);
+        crate::osc_context::SemanticProtocol::from_u8(raw)
+    }
+
+    /// Clear tracked OSC 3008 / OSC 133 semantic context (e.g. after a hardware reset).
+    ///
+    /// Advances the per-session monotonic clear epoch before best-effort command dispatch
+    /// so stale context cannot be resurrected even when the session command queue is full.
+    pub fn clear_terminal_context(&self, dut_id: &str) {
+        let cmd_tx = {
+            let registry = duthub_core::util::lock_unpoisoned(&self.registry);
+            registry.get(dut_id).map(|h| {
+                h.clear_context_epoch.fetch_add(1, Ordering::AcqRel);
+                h.semantic_shell_protocol.store(0, Ordering::Release);
+                h.cmd_tx.clone()
+            })
+        };
+        if let Some(tx) = cmd_tx
+            && let Err(err) = tx.try_send(session::SessionCommand::ClearContext)
+        {
+            tracing::debug!(
+                dut_id = %dut_id,
+                %err,
+                "Deferred ClearContext notification; clear_context_epoch will apply it"
+            );
+        }
     }
 
     /// Update the temporary baud-override metadata badge stamped onto snapshots
@@ -837,17 +887,31 @@ impl DeviceService {
     /// An Agent's line is annotated in the session as a `[TX]` line; a person's
     /// keystrokes stay unannotated because the device echoes them.
     #[tracing::instrument(name = "serial.write", skip(self, text), fields(dut_id, len = text.len(), ok))]
+    pub fn write_line(&self, dut_id: &str, writer: WriteIdentity, text: &str) -> DeviceResult<()> {
+        self.write_line_with_osc_highlight(dut_id, writer, text, false)
+    }
+
+    /// Queue a line write and optionally bracket it with semantic OSC 3008 / OSC 133
+    /// command boundaries in the terminal emulator.
+    #[tracing::instrument(name = "serial.write", skip(self, text), fields(dut_id, len = text.len(), osc_highlight, ok))]
     #[expect(
         clippy::needless_pass_by_value,
         reason = "Keep the existing public write API"
     )]
-    pub fn write_line(&self, dut_id: &str, writer: WriteIdentity, text: &str) -> DeviceResult<()> {
+    pub fn write_line_with_osc_highlight(
+        &self,
+        dut_id: &str,
+        writer: WriteIdentity,
+        text: &str,
+        osc_highlight: bool,
+    ) -> DeviceResult<()> {
         // Collapse CRLF first so the standalone LF pass cannot leave duplicated CRs.
         let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
         self.enqueue_line(dut_id, &writer, |lease, annotate| SessionCommand::Write {
             text: normalized,
             lease,
             annotate,
+            osc_highlight,
         })
     }
 
@@ -1283,6 +1347,8 @@ mod tests {
                 join: None,
                 opened_flag: Arc::new(AtomicBool::new(true)),
                 active_baud: Arc::new(std::sync::atomic::AtomicU32::new(115_200)),
+                semantic_shell_protocol: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                clear_context_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 reconnect_notify: Arc::new(tokio::sync::Notify::new()),
             },
         );

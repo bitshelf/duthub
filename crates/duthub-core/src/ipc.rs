@@ -50,6 +50,11 @@ pub struct ScreenRow {
     /// Whether this physical row soft-wraps into the following row.
     #[serde(default, skip_serializing_if = "is_false")]
     pub wrapped: bool,
+    /// Optional character range `[start, end)` on this row attributed to an Agent command
+    /// via OSC 3008 / OSC 133 semantic command boundaries (`None` on legacy targets and
+    /// non-Agent rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_span: Option<(u32, u32)>,
 }
 
 /// Garbled-byte detection level (baud-rate mismatch heuristic over the raw
@@ -108,6 +113,66 @@ pub struct BaudOverrideInfo {
     pub reason: Option<String>,
 }
 
+/// One frame in the passive UAPI.15 OSC 3008 hierarchical terminal context stack.
+///
+/// Raw `cmdline` values are intentionally excluded so sensitive arguments are not
+/// surfaced into the UI or MCP status payloads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalContextFrame {
+    pub id: String,
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comm: Option<String>,
+}
+
+/// Effective passive UAPI.15 OSC 3008 terminal context snapshot.
+///
+/// Remains `None` on targets that do not emit OSC 3008 (such as Debian 11/12,
+/// Android, BusyBox/Buildroot, U-Boot, and RTOS consoles).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalContextSnapshot {
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exit: Option<String>,
+    pub depth: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stack: Vec<TerminalContextFrame>,
+}
+
 /// Terminal screen snapshot pushed from the terminal emulator to the UI.
 /// Cursor coordinates are row index and character offset (`None` = hidden).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -131,6 +196,9 @@ pub struct ScreenSnapshot {
     /// Active temporary MCP Agent baud override metadata, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baud_override: Option<BaudOverrideInfo>,
+    /// Passive UAPI.15 OSC 3008 terminal context stack when emitted by the target OS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_context: Option<Box<TerminalContextSnapshot>>,
 }
 
 /// Event payload streamed to the UI.
@@ -220,6 +288,7 @@ mod tests {
                 fg: None,
                 bg: Some(0x00_ff_00),
                 wrapped: false,
+                agent_span: None,
             }],
             cursor_row: Some(0),
             cursor_char: Some(3),
@@ -234,13 +303,16 @@ mod tests {
                 suppressed_log_bytes: 0,
             },
             baud_override: None,
+            terminal_context: None,
         };
         let json = serde_json::to_string(&screen).unwrap();
         let value = serde_json::to_value(&screen).unwrap();
         assert!(value["rows"][0].get("wrapped").is_none());
+        assert!(value["rows"][0].get("agentSpan").is_none());
         assert!(value["garbled"].get("logGuardPaused").is_none());
         assert!(value["garbled"].get("suppressedLogBytes").is_none());
         assert!(value.get("baudOverride").is_none());
+        assert!(value.get("terminalContext").is_none());
         let back: ScreenSnapshot = serde_json::from_str(&json).unwrap();
         assert_eq!(screen, back);
         assert_eq!(value["garbled"]["controlPermille"], serde_json::json!(42));
@@ -285,9 +357,11 @@ mod tests {
             fg: None,
             bg: None,
             wrapped: true,
+            agent_span: Some((17, 42)),
         };
         let wrapped_json = serde_json::to_value(&wrapped_row).unwrap();
         assert_eq!(wrapped_json["wrapped"], serde_json::json!(true));
+        assert_eq!(wrapped_json["agentSpan"], serde_json::json!([17, 42]));
         let wrapped_back: ScreenRow = serde_json::from_value(wrapped_json).unwrap();
         assert_eq!(wrapped_back, wrapped_row);
 
@@ -295,6 +369,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({"text": "old", "fg": null, "bg": null}))
                 .unwrap();
         assert!(!legacy_row.wrapped);
+        assert_eq!(legacy_row.agent_span, None);
 
         let legacy = serde_json::json!({
             "rows": [],
@@ -305,6 +380,54 @@ mod tests {
         assert_eq!(parsed.garbled, GarbledStats::default());
         assert_eq!(parsed.garbled.level, GarbleLevel::Clean);
         assert_eq!(parsed.cursor_style, None);
+        assert_eq!(parsed.terminal_context, None);
+
+        let with_ctx = ScreenSnapshot {
+            terminal_context: Some(Box::new(TerminalContextSnapshot {
+                kind: Some("shell".into()),
+                user: Some("root".into()),
+                hostname: Some("rk3588".into()),
+                cwd: Some("/var/log".into()),
+                boot_id: Some("9c120000-0000-0000-0000-000000000001".into()),
+                machine_id: None,
+                container: None,
+                vm: None,
+                comm: Some("bash".into()),
+                last_exit: Some("success".into()),
+                depth: 1,
+                stack: vec![TerminalContextFrame {
+                    id: "ctx-1".into(),
+                    kind: Some("shell".into()),
+                    user: Some("root".into()),
+                    hostname: Some("rk3588".into()),
+                    cwd: Some("/var/log".into()),
+                    boot_id: Some("9c120000-0000-0000-0000-000000000001".into()),
+                    machine_id: None,
+                    container: None,
+                    vm: None,
+                    comm: Some("bash".into()),
+                }],
+            })),
+            ..ScreenSnapshot::default()
+        };
+        let ctx_val = serde_json::to_value(&with_ctx).unwrap();
+        assert_eq!(
+            ctx_val["terminalContext"]["type"],
+            serde_json::json!("shell")
+        );
+        assert_eq!(
+            ctx_val["terminalContext"]["bootId"],
+            serde_json::json!("9c120000-0000-0000-0000-000000000001")
+        );
+        assert_eq!(
+            ctx_val["terminalContext"]["lastExit"],
+            serde_json::json!("success")
+        );
+        assert!(ctx_val["terminalContext"].get("container").is_none());
+        assert_eq!(
+            serde_json::from_value::<ScreenSnapshot>(ctx_val).unwrap(),
+            with_ctx
+        );
     }
 
     #[test]

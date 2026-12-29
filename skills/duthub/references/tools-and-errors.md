@@ -23,15 +23,18 @@ Returns `{ domainId, files: [{ id, filename, domainId, domainName, bytes, mtimeU
 | `includeShared` | `boolean` | Include inherited shared domain images when listing all files or `category="image"` (default `true`). |
 | `offset` / `limit` | `number` | Pagination (`limit`: `1..=200`, default `80`). |
 
+### `dut_status` Optional Serial Context (`serial.terminalContext`)
+On modern systemd (`>= 257`) targets that emit UAPI.15 OSC 3008 sequences, `dut_status.serial.terminalContext` exposes `{ type?, user?, hostname?, cwd?, bootId?, machineId?, container?, vm?, comm?, lastExit?, depth, stack }` (raw `cmdline` is always omitted). On Debian 11/12 (`systemd <= 252`), Android, BusyBox/Buildroot, U-Boot, and RTOS consoles, the field is omitted. `dut_status.serial.agentHighlightMode` reports the active highlight tier (`"osc3008"` | `"osc133"` | `"marker"` | `"disabled"`).
+
 ### `serial_read` (Read-Only, Plan-Allowed; ANSI Color/Highlight Codes Stripped)
 | Field | Type | Notes |
 |---|---|---|
 | `dutId` | `string` (required) | Target DUT ID. |
-| `mode` | `"stream" \| "screen"` | Default `"stream"` (plain ANSI-free incremental chunks). `"screen"` returns the rendered VT100 terminal screen (and `resourceUri`) with progress-bar overwrites resolved. |
+| `mode` | `"stream" \| "screen"` | Default `"stream"` (plain ANSI-free incremental chunks; cross-chunk CSI/OSC 3008 sequences stripped cleanly). `"screen"` returns the rendered VT100 terminal screen (and `resourceUri`) with progress-bar overwrites resolved. |
 | `sinceSeq` | `number` | Cursor from previous `last_seq` / `lastSeq`. Preserves zero-gap continuity when combined with `waitFor` / `waitRegex`. |
 | `limit` | `number` | Max chunks returned (`1..=400`, default `80`). |
 | `tail` | `number` | Return newest `1..=400` chunks (or last `tail` lines in `mode="screen"`). Ignores `sinceSeq`. |
-| `waitFor` | `string` | Read-only wait until live output (raw or ANSI-stripped) contains this substring. |
+| `waitFor` | `string` | Read-only wait until live output (OSC-stripped or fully ANSI-stripped) contains this substring. |
 | `waitRegex` | `string` | Read-only wait until bounded regex matches (≤256 chars, size-limited against ReDoS). |
 | `timeoutMs` | `number` | Wait budget when `waitFor` or `waitRegex` is set (`100..=30000`, default `5000`). |
 
@@ -70,7 +73,7 @@ Returns `{ count, ports: [{ portName, kind, status, description?, manufacturer?,
 | `timeoutMs` | `number` | Overall wait budget (`200..=30000` ms, default `5000`). |
 | `markLabel` | `string` | Writes `[mark] <label>` log boundary (can be called alone with `read` permission). |
 | `requestId` | `string` | Idempotency key (`1..=128` printable ASCII chars). |
-| `commandTag` | `boolean` | Turn the per-DUT Agent command marker (default on, `# [agent]` shell comment appended by duthub for highlighting; skipped for `raw`, `keys`, `wake`, multi-line/heredoc, and interactive sub-prompt replies) off or on; persists per DUT. Can be sent alone or with a command. In prompt-aware mode, the echoed marker is stripped from `output`. |
+| `commandTag` | `boolean` | Turn per-DUT Agent command highlighting (default on) off or on; persists per DUT. On shells emitting OSC 3008 (systemd `>= 257`) or OSC 133 semantic prompt boundaries, duthub tracks commands natively without appending any suffix (including heredocs and multi-line commands); on legacy targets (Debian 11/12, Android, BusyBox/Buildroot, U-Boot, RTOS) or nested non-semantic shells, it falls back to appending `# [agent]` for single-line and safe multi-line commands (skipped for heredocs, `raw`, `keys`, `wake`, and interactive sub-prompt replies). On non-POSIX consoles (such as U-Boot/RTOS) receiving multi-line commands, pass `commandTag: false` to suppress `# [agent]` suffixes. Can be sent alone or with a command. In prompt-aware mode, any echoed marker is stripped from `output`. |
 | `leaseId` / `sessionName` / `waitMs` / `notifyOnBlocked` | lease controls | Reuse an acquired lease or wait in FIFO queue (`waitMs` default `5000`, max `60000`). |
 
 Response diagnostics: `rebootTriggered` (`"soft" | "reset" | "powerCycle" | "download"`), `matchedBy` (`"prompt" | "subPrompt" | "expect" | "expectRegex" | "settled" | "immediate" | "timeout"`), `bytesObserved` (device bytes only), `stalled`, `keysSent` (when `keys` used), `keysRepeated` (when keys were repeated), `screenTail` (last 30 rendered lines whenever `matchedBy == "timeout"` or `stalled == true`), `commandTag` (when toggled), plus `output` and `lastSeq`.

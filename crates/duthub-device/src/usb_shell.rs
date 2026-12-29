@@ -128,6 +128,7 @@ impl UsbShellSession {
         let dirty_out = Arc::clone(&dirty_screen);
         let current_out = Arc::clone(&current_screen);
         let read_resize = Arc::clone(&resize);
+        let reply_tx = tx.clone();
         let initial_rows = usize::from(size.rows);
         let initial_cols = usize::from(size.cols);
         let _ = std::thread::Builder::new()
@@ -138,6 +139,7 @@ impl UsbShellSession {
                     SCROLLBACK_HISTORY,
                 );
                 let mut applied = size;
+                let mut reply_budget = crate::term::VtReplyBudget::new();
                 let mut buf = [0u8; 4096];
                 while !read_stop.load(Ordering::Relaxed) {
                     let desired = *lock_unpoisoned(&read_resize);
@@ -154,6 +156,23 @@ impl UsbShellSession {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             term.feed(&buf[..n]);
+                            for reply in term.take_pty_writes() {
+                                if !reply_budget.allow(Instant::now()) {
+                                    continue;
+                                }
+                                match reply_tx.try_send(reply) {
+                                    Ok(()) => {}
+                                    Err(mpsc::TrySendError::Full(_)) => {
+                                        tracing::debug!(
+                                            "USB shell PTY write queue full; dropped VT100 query reply"
+                                        );
+                                    }
+                                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                                        read_stop.store(true, Ordering::Relaxed);
+                                        return;
+                                    }
+                                }
+                            }
                             term.flush_expired_sync(Instant::now());
                             if !term.is_sync_active() {
                                 let snap = term.snapshot();

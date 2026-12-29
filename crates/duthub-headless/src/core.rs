@@ -4010,6 +4010,11 @@ mod tests {
             state.agent_command_marker("board-tag").as_deref(),
             Some("# [agent]")
         );
+        assert_eq!(
+            state.agent_highlight_mode("board-tag"),
+            duthub_mcp::state::AgentHighlightMode::Marker("# [agent]".into())
+        );
+        assert_eq!(state.serial_terminal_context("board-tag"), None);
 
         core.config()
             .update_settings_internal(|settings| {
@@ -4020,6 +4025,72 @@ mod tests {
         assert_eq!(
             state.agent_command_marker("board-tag").as_deref(),
             Some("# [ci]")
+        );
+        assert_eq!(
+            state.agent_highlight_mode("board-tag"),
+            duthub_mcp::state::AgentHighlightMode::Marker("# [ci]".into())
+        );
+
+        // Open a demo session so `serial_read` `is_tx` derivation and `serial_write_highlighted`
+        // run against live EventBus envelopes.
+        core.device
+            .open_session(
+                "board-tag",
+                "DEMO",
+                115_200,
+                duthub_device::SessionKind::Demo,
+            )
+            .expect("open demo session");
+        assert!(
+            state
+                .serial_write_highlighted(
+                    "board-tag",
+                    "echo runtime_check",
+                    duthub_core::lease::WriteIdentity::system(),
+                    false,
+                )
+                .is_ok()
+        );
+        let mut saw_tx = false;
+        let mut page = None;
+        for _ in 0..20 {
+            if let Some(p) = state.serial_read("board-tag", 0, 200) {
+                saw_tx = p
+                    .lines
+                    .iter()
+                    .any(|l| l.is_tx && l.text.starts_with("[TX] "));
+                page = Some(p);
+                if saw_tx {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let page = page.expect("serial_read open session");
+        assert!(
+            saw_tx,
+            "expected daemon TX annotation with is_tx == true: {:?}",
+            page.lines
+        );
+        assert!(
+            page.lines
+                .iter()
+                .filter(|l| !l.text.starts_with("[TX] "))
+                .all(|l| !l.is_tx)
+        );
+        // Unknown or failed adb_exec op must not wipe session state.
+        assert!(
+            state
+                .adb_exec(
+                    "board-tag",
+                    "unsupported",
+                    None,
+                    None,
+                    None,
+                    500,
+                    duthub_core::lease::WriteIdentity::system(),
+                )
+                .is_err()
         );
 
         let initial_duts_rev = core.config().revisions().duts;

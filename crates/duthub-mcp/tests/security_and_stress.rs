@@ -833,6 +833,7 @@ async fn mcp_file_fence_blocks_traversal_junctions_and_outside_writes() {
     assert!(resource_uris.contains(&"skill://duthub/SKILL.md"));
     assert!(resource_uris.contains(&"skill://duthub/references/tools-and-errors.md"));
     assert!(resource_uris.contains(&"skill://duthub/references/recipes.md"));
+    assert!(resource_uris.contains(&"skill://duthub/references/hooks.md"));
 
     let templates = client.list_all_resource_templates().await.unwrap();
     let template_uris: Vec<&str> = templates.iter().map(|t| t.uri_template.as_str()).collect();

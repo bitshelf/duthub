@@ -386,6 +386,50 @@ pub struct BaudOverrideRequest {
     pub bound_lease: Option<(String, u64)>,
 }
 
+/// Semantic shell integration protocol used for native VT command highlighting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemanticHighlightProtocol {
+    /// UAPI.15 OSC 3008 hierarchical terminal context signals.
+    Osc3008,
+    /// `FinalTerm` / Ghostty / VS Code OSC 133 semantic prompt boundaries.
+    Osc133,
+}
+
+impl SemanticHighlightProtocol {
+    /// Stable lowercase label exposed in `dut_status.serial.agentHighlightMode`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Osc3008 => "osc3008",
+            Self::Osc133 => "osc133",
+        }
+    }
+}
+
+/// Active strategy for highlighting Agent commands on a DUT's serial terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentHighlightMode {
+    /// Per-DUT Agent command highlighting is disabled.
+    Disabled,
+    /// Live shell emits OSC 3008 or OSC 133 semantic command boundaries; send clean
+    /// commands without a `# [agent]` suffix and track exact VT spans natively.
+    SemanticOsc(SemanticHighlightProtocol),
+    /// Fallback for legacy shells/bootloaders: append the configured shell comment marker.
+    Marker(String),
+}
+
+impl AgentHighlightMode {
+    /// Stable lowercase label exposed in `dut_status.serial.agentHighlightMode`.
+    #[must_use]
+    pub const fn as_label(&self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::SemanticOsc(proto) => proto.as_str(),
+            Self::Marker(_) => "marker",
+        }
+    }
+}
+
 /// The host bridges tool calls to device services or a persisted snapshot.
 pub trait McpState: Send + Sync + 'static {
     fn media_streams(&self, _dut_id: &str) -> std::collections::BTreeMap<String, String> {
@@ -545,6 +589,25 @@ pub trait McpState: Send + Sync + 'static {
         None
     }
 
+    /// Return the active Agent command highlight strategy for `dut_id`.
+    /// Defaults to legacy marker tagging based on [`Self::agent_command_marker`].
+    fn agent_highlight_mode(&self, dut_id: &str) -> AgentHighlightMode {
+        self.agent_command_marker(dut_id)
+            .map_or(AgentHighlightMode::Disabled, AgentHighlightMode::Marker)
+    }
+
+    /// Write one line to the session and optionally bracket it with semantic
+    /// OSC 3008 / OSC 133 command boundaries in the terminal emulator.
+    fn serial_write_highlighted(
+        &self,
+        dut_id: &str,
+        text: &str,
+        writer: duthub_core::lease::WriteIdentity,
+        _osc_highlight: bool,
+    ) -> Result<(), String> {
+        self.serial_write(dut_id, text, writer)
+    }
+
     /// Persist the per-DUT Agent command tagging switch (`highlightAgentCommands`).
     fn set_highlight_agent_commands(&self, _dut_id: &str, _enabled: bool) -> Result<bool, String> {
         Err("commandTag toggle is unavailable on this state source".into())
@@ -580,6 +643,14 @@ pub trait McpState: Send + Sync + 'static {
 
     /// Active temporary MCP Agent baud override metadata, if any.
     fn serial_baud_override(&self, _dut_id: &str) -> Option<duthub_core::ipc::BaudOverrideInfo> {
+        None
+    }
+
+    /// Passive UAPI.15 OSC 3008 terminal context snapshot, if emitted by the target OS.
+    fn serial_terminal_context(
+        &self,
+        _dut_id: &str,
+    ) -> Option<duthub_core::ipc::TerminalContextSnapshot> {
         None
     }
 

@@ -62,95 +62,212 @@ pub fn encode_logical_keys(keys: &[String]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Strip ANSI escape sequences (colors, highlights, cursor motion, OSC titles)
+/// Maximum buffered bytes inside an OSC sequence before aborting it.
+const MAX_OSC_BYTES: usize = 8 * 1024;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum StripState {
+    #[default]
+    Plain,
+    Esc,
+    Csi,
+    Osc {
+        len: usize,
+        prev_esc: bool,
+        prev_c2: bool,
+        overflow: bool,
+    },
+}
+
+/// Stateful cross-chunk ANSI/CSI/OSC stripper (handles split OSC 3008 sequences,
+/// `BEL`, 7-bit `ST` `ESC \`, 8-bit UTF-8 C1 `ST` `U+009C`, and `CAN`/`SUB` aborts).
+#[derive(Debug, Clone)]
+pub struct AnsiStreamStripper {
+    state: StripState,
+    strip_csi: bool,
+}
+
+impl Default for AnsiStreamStripper {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AnsiStreamStripper {
+    /// Construct a new stream stripper in the `Plain` state that strips both CSI and OSC.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: StripState::Plain,
+            strip_csi: true,
+        }
+    }
+
+    /// Construct a cross-chunk stream stripper that removes only OSC sequences while
+    /// preserving CSI SGR codes (for OSC-safe raw wait/expect matching).
+    #[must_use]
+    pub fn new_osc_only() -> Self {
+        Self {
+            state: StripState::Plain,
+            strip_csi: false,
+        }
+    }
+
+    /// Strip configured ANSI escape sequences from `input`, carrying unfinished state
+    /// across chunk boundaries without ever splitting UTF-8 code points.
+    #[must_use]
+    pub fn push(&mut self, input: &str) -> String {
+        if matches!(self.state, StripState::Plain) && !input.as_bytes().contains(&0x1b) {
+            return input.to_owned();
+        }
+        let mut cleaned = String::with_capacity(input.len());
+        self.process(input, Some(&mut cleaned));
+        cleaned
+    }
+
+    /// Advance the cross-chunk stripper state across `input` without allocating output.
+    ///
+    /// Used to prime the stripper from preceding chunks or page prefixes before stripping
+    /// a visible tail/page window.
+    pub fn feed_discard(&mut self, input: &str) {
+        if matches!(self.state, StripState::Plain) && !input.as_bytes().contains(&0x1b) {
+            return;
+        }
+        self.process(input, None);
+    }
+
+    fn process(&mut self, input: &str, mut out: Option<&mut String>) {
+        let strip_csi = self.strip_csi;
+        let bytes = input.as_bytes();
+        let mut plain_start: Option<usize> = None;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match self.state {
+                StripState::Plain => {
+                    if b == 0x1b {
+                        if let (Some(start), Some(buf)) = (plain_start.take(), out.as_deref_mut()) {
+                            buf.push_str(&input[start..i]);
+                        }
+                        self.state = StripState::Esc;
+                    } else if plain_start.is_none() && out.is_some() {
+                        plain_start = Some(i);
+                    }
+                    i += 1;
+                }
+                StripState::Esc => {
+                    match b {
+                        b'[' if strip_csi => {
+                            self.state = StripState::Csi;
+                            i += 1;
+                        }
+                        b']' => {
+                            self.state = StripState::Osc {
+                                len: 0,
+                                prev_esc: false,
+                                prev_c2: false,
+                                overflow: false,
+                            };
+                            i += 1;
+                        }
+                        0x1b => {
+                            if !strip_csi && let Some(buf) = out.as_deref_mut() {
+                                buf.push('\x1b');
+                            }
+                            self.state = StripState::Esc;
+                            i += 1;
+                        }
+                        b if (0x20..=0x7e).contains(&b) => {
+                            if !strip_csi && let Some(buf) = out.as_deref_mut() {
+                                buf.push('\x1b');
+                                buf.push(char::from(b));
+                            }
+                            self.state = StripState::Plain;
+                            i += 1;
+                        }
+                        _ => {
+                            // Lone ESC before a control byte or multi-byte UTF-8 lead byte:
+                            // drop only ESC and keep the current byte as plain text.
+                            self.state = StripState::Plain;
+                        }
+                    }
+                }
+                StripState::Csi => {
+                    if (0x40..=0x7e).contains(&b) {
+                        self.state = StripState::Plain;
+                        i += 1;
+                    } else if (0x20..=0x3f).contains(&b) {
+                        i += 1;
+                    } else {
+                        // Abort before non-ASCII or control bytes so UTF-8 text is never split.
+                        self.state = StripState::Plain;
+                    }
+                }
+                StripState::Osc {
+                    len,
+                    prev_esc,
+                    prev_c2,
+                    overflow,
+                } => {
+                    if b == 0x07
+                        || (prev_esc && b == b'\\')
+                        || (prev_c2 && b == 0x9c)
+                        || matches!(b, 0x18 | 0x1a)
+                    {
+                        i += 1;
+                        while i < bytes.len() && !input.is_char_boundary(i) {
+                            i += 1;
+                        }
+                        self.state = StripState::Plain;
+                    } else if matches!(b, b'\r' | b'\n') {
+                        // Preserve newline so line structure remains intact.
+                        self.state = StripState::Plain;
+                    } else {
+                        let next_overflow = overflow || len >= MAX_OSC_BYTES;
+                        let next_len = if next_overflow { len } else { len + 1 };
+                        self.state = StripState::Osc {
+                            len: next_len,
+                            prev_esc: b == 0x1b,
+                            prev_c2: b == 0xc2,
+                            overflow: next_overflow,
+                        };
+                        i += 1;
+                    }
+                }
+            }
+        }
+        if let (Some(start), Some(buf)) = (plain_start, out) {
+            buf.push_str(&input[start..]);
+        }
+    }
+}
+
+/// Strip ANSI escape sequences (colors, highlights, cursor motion, OSC titles/contexts)
 /// while preserving raw chunk whitespace, newlines, and arbitrary UTF-8 boundaries.
 #[must_use]
 pub fn strip_ansi_codes(input: &str) -> String {
     if !input.as_bytes().contains(&0x1b) {
         return input.to_owned();
     }
-    let bytes = input.as_bytes();
-    let mut cleaned = String::with_capacity(input.len());
-    let mut i = 0;
-    let mut plain_start = 0;
-    while i < bytes.len() {
-        if bytes[i] != 0x1b {
-            i += 1;
-            continue;
-        }
-        // `0x1b` is strictly single-byte ASCII, so `plain_start..i` is always valid UTF-8.
-        cleaned.push_str(&input[plain_start..i]);
-        i += 1;
-        if i >= bytes.len() {
-            plain_start = i;
-            break;
-        }
-        match bytes[i] {
-            b'[' => {
-                // CSI sequence: ESC [ <param 0x30..=0x3F>* <intermediate 0x20..=0x2F>* <final 0x40..=0x7E>
-                // Abort before non-ASCII or control bytes so UTF-8 text is never split.
-                i += 1;
-                while i < bytes.len() {
-                    let b = bytes[i];
-                    if (0x40..=0x7e).contains(&b) {
-                        i += 1;
-                        break;
-                    }
-                    if !(0x20..=0x3f).contains(&b) {
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            b']' => {
-                // OSC sequence: ESC ] ... (BEL | ST), bounded against unterminated sequences.
-                const MAX_OSC_BYTES: usize = 1024;
-                i += 1;
-                let osc_start = i;
-                while i < bytes.len() && i - osc_start < MAX_OSC_BYTES {
-                    if bytes[i] == 0x07 {
-                        i += 1;
-                        break;
-                    }
-                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                        i += 2;
-                        break;
-                    }
-                    if matches!(bytes[i], b'\r' | b'\n') {
-                        break;
-                    }
-                    i += 1;
-                }
-                while i < bytes.len() && !input.is_char_boundary(i) {
-                    i += 1;
-                }
-            }
-            b if (0x20..=0x7e).contains(&b) => {
-                // Standard 2-byte ASCII escape sequence.
-                i += 1;
-            }
-            _ => {
-                // Lone ESC before a control byte or multi-byte UTF-8 lead byte: drop only ESC.
-            }
-        }
-        plain_start = i;
-    }
-    if plain_start < bytes.len() {
-        cleaned.push_str(&input[plain_start..]);
-    }
-    cleaned
+    AnsiStreamStripper::new().push(input)
 }
 
-/// Strip ANSI escape sequences and collapse carriage-return progress overwrites.
+/// Strip only OSC sequences (including oversized/split OSC 3008 payloads) while preserving
+/// CSI SGR codes, whitespace, and UTF-8 boundaries.
 ///
-/// Used as a clean fallback when a session has no live VT100 `SerialScreen`
-/// snapshot (such as demo sessions or persisted snapshots) and when matching
-/// wait patterns against colored serial streams.
+/// Used before evaluating raw wait/expect patterns so hidden `cmdline=` metadata inside
+/// OSC 3008 cannot be probed via a match oracle while CSI color pattern matching keeps working.
 #[must_use]
-pub fn strip_ansi_escapes(input: &str) -> String {
-    let cleaned = strip_ansi_codes(input);
+pub fn strip_osc_sequences(input: &str) -> String {
+    if !input.as_bytes().contains(&0x1b) {
+        return input.to_owned();
+    }
+    AnsiStreamStripper::new_osc_only().push(input)
+}
 
-    // Resolve in-line carriage return overwrites (e.g. progress bars) line by line.
+/// Collapse in-line carriage return overwrites (such as progress bars) after ANSI stripping.
+#[must_use]
+pub fn collapse_cr_overwrites(cleaned: &str) -> String {
     let mut lines: Vec<&str> = cleaned
         .split('\n')
         .map(|line| {
@@ -166,6 +283,17 @@ pub fn strip_ansi_escapes(input: &str) -> String {
         lines.pop();
     }
     lines.join("\n")
+}
+
+/// Strip ANSI escape sequences and collapse carriage-return progress overwrites.
+///
+/// Used as a clean fallback when a session has no live VT100 `SerialScreen`
+/// snapshot (such as demo sessions or persisted snapshots) and when matching
+/// wait patterns against colored serial streams.
+#[must_use]
+pub fn strip_ansi_escapes(input: &str) -> String {
+    let cleaned = strip_ansi_codes(input);
+    collapse_cr_overwrites(&cleaned)
 }
 
 #[cfg(test)]
@@ -272,5 +400,56 @@ mod tests {
         assert_eq!(strip_ansi_codes("\x1b[31…text"), "…text");
         assert_eq!(strip_ansi_codes("\x1b]0;title…\nnext"), "\nnext");
         assert_eq!(strip_ansi_codes("end\x1b"), "end");
+    }
+
+    #[test]
+    fn ut_ansi_stream_stripper_handles_split_and_long_osc3008() {
+        let mut long_osc = String::from("\x1b]3008;start=abc;type=command;cmdline=");
+        long_osc.push_str(&"x".repeat(2048));
+        long_osc.push_str("\x1b\\hello");
+        assert_eq!(strip_ansi_codes(&long_osc), "hello");
+
+        let mut s = AnsiStreamStripper::new();
+        assert_eq!(s.push("before\x1b]3008;start=1;"), "before");
+        assert_eq!(s.push("machineid=abcd;cwd=/var/log\x1b"), "");
+        assert_eq!(s.push("\\after"), "after");
+
+        // C1 ST terminator (U+009C) split across chunks.
+        assert_eq!(s.push("\x1b]3008;end=1;exit=success\u{9c}"), "");
+        assert_eq!(s.push("ok\x1b[1;3"), "ok");
+        assert_eq!(s.push("2m!"), "!");
+    }
+
+    #[test]
+    fn ut_ansi_stream_stripper_suppresses_payload_past_max_osc_bytes_and_handles_can_sub() {
+        // Oversized OSC 3008 must keep discarding through terminator so cmdline= never leaks.
+        let mut runaway = String::from("\x1b]3008;");
+        while runaway.len() < MAX_OSC_BYTES + 32 {
+            runaway.push('中');
+        }
+        runaway.push_str(";cmdline=secret_token\nplain-after");
+        let cleaned = strip_ansi_codes(&runaway);
+        assert_eq!(cleaned, "\nplain-after");
+
+        let mut s = AnsiStreamStripper::new();
+        let mut chunk1 = String::from("\x1b]3008;");
+        chunk1.push_str(&"a".repeat(MAX_OSC_BYTES - 6));
+        assert_eq!(s.push(&chunk1), "");
+        // Overflow tail remains discarded until BEL/ST/newline/CAN/SUB terminates it.
+        assert_eq!(s.push("中;cmdline=secret_tail"), "");
+        assert_eq!(s.push("\x07ok"), "ok");
+
+        // CAN (0x18) and SUB (0x1a) abort OSC sequences cleanly without leaking payload.
+        assert_eq!(strip_ansi_codes("a\x1b]3008;cmdline=x\x18b"), "ab");
+        assert_eq!(strip_ansi_codes("a\x1b]3008;cmdline=x\x1ab"), "ab");
+
+        // feed_discard advances state identically without allocating output.
+        let mut primed = AnsiStreamStripper::new();
+        primed.feed_discard("prefix\x1b]3008;start=1;cmdline=hid");
+        assert_eq!(primed.push("den\x1b\\visible"), "visible");
+
+        // strip_osc_sequences preserves CSI SGR codes while removing OSC 3008.
+        let mixed = "id:\x1b[31m12-12\x1b[0m\x1b]3008;cmdline=secret\x07!";
+        assert_eq!(strip_osc_sequences(mixed), "id:\x1b[31m12-12\x1b[0m!");
     }
 }

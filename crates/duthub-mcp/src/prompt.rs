@@ -82,16 +82,77 @@ fn bytes_eq_ignoring_ascii_ws(a: &str, b: &str) -> bool {
     }
 }
 
-/// Return `true` when the raw first line contains an interior bare `\r` before
-/// its trailing line ending (typical of 80-col serial `readline` wrap redraws).
-fn raw_first_line_has_bare_cr(raw: &str) -> bool {
-    let no_ansi = crate::keys::strip_ansi_codes(raw);
-    let first_line = no_ansi.split('\n').next().unwrap_or("");
-    first_line.trim_end_matches('\r').contains('\r')
+/// Return `true` when the raw line at `line_idx` contains an interior bare `\r`
+/// before its trailing line ending (typical of 80-col serial `readline` wrap redraws).
+fn raw_line_has_bare_cr(raw_no_ansi: &str, line_idx: usize) -> bool {
+    raw_no_ansi
+        .split('\n')
+        .nth(line_idx)
+        .is_some_and(|line| line.trim_end_matches('\r').contains('\r'))
+}
+
+fn strip_ps2_prefix(line: &str) -> &str {
+    const PREFIXES: &[&str] = &[
+        "cmdsubst> ",
+        "dquote> ",
+        "bquote> ",
+        "quote> ",
+        "while> ",
+        "pipe> ",
+        "for> ",
+        "if> ",
+        "> ",
+    ];
+    for prefix in PREFIXES {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            return rest;
+        }
+    }
+    line
+}
+
+fn split_cmd_lines(command: &str) -> Vec<&str> {
+    let body = command
+        .strip_suffix("\r\n")
+        .or_else(|| command.strip_suffix('\r'))
+        .or_else(|| command.strip_suffix('\n'))
+        .unwrap_or(command);
+    if body.trim().is_empty() {
+        return Vec::new();
+    }
+    let bytes = body.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push(&body[start..i]);
+            i += if bytes.get(i + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            };
+            start = i;
+        } else if bytes[i] == b'\n' {
+            out.push(&body[start..i]);
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start <= body.len() {
+        out.push(&body[start..]);
+    }
+    while out.last().is_some_and(|line| line.trim().is_empty()) {
+        out.pop();
+    }
+    out
 }
 
 /// Clean a completed command's output: normalize ANSI/CR/BS, remove pager markers,
-/// strip the leading echoed command line, and (when `strip_prompt` is true) drop
+/// strip the leading echoed command line(s) (including multi-line PS2/continuation
+/// echoes and tagged `# [agent]` lines), and (when `strip_prompt` is true) drop
 /// the trailing CLI prompt line.
 ///
 /// Pass `strip_prompt = false` when stopping on an interactive sub-prompt or
@@ -101,13 +162,25 @@ pub fn clean_command_output(raw: &str, command: &str, strip_prompt: bool) -> Str
     let cleaned = strip_pager(&normalize_console_text(raw));
     let mut lines: Vec<&str> = cleaned.split('\n').collect();
 
-    let cmd_trimmed = command.trim();
-    if !cmd_trimmed.is_empty()
-        && let Some(first) = lines.first()
-        && (first.trim() == cmd_trimmed
-            || (raw_first_line_has_bare_cr(raw) && bytes_eq_ignoring_ascii_ws(first, cmd_trimmed)))
-    {
-        lines.remove(0);
+    let cmd_lines = split_cmd_lines(command);
+    if !cmd_lines.is_empty() && lines.len() >= cmd_lines.len() {
+        let mut raw_no_ansi: Option<String> = None;
+        let all_match = cmd_lines.iter().enumerate().all(|(idx, expected)| {
+            let expected_trim = expected.trim();
+            let actual = if idx == 0 {
+                lines[idx]
+            } else {
+                strip_ps2_prefix(lines[idx])
+            };
+            if actual.trim() == expected_trim {
+                return true;
+            }
+            let no_ansi = raw_no_ansi.get_or_insert_with(|| crate::keys::strip_ansi_codes(raw));
+            raw_line_has_bare_cr(no_ansi, idx) && bytes_eq_ignoring_ascii_ws(actual, expected_trim)
+        });
+        if all_match {
+            lines.drain(..cmd_lines.len());
+        }
     }
 
     if strip_prompt {
@@ -183,5 +256,16 @@ mod tests {
         let no_cr = "cat /proc/cmd line # [agent]\r\nconsole=ttyFIQ0\r\nroot@rk3588:~# ";
         let kept = clean_command_output(no_cr, "cat /proc/cmdline # [agent]", true);
         assert_eq!(kept, "cat /proc/cmd line # [agent]\nconsole=ttyFIQ0");
+    }
+
+    #[test]
+    fn ut_clean_command_output_strips_multiline_tagged_ps2_and_continuation_echoes() {
+        let loop_cmd = "for i in 1 2; do\recho $i # [agent]\rdone # [agent]\r";
+        let loop_raw = "for i in 1 2; do\r\n> echo $i # [agent]\r\n> done # [agent]\r\n1\r\n2\r\nroot@rk3588:~# ";
+        assert_eq!(clean_command_output(loop_raw, loop_cmd, true), "1\n2");
+
+        let cont_cmd = "echo \\\nhello # [agent]\n";
+        let cont_raw = "echo \\\r\n> hello # [agent]\r\nhello\r\nroot@rk3588:~# ";
+        assert_eq!(clean_command_output(cont_raw, cont_cmd, true), "hello");
     }
 }

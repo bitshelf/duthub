@@ -339,8 +339,16 @@ impl RuntimeMcpState {
         approval_token: &str,
         writer: &WriteIdentity,
     ) -> Result<(), String> {
+        let clears_context = matches!(
+            action,
+            ControlAction::Reset
+                | ControlAction::Power { on: false }
+                | ControlAction::PowerCycle { .. }
+                | ControlAction::EnterDownload { .. }
+        );
         let action_label = action.mark_label().to_string();
-        self.control
+        let res = self
+            .control
             .execute_by_id_as(dut_id, action, approval_token, writer)
             .map_err(|err| match err {
                 ControlEntryError::Approval(approval) => {
@@ -356,7 +364,11 @@ impl RuntimeMcpState {
                     }
                     err.to_string()
                 }
-            })
+            });
+        if res.is_ok() && clears_context {
+            self.device.clear_terminal_context(dut_id);
+        }
+        res
     }
 
     /// Relay write failures queue alerts. Read-only relay status queries do not.
@@ -828,6 +840,24 @@ impl McpState for RuntimeMcpState {
         self.config.agent_command_marker_for_dut(dut_id)
     }
 
+    fn agent_highlight_mode(&self, dut_id: &str) -> duthub_mcp::state::AgentHighlightMode {
+        let marker = self.config.agent_command_marker_for_dut(dut_id);
+        let proto = self.device.semantic_shell_protocol(dut_id);
+        resolve_agent_highlight_mode(marker, proto)
+    }
+
+    fn serial_write_highlighted(
+        &self,
+        dut_id: &str,
+        text: &str,
+        writer: WriteIdentity,
+        osc_highlight: bool,
+    ) -> Result<(), String> {
+        self.device
+            .write_line_with_osc_highlight(dut_id, writer, text, osc_highlight)
+            .map_err(|e| e.to_string())
+    }
+
     fn set_highlight_agent_commands(&self, dut_id: &str, enabled: bool) -> Result<bool, String> {
         let lease = self.device.lease_manager();
         let _agent_action = Self::begin_agent_action(lease.as_ref())?;
@@ -899,6 +929,13 @@ impl McpState for RuntimeMcpState {
 
     fn serial_baud_override(&self, dut_id: &str) -> Option<duthub_core::ipc::BaudOverrideInfo> {
         self.baud_overrides.active_info(dut_id)
+    }
+
+    fn serial_terminal_context(
+        &self,
+        dut_id: &str,
+    ) -> Option<duthub_core::ipc::TerminalContextSnapshot> {
+        self.device.terminal_context(dut_id)
     }
 
     fn adb_list(&self) -> Vec<AdbDeviceDto> {
@@ -1082,6 +1119,9 @@ impl McpState for RuntimeMcpState {
         let out = RealProcessRunner
             .run(&exe, &argv, Duration::from_millis(timeout_ms))
             .map_err(|err| err.to_string())?;
+        if matches!(op, "reboot" | "reboot_loader") && out.exit_code == Some(0) {
+            self.device.clear_terminal_context(dut_id);
+        }
         let dut_dir = self.dut_artifact_root().map(|root| root.join(&dut.name));
         let (stdout, stderr) = match dut_dir.as_deref() {
             Some(dir) => (
@@ -2094,6 +2134,28 @@ pub fn spawn_mcp_runtime(
     handles
 }
 
+fn resolve_agent_highlight_mode(
+    marker: Option<String>,
+    proto: Option<duthub_device::SemanticProtocol>,
+) -> duthub_mcp::state::AgentHighlightMode {
+    let Some(marker) = marker else {
+        return duthub_mcp::state::AgentHighlightMode::Disabled;
+    };
+    match proto {
+        Some(duthub_device::SemanticProtocol::Osc3008) => {
+            duthub_mcp::state::AgentHighlightMode::SemanticOsc(
+                duthub_mcp::state::SemanticHighlightProtocol::Osc3008,
+            )
+        }
+        Some(duthub_device::SemanticProtocol::Osc133) => {
+            duthub_mcp::state::AgentHighlightMode::SemanticOsc(
+                duthub_mcp::state::SemanticHighlightProtocol::Osc133,
+            )
+        }
+        None => duthub_mcp::state::AgentHighlightMode::Marker(marker),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::NotifyRateLimiter;
@@ -2341,5 +2403,34 @@ mod tests {
             assert!(limiter.try_acquire(None, 0));
         }
         assert!(!limiter.try_acquire(None, 0));
+    }
+
+    #[test]
+    fn ut_resolve_agent_highlight_mode_covers_all_tiers() {
+        use duthub_device::SemanticProtocol;
+        use duthub_mcp::state::{AgentHighlightMode, SemanticHighlightProtocol};
+
+        assert_eq!(
+            super::resolve_agent_highlight_mode(None, Some(SemanticProtocol::Osc3008)),
+            AgentHighlightMode::Disabled
+        );
+        assert_eq!(
+            super::resolve_agent_highlight_mode(Some("# [agent]".into()), None),
+            AgentHighlightMode::Marker("# [agent]".into())
+        );
+        assert_eq!(
+            super::resolve_agent_highlight_mode(
+                Some("# [agent]".into()),
+                Some(SemanticProtocol::Osc3008),
+            ),
+            AgentHighlightMode::SemanticOsc(SemanticHighlightProtocol::Osc3008)
+        );
+        assert_eq!(
+            super::resolve_agent_highlight_mode(
+                Some("# [agent]".into()),
+                Some(SemanticProtocol::Osc133),
+            ),
+            AgentHighlightMode::SemanticOsc(SemanticHighlightProtocol::Osc133)
+        );
     }
 }

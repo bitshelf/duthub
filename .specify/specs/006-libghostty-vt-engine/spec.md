@@ -13,12 +13,14 @@
 - **Responsibilities**:
   - Encapsulate `ghostty-vt` exclusively inside `crates/duthub-device/src/term.rs` behind `TerminalEmulator` (synchronous, `!Send`) and `VtActor` (dedicated OS thread wrapper, `Send + Debug`).
   - Preserve `ScreenSnapshot` / `ScreenRow` extraction semantics, scrollback/history paging, `[TX]` annotation safety, and Mode 2026 synchronized-output hold gating.
-  - Explicitly disable Kitty graphics, Glyph protocol, clipboard writes, title/size reports, and restrict APC buffer size on every terminal instance and after every RIS reset.
+  - Explicitly disable Kitty graphics, Glyph protocol, clipboard writes, and title reports, restrict APC buffer size (`4 KiB`), and forward only strictly allowlisted numeric VT100/xterm size and status replies (`CSI 0 n`, `CSI <r>;<c> R`, `CSI ?<r>;<c> R`, `CSI 8;<r>;<c> t`) while dropping pixel-size and unsolicited Mode 2048 reports.
+  - Track passive UAPI.15 OSC 3008 hierarchical terminal context frames and FinalTerm/Ghostty/VS Code OSC 133 semantic prompt boundaries via `OscContextTracker` (`crates/duthub-device/src/osc_context.rs`), dropping raw `cmdline` values and returning `None` on targets that do not emit OSC 3008 (Debian 11/12, Android, BusyBox/Buildroot, U-Boot, RTOS).
+  - Attribute Agent commands natively using `libghostty-vt` `TrackedGridRef` spans (`ScreenRow.agent_span`) whenever a healthy OSC 3008 or OSC 133 semantic shell prompt is active (skipping the `# [agent]` suffix, preserving PS2 `> ` prompts, surviving wide characters, resize reflow, and scrollback history), automatically expiring stale shell context after hardware resets, `ESC c` RIS, or >16 unprompted newlines, and tripping a fallback breaker when a shell omits `PS0` / `133;C`.
   - Provide reproducible, SHA-256-verified project-local Zig `0.17.0` bootstrapping via `cargo xtask setup-zig` for building the static `libghostty-vt` library without any C++ runtime on static Linux `musl`.
   - Expose `contents_formatted` (VT) and `contents_plain` (unwrapped plain text) on `TerminalEmulator`.
 - **Out of Scope**:
   - No GPUI cell-grid renderer rewrite (UI continues consuming `ScreenSnapshot`).
-  - No changes to `duthub-core::ipc::ScreenSnapshot` / `ScreenRow` JSON wire schema or MCP tool schemas.
+  - No breaking changes to `duthub-core::ipc::ScreenSnapshot` / `ScreenRow` JSON wire schema (only additive optional fields `terminalContext` and `agentSpan`, omitted when `None`) or MCP tool schemas.
   - No Kitty graphics image decoding or rendering.
   - No local `ghostty-sys` workspace crate (would violate `#![forbid(unsafe_code)]` and `architecture_invariants.rs`).
 - **Upstream Callers / Downstream Dependencies**:
@@ -34,7 +36,7 @@
   - `VtActor` (`Send + Debug`): owns `TerminalEmulator` on a dedicated OS thread (`duthub-vt`) driven over bounded `tokio::sync::mpsc` (`256`) + `tokio::sync::oneshot`. Dropping `VtActor` closes the sender so the thread exits without blocking async callers.
   - Constants preserved: `SNAPSHOT_MAX_ROWS = 400`, `LIVE_SNAPSHOT_ROW_CAP = 1_000`, `SCROLLBACK_HISTORY`, `MIN_SCROLLBACK_ROWS`, `MAX_SCROLLBACK_ROWS`, `HISTORY_PAGE_ROWS = 4_000`, `DEFAULT_COLS = 100`, `DEFAULT_ROWS = 30`, `SYNC_UPDATE_TIMEOUT = 1s`.
 - **Wire / Persistence Keys**:
-  - Unchanged. `ScreenSnapshot` and `ScreenRow` keep their existing `camelCase` JSON fields and semantics.
+  - Backward-compatible additive optional `camelCase` fields only: `ScreenSnapshot.terminalContext` (`Option<Box<TerminalContextSnapshot>>`, `depth: u32`, `cmdline` omitted) and `ScreenRow.agentSpan` (`Option<(u32, u32)>`, character range `[startChar, endChar]`), both skipped on serialize when `None`.
 
 ## User / Caller Scenarios & Testing *(mandatory)*
 
@@ -62,7 +64,7 @@ Untrusted bytes from serial devices or remote PTYs must not read/delete local fi
 **Acceptance Scenarios**:
 
 1. **Given** a real temporary file on disk, **When** a Kitty graphics APC payload referencing it with `t=t` or `t=f` is fed to `TerminalEmulator`, **Then** the file remains intact on disk and `kitty_image_storage_limit()` is `0`.
-2. **Given** OSC 52/5522 clipboard write, Glyph protocol APC, title report (CSI 21 t), or size report queries, **When** fed to `TerminalEmulator`, **Then** clipboard writes are denied, Glyph protocol and title/size reports are disabled, and APC buffer is capped at 4 KiB.
+2. **Given** OSC 52/5522 clipboard write, Glyph protocol APC, title report (CSI 21 t), pixel-size report (CSI 14 t), or unsolicited Mode 2048 reports, **When** fed to `TerminalEmulator`, **Then** all of those are denied/disabled and APC buffer is capped at 4 KiB; strictly allowlisted numeric VT100/xterm size/status queries (`CSI 0 n`, `CSI <r>;<c> R`, `CSI ?<r>;<c> R`, `CSI 8;<r>;<c> t`) are forwarded only under `VtReplyBudget` rate limiting and garble/write-lock suppression.
 3. **Given** long-running streams emitting BEL/OSC/query events, **When** `feed()` runs repeatedly, **Then** `terminal.events()` is drained after every write so the internal event queue never grows unboundedly.
 
 ### Scenario 3 - Reproducible Static Cross-Platform Builds & Boundary Guards (Priority: P1)
@@ -101,13 +103,16 @@ Developers and CI build `duthub` and static `duthubd` reproducibly across Window
   - `Held` -> `Event::RenderHold(false)` / `Mode::SYNC_OUTPUT == false` / `resize()` / `reset()` -> `Idle`.
   - `Held` -> `flush_expired_sync(now)` with `now >= start + 1s` -> clears `Mode::SYNC_OUTPUT`, transitions to `Idle`, returns `true`.
 - **`VtActor` Lifecycle**:
-  - `spawn(scrollback_rows)` creates bounded channel (`256`) and OS thread `duthub-vt` owning `TerminalEmulator`.
+  - `spawn(scrollback_rows)` creates bounded channel (`256`) and OS thread `duthub-vt` owning `TerminalEmulator`; `spawn_with_replies(scrollback_rows)` and `pub(crate) spawn_with_replies_and_protocol(scrollback_rows, semantic_shell_protocol, clear_context_epoch)` additionally return a bounded receiver (`16`) for allowlisted VT100 query replies delivered non-blockingly via `try_send`. `feed_sync` ensures semantic protocol transitions are published before `SerialChunk` emission; `begin_agent_command` / `cancel_pending_agent_command` manage native `TrackedGridRef` spans; `clear_context()` and the shared monotonic `clear_context_epoch` reset OSC 3008 / OSC 133 state without clearing visible screen contents.
   - `Drop` drops `tx`, unblocking `rx.blocking_recv()` so the thread exits deterministically. `#[cfg(test)] shutdown(self)` also joins the thread.
 
 ## Requirements *(mandatory)*
 
 - **FR-001**: `ghostty-vt` MUST be declared with `version = "=0.9.0"` (locked to `0.9.0+ghostty-vt.1.0.1` in `Cargo.lock`), `default-features = false`, and `features = ["kitty-graphics"]` (zero extra deps; required to disable Kitty graphics).
 - **FR-002**: Every `Terminal` MUST apply security hardening and `BASE16` palette defaults on creation and after every `reset()`.
+- **FR-002b**: `TerminalEmulator::take_pty_writes()` MUST only emit allowlisted numeric replies (`CSI 0 n`, `CSI <r>;<c> R`, `CSI ?<r>;<c> R`, `CSI 8;<r>;<c> t`) collected during `feed()` (never `resize()`/`reset()`/`print_annotation()`). Serial sessions MUST suppress replies while RX garble is active/paused or `LeaseAuthority::is_write_locked` is `true` (`Protected`), and enforce per-window rate limiting (`VtReplyBudget`).
+- **FR-002c**: `OscContextTracker` MUST bound payload size (`8 KiB`), stack depth (`16`), and field length (`256` chars), strip control characters, omit `cmdline`, and stay on a zero-allocation fast path when no ESC bytes arrive in idle ground state.
+- **FR-002d**: `TerminalEmulator` MUST record `ScreenRow.agent_span` only for writes preceded by `begin_agent_command()` while `is_semantic_shell_ready()` is `true` on the primary screen (never for human input), slice `vt_write` at exact OSC 3008 / OSC 133 boundary offsets, cap retained tracked spans at `64`, clear pending spans on manual typing/control keys without tripping the fallback breaker, and trip the fallback breaker when a prompt returns without `CommandStart` (`PS0` / `133;C`).
 - **FR-003**: `TerminalEmulator::feed()` MUST drain `terminal.events()` on every call.
 - **FR-004**: `crates/duthub-device/src/term.rs` MUST keep `#![forbid(unsafe_code)]` (inherited from `lib.rs`); zero `unsafe` anywhere outside `platform/duthub-platform/src/win32/`.
 - **FR-005**: `print_annotation()` MUST save and replay `terminal.continuation()` so partial device escape sequences are preserved without corruption.
@@ -129,7 +134,7 @@ Developers and CI build `duthub` and static `duthubd` reproducibly across Window
 ## Non-Functional Constraints
 
 - **Concurrency & Locking**: Zero locks held across `.await`; `VtActor` isolates `!Send` `ghostty-vt` state on one dedicated OS thread.
-- **Security & Isolation**: Kitty graphics, Glyph protocol, clipboard writes, title/size reports disabled; APC capped at 4 KiB.
+- **Security & Isolation**: Kitty graphics, Glyph protocol, clipboard writes, title reports, pixel-size reports, and unsolicited Mode 2048 reports disabled (only strictly allowlisted numeric `CSI 0 n` / `R` / `8;<r>;<c> t` replies forwarded under rate limiting and write-lock/garble suppression); APC capped at 4 KiB.
 - **Platform Matrix**: `x86_64-pc-windows-msvc` (`+crt-static`), `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` (zero `PT_INTERP`, zero `DT_NEEDED`).
 - **Performance / Bounds**: Scrollback byte cap disabled in favor of line cap (`MIN_SCROLLBACK_ROWS..=MAX_SCROLLBACK_ROWS`); continuation buffer capped at 64 KiB; `VtActor` channel bounded at 256 commands; `SYNC_UPDATE_TIMEOUT = 1s`.
 

@@ -16,7 +16,7 @@
 
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tracing::Instrument as _;
 
@@ -26,8 +26,9 @@ use duthub_core::ipc::{
 };
 
 use crate::demo::{SessionCommand, SessionCtx, absorb_keystrokes, tx_bytes_display};
+use crate::osc_context::{OscContextTracker, OscSemanticEvent};
 use crate::session::{LineEnding, reconnect_backoff};
-use crate::term::{self, TermGrid};
+use crate::term::{self, TermGrid, VtReplyBudget};
 
 const READ_BUF: usize = 4096;
 /// Continuous output shares a frame, while the first echo after idle publishes immediately.
@@ -37,6 +38,461 @@ const SNAPSHOT_TICK: Duration = Duration::from_millis(8);
 const KEY_NOTE_INTERVAL: Duration = Duration::from_secs(1);
 const RECONNECT_BASE: Duration = Duration::from_millis(300);
 const RECONNECT_MAX: Duration = Duration::from_secs(8);
+
+/// Advance the reader-task shadow tracker for `bytes` and report whether the VT
+/// thread must process `bytes` synchronously before `SerialChunk` publication.
+///
+/// Covers split OSC terminators (`BEL` / `0xC2 0x9C` without `ESC`), split `ESC c`
+/// RIS, and `>16` unprompted newlines, while keeping plain CSI SGR output on the
+/// non-blocking async path.
+fn shadow_advance_rx(
+    shadow_osc: &mut OscContextTracker,
+    shadow_pending_agent: &mut bool,
+    bytes: &[u8],
+) -> bool {
+    let proto_before = shadow_osc.semantic_shell_protocol();
+    let mut saw_event = false;
+    let mut missed_cmd = false;
+    shadow_osc.feed_with_events(bytes, *shadow_pending_agent, |ev| {
+        saw_event = true;
+        match ev {
+            OscSemanticEvent::CommandStart { .. } | OscSemanticEvent::TerminalReset { .. } => {
+                *shadow_pending_agent = false;
+            }
+            OscSemanticEvent::PromptStart { .. } | OscSemanticEvent::ShellPrompt { .. } => {
+                if *shadow_pending_agent {
+                    *shadow_pending_agent = false;
+                    missed_cmd = true;
+                }
+            }
+            OscSemanticEvent::ContextEnd { .. } => {}
+        }
+    });
+    if missed_cmd {
+        shadow_osc.note_missed_command_boundary();
+    }
+    saw_event || proto_before != shadow_osc.semantic_shell_protocol()
+}
+
+enum ConnectedExit {
+    Close,
+    Disconnected,
+    Reopen {
+        stream: tokio_serial::SerialStream,
+        new_baud: u32,
+        reply: Option<tokio::sync::oneshot::Sender<duthub_core::DeviceResult<()>>>,
+    },
+}
+
+struct ConnectedState<'a> {
+    ctx: &'a SessionCtx,
+    cmd_rx: &'a mut mpsc::Receiver<SessionCommand>,
+    vt: &'a term::VtActor,
+    vt_reply_rx: &'a mut mpsc::Receiver<Vec<u8>>,
+    vt_reply_budget: &'a mut VtReplyBudget,
+    clear_context_epoch: &'a std::sync::atomic::AtomicU64,
+    last_clear_epoch: &'a mut u64,
+    shadow_osc: &'a mut OscContextTracker,
+    shadow_pending_agent: &'a mut bool,
+    ending: &'a mut LineEnding,
+    last_key_note: &'a mut Option<(Vec<u8>, Instant)>,
+    screen_dirty: &'a mut bool,
+    snapshot_max_rows: usize,
+    port: &'a str,
+    current_baud: u32,
+}
+
+async fn sync_clear_if_needed(state: &mut ConnectedState<'_>) -> bool {
+    let latest = state
+        .clear_context_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    if latest != *state.last_clear_epoch {
+        *state.last_clear_epoch = latest;
+        state.shadow_osc.reset();
+        *state.shadow_pending_agent = false;
+        while state.vt_reply_rx.try_recv().is_ok() {}
+        state.vt.clear_context().await;
+        *state.screen_dirty = true;
+        return true;
+    }
+    false
+}
+
+async fn feed_rx_ordered(
+    state: &mut ConnectedState<'_>,
+    vt_bytes: Vec<u8>,
+    snapshot_due: bool,
+    last_snapshot: &mut Option<Instant>,
+    snapshot_tick: &mut tokio::time::Interval,
+    span: tracing::Span,
+) {
+    let now = Instant::now();
+    let needs_vt_sync = shadow_advance_rx(state.shadow_osc, state.shadow_pending_agent, &vt_bytes);
+    if needs_vt_sync {
+        // Update semantic OSC 3008 / 133 state in the VT thread BEFORE publishing
+        // `SerialChunk` to EventBus so MCP waiters observe transitions immediately.
+        if snapshot_due {
+            if let Some(snap) = state
+                .vt
+                .feed_and_snapshot(vt_bytes.clone(), state.snapshot_max_rows)
+                .instrument(span)
+                .await
+            {
+                state.ctx.emit_screen(snap);
+                *state.screen_dirty = false;
+                *last_snapshot = Some(now);
+                snapshot_tick.reset();
+            } else {
+                *state.screen_dirty = true;
+            }
+        } else {
+            state.vt.feed_sync(vt_bytes.clone()).instrument(span).await;
+            *state.screen_dirty = true;
+        }
+        state.ctx.publish_raw_chunk(&vt_bytes);
+    } else {
+        state.ctx.publish_raw_chunk(&vt_bytes);
+        if snapshot_due {
+            if let Some(snap) = state
+                .vt
+                .feed_and_snapshot(vt_bytes, state.snapshot_max_rows)
+                .instrument(span)
+                .await
+            {
+                state.ctx.emit_screen(snap);
+                *state.screen_dirty = false;
+                *last_snapshot = Some(now);
+                snapshot_tick.reset();
+            } else {
+                *state.screen_dirty = true;
+            }
+        } else {
+            state.vt.feed(vt_bytes).instrument(span).await;
+            *state.screen_dirty = true;
+        }
+    }
+}
+
+async fn run_connected_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &mut ConnectedState<'_>,
+) -> ConnectedExit {
+    let mut buf = vec![0u8; READ_BUF];
+    let mut snapshot_tick = tokio::time::interval(SNAPSHOT_TICK);
+    snapshot_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_snapshot = None::<Instant>;
+    let mut pending = std::collections::VecDeque::new();
+    loop {
+        let _ = sync_clear_if_needed(state).await;
+        let cmd = match pending.pop_front() {
+            Some(c) => c,
+            None => {
+                tokio::select! {
+                    read = stream.read(&mut buf) => match read {
+                        Ok(0) => {
+                            state.ctx.emit_disconnected("device EOF");
+                            return ConnectedExit::Disconnected;
+                        }
+                        Ok(n) => {
+                            let span = tracing::info_span!("serial.receive", bytes = n);
+                            let raw = span.in_scope(|| state.ctx.filter_raw(&buf[..n]));
+                            let now = Instant::now();
+                            if let Some(vt_bytes) = raw.vt_bytes {
+                                let snapshot_due = last_snapshot.is_none_or(|last| {
+                                    now.duration_since(last) >= SNAPSHOT_TICK
+                                });
+                                feed_rx_ordered(
+                                    state,
+                                    vt_bytes,
+                                    snapshot_due,
+                                    &mut last_snapshot,
+                                    &mut snapshot_tick,
+                                    span,
+                                )
+                                .await;
+                            } else if raw.force_snapshot {
+                                if let Some(snap) = state
+                                    .vt
+                                    .tick_snapshot(now, true, state.snapshot_max_rows)
+                                    .await
+                                {
+                                    state.ctx.emit_screen(snap);
+                                    *state.screen_dirty = false;
+                                    last_snapshot = Some(now);
+                                    snapshot_tick.reset();
+                                } else {
+                                    *state.screen_dirty = true;
+                                }
+                            }
+                            continue;
+                        }
+                        Err(err) => {
+                            state.ctx.emit_disconnected(&format!("read error: {err}"));
+                            return ConnectedExit::Disconnected;
+                        }
+                    },
+                    cmd = state.cmd_rx.recv() => match cmd {
+                        None | Some(SessionCommand::Close) => {
+                            let _ = stream.shutdown().await;
+                            return ConnectedExit::Close;
+                        }
+                        Some(c) => c,
+                    },
+                    Some(reply) = state.vt_reply_rx.recv() => {
+                        if sync_clear_if_needed(state).await {
+                            continue;
+                        }
+                        if state.ctx.allow_vt_reply() && state.vt_reply_budget.allow(Instant::now()) {
+                            let _io = state.ctx.begin_actor_io().await;
+                            if !sync_clear_if_needed(state).await
+                                && state.ctx.allow_vt_reply()
+                                && let Err(err) = stream.write_all(&reply).await
+                            {
+                                tracing::debug!(
+                                    dut_id = %state.ctx.dut_id,
+                                    %err,
+                                    "Failed to write VT100 query reply"
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    _ = snapshot_tick.tick() => {
+                        if state.ctx.garble_needs_quiet_poll() {
+                            let quiet = state.ctx.filter_garble_quiet();
+                            if let Some(vt_bytes) = quiet.vt_bytes {
+                                feed_rx_ordered(
+                                    state,
+                                    vt_bytes,
+                                    false,
+                                    &mut last_snapshot,
+                                    &mut snapshot_tick,
+                                    tracing::Span::current(),
+                                )
+                                .await;
+                            } else if quiet.force_snapshot {
+                                *state.screen_dirty = true;
+                            }
+                        }
+                        if let Some(snap) = state
+                            .vt
+                            .tick_snapshot(
+                                Instant::now(),
+                                *state.screen_dirty,
+                                state.snapshot_max_rows,
+                            )
+                            .await
+                        {
+                            *state.screen_dirty = false;
+                            state.ctx.emit_screen(snap);
+                            last_snapshot = Some(Instant::now());
+                            snapshot_tick.reset();
+                        }
+                        continue;
+                    }
+                }
+            }
+        };
+        let annotate = matches!(&cmd, SessionCommand::Write { annotate: true, .. });
+        let osc_highlight = matches!(
+            &cmd,
+            SessionCommand::Write {
+                osc_highlight: true,
+                ..
+            }
+        );
+        match cmd {
+            SessionCommand::Close => {
+                let _ = stream.shutdown().await;
+                return ConnectedExit::Close;
+            }
+            SessionCommand::Write { text, lease, .. }
+            | SessionCommand::WriteHeartbeatBatch { text, lease, .. } => {
+                let _io = state.ctx.begin_actor_io().await;
+                if !state.ctx.admit_actor_write(&lease) {
+                    continue;
+                }
+                if osc_highlight && !text.trim().is_empty() {
+                    let armed = state.shadow_osc.is_semantic_shell_ready();
+                    state.vt.begin_agent_command(text.clone()).await;
+                    *state.shadow_pending_agent = armed;
+                } else {
+                    state.vt.cancel_pending_agent_command().await;
+                    *state.shadow_pending_agent = false;
+                }
+                let payload = state.ending.apply(&text);
+                match stream.write_all(payload.as_bytes()).await {
+                    Ok(()) => {
+                        if annotate {
+                            let _ = state.ctx.publish_tx(payload.as_bytes(), &text);
+                        } else {
+                            state.ctx.log_tx(payload.as_bytes(), &text);
+                        }
+                    }
+                    Err(err) => {
+                        if osc_highlight {
+                            state.vt.cancel_pending_agent_command().await;
+                            *state.shadow_pending_agent = false;
+                        }
+                        state
+                            .ctx
+                            .emit_text(&format!("[serial] 写入失败: {err}"), ChunkStyle::Error);
+                    }
+                }
+            }
+            SessionCommand::WriteBytes {
+                bytes,
+                lease,
+                annotate,
+            } => {
+                let (batch, deferred) =
+                    absorb_keystrokes(state.cmd_rx, bytes, lease.as_ref(), annotate);
+                if let Some(other) = deferred {
+                    pending.push_back(other);
+                }
+                let merged = batch.concat();
+                let _io = state.ctx.begin_actor_io().await;
+                if !state.ctx.admit_actor_write(&lease) {
+                    continue;
+                }
+                state.vt.cancel_pending_agent_command().await;
+                *state.shadow_pending_agent = false;
+                let write = stream
+                    .write_all(&merged)
+                    .instrument(tracing::info_span!(
+                        "serial.key_write",
+                        bytes = merged.len()
+                    ))
+                    .await;
+                match write {
+                    Ok(()) => {
+                        for piece in &batch {
+                            state.ctx.log_keystrokes(piece);
+                        }
+                        if annotate && !merged.is_empty() {
+                            let now = Instant::now();
+                            if due_key_note(state.last_key_note.as_ref(), &merged, now) {
+                                let _ = state.ctx.publish_tx(&merged, &tx_bytes_display(&merged));
+                                *state.last_key_note = Some((merged.clone(), now));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        state
+                            .ctx
+                            .emit_text(&format!("[serial] 写入失败: {err}"), ChunkStyle::Error);
+                    }
+                }
+            }
+            SessionCommand::Resize { cols, rows } => {
+                if cols > 0 && rows > 0 {
+                    state.vt.resize(TermGrid::new(cols, rows)).await;
+                    *state.screen_dirty = true;
+                }
+            }
+            SessionCommand::ResetTerminal => {
+                let snap = state.vt.reset_and_snapshot(state.snapshot_max_rows).await;
+                state.shadow_osc.reset();
+                *state.shadow_pending_agent = false;
+                *state.last_clear_epoch = state
+                    .clear_context_epoch
+                    .load(std::sync::atomic::Ordering::Acquire);
+                while state.vt_reply_rx.try_recv().is_ok() {}
+                state.ctx.reset_garble();
+                *state.screen_dirty = false;
+                state.ctx.emit_screen(snap);
+                last_snapshot = Some(Instant::now());
+                snapshot_tick.reset();
+            }
+            SessionCommand::ClearContext => {
+                // Delegate to epoch check so a delayed queued ClearContext never wipes
+                // fresh post-reset OSC context after `sync_clear_if_needed` already ran.
+                let _ = sync_clear_if_needed(state).await;
+            }
+            SessionCommand::ReadTerminalHistory { skip, reply } => {
+                if !reply.is_closed() {
+                    state.vt.read_history(skip, reply).await;
+                }
+            }
+            SessionCommand::Mark(label) => {
+                state.ctx.emit_mark(&label);
+            }
+            SessionCommand::SetEnding(new_ending) => {
+                *state.ending = new_ending;
+                state.ctx.emit_text(
+                    &format!("[serial] 行尾策略 → {}", new_ending.label()),
+                    ChunkStyle::Dim,
+                );
+            }
+            SessionCommand::RefreshScreen => {
+                let now = Instant::now();
+                if let Some(snap) = state
+                    .vt
+                    .tick_snapshot(now, true, state.snapshot_max_rows)
+                    .await
+                {
+                    *state.screen_dirty = false;
+                    state.ctx.emit_screen(snap);
+                    last_snapshot = Some(now);
+                    snapshot_tick.reset();
+                } else {
+                    *state.screen_dirty = true;
+                }
+            }
+            SessionCommand::SetBaud {
+                baud: new_baud,
+                reply,
+            } => {
+                let _ = stream.shutdown().await;
+                state
+                    .ctx
+                    .emit_text(&connecting_notice(state.port, new_baud), ChunkStyle::Dim);
+                match tokio_serial::SerialStream::open(&tokio_serial::new(state.port, new_baud)) {
+                    Ok(reopened) => {
+                        return ConnectedExit::Reopen {
+                            stream: reopened,
+                            new_baud,
+                            reply,
+                        };
+                    }
+                    Err(err) => {
+                        state
+                            .ctx
+                            .emit_text(&connect_failed_notice(state.port, &err), ChunkStyle::Error);
+                        let open_err = duthub_core::DeviceError::Invalid(format!(
+                            "failed to open {} @ {new_baud}: {err}",
+                            state.port
+                        ));
+                        if let Ok(restored) = tokio_serial::SerialStream::open(&tokio_serial::new(
+                            state.port,
+                            state.current_baud,
+                        )) {
+                            state.ctx.emit_text(
+                                &format!(
+                                    "[serial] reverted {} back to {} baud after reopen failure",
+                                    state.port, state.current_baud
+                                ),
+                                ChunkStyle::Dim,
+                            );
+                            if let Some(tx) = reply {
+                                let _ = tx.send(Err(open_err));
+                            }
+                            return ConnectedExit::Reopen {
+                                stream: restored,
+                                new_baud: state.current_baud,
+                                reply: None,
+                            };
+                        }
+                        if let Some(tx) = reply {
+                            let _ = tx.send(Err(open_err));
+                        }
+                        return ConnectedExit::Disconnected;
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Console-style notice printed before every open attempt.
 fn connecting_notice(port: &str, baud: u32) -> String {
@@ -61,20 +517,28 @@ fn due_key_note(last: Option<&(Vec<u8>, Instant)>, bytes: &[u8], now: Instant) -
     clippy::too_many_arguments,
     reason = "session actor receives owned channel, port config, shared state flags, and VT bounds"
 )]
-pub async fn run_real_session(
+pub(crate) async fn run_real_session(
     ctx: SessionCtx,
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
     port: String,
     baud: u32,
     opened_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     active_baud: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    semantic_shell_protocol: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    clear_context_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     scrollback_rows: usize,
     snapshot_max_rows: usize,
 ) {
     // Keep the terminal emulator across reconnects.
     // A new session reads the configured history and snapshot limits. History covers at least the snapshot.
     let snapshot_max_rows = snapshot_max_rows.max(100);
-    let vt = term::VtActor::spawn(scrollback_rows.max(snapshot_max_rows));
+    let (vt, mut vt_reply_rx) = term::VtActor::spawn_with_replies_and_protocol(
+        scrollback_rows.max(snapshot_max_rows),
+        &semantic_shell_protocol,
+        &clear_context_epoch,
+    );
+    let mut vt_reply_budget = VtReplyBudget::new();
+    let mut shadow_osc = OscContextTracker::new();
     let mut screen_dirty = false;
 
     let mut current_baud = baud;
@@ -92,338 +556,118 @@ pub async fn run_real_session(
         // Open the serial device. Print the attempt first so the terminal reads
         // like an interactive console session.
         ctx.emit_text(&connecting_notice(&port, current_baud), ChunkStyle::Dim);
-        let mut stream =
-            match tokio_serial::SerialStream::open(&tokio_serial::new(&port, current_baud)) {
-                Ok(stream) => stream,
-                Err(err) => {
-                    ctx.emit_text(&connect_failed_notice(&port, &err), ChunkStyle::Error);
-                    ctx.emit_disconnected(&format!("{SERIAL_OPEN_FAILED_REASON_PREFIX}{err}"));
-                    if let Some(reply) = pending_baud_reply.take() {
-                        let _ = reply.send(Err(duthub_core::DeviceError::Invalid(format!(
-                            "failed to open {port} @ {current_baud}: {err}"
-                        ))));
-                    }
-                    // Report the initial open failure once and exit.
-                    // This avoids flooding the log when the port is already in use.
-                    // After a successful connection, use backoff for a disconnect or failed reopen.
-                    if !ever_opened {
-                        return;
-                    }
-                    attempt += 1;
-                    let backoff = reconnect_backoff(attempt, RECONNECT_BASE, RECONNECT_MAX);
-                    if let Some(cmd) = tokio::select! {
-                        () = ctx.reconnect_wait(backoff) => None,
-                        cmd = cmd_rx.recv() => Some(cmd),
-                    } {
-                        match cmd {
-                            None | Some(SessionCommand::Close) => return,
-                            Some(SessionCommand::SetBaud {
-                                baud: new_baud,
-                                reply,
-                            }) => {
-                                current_baud = new_baud;
-                                pending_baud_reply = reply;
-                                attempt = 0;
-                            }
-                            Some(SessionCommand::RefreshScreen) => {
-                                if let Some(snap) = vt
-                                    .tick_snapshot(Instant::now(), true, snapshot_max_rows)
-                                    .await
-                                {
-                                    ctx.emit_screen(snap);
-                                }
-                            }
-                            Some(_) => {}
-                        }
-                    }
-                    continue 'reconnect;
+        let stream = match tokio_serial::SerialStream::open(&tokio_serial::new(&port, current_baud))
+        {
+            Ok(stream) => stream,
+            Err(err) => {
+                ctx.emit_text(&connect_failed_notice(&port, &err), ChunkStyle::Error);
+                ctx.emit_disconnected(&format!("{SERIAL_OPEN_FAILED_REASON_PREFIX}{err}"));
+                if let Some(reply) = pending_baud_reply.take() {
+                    let _ = reply.send(Err(duthub_core::DeviceError::Invalid(format!(
+                        "failed to open {port} @ {current_baud}: {err}"
+                    ))));
                 }
-            };
+                // Report the initial open failure once and exit.
+                // This avoids flooding the log when the port is already in use.
+                // After a successful connection, use backoff for a disconnect or failed reopen.
+                if !ever_opened {
+                    return;
+                }
+                attempt += 1;
+                let backoff = reconnect_backoff(attempt, RECONNECT_BASE, RECONNECT_MAX);
+                if let Some(cmd) = tokio::select! {
+                    () = ctx.reconnect_wait(backoff) => None,
+                    cmd = cmd_rx.recv() => Some(cmd),
+                } {
+                    match cmd {
+                        None | Some(SessionCommand::Close) => return,
+                        Some(SessionCommand::SetBaud {
+                            baud: new_baud,
+                            reply,
+                        }) => {
+                            current_baud = new_baud;
+                            pending_baud_reply = reply;
+                            attempt = 0;
+                        }
+                        Some(SessionCommand::RefreshScreen) => {
+                            if let Some(snap) = vt
+                                .tick_snapshot(Instant::now(), true, snapshot_max_rows)
+                                .await
+                            {
+                                ctx.emit_screen(snap);
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
+                continue 'reconnect;
+            }
+        };
         attempt = 0;
         ever_opened = true;
         active_baud.store(current_baud, std::sync::atomic::Ordering::Release);
         opened_flag.store(true, std::sync::atomic::Ordering::Relaxed);
         ctx.emit_text(SERIAL_CONNECTED_NOTICE, ChunkStyle::Dim);
+        // Drop queued VT replies and stale OSC 3008 context from before reconnect.
+        while vt_reply_rx.try_recv().is_ok() {}
+        shadow_osc.reset();
+        let mut shadow_pending_agent = false;
+        let mut last_clear_epoch = clear_context_epoch.load(std::sync::atomic::Ordering::Acquire);
+        vt.clear_context().await;
         if let Some(reply) = pending_baud_reply.take() {
             let _ = reply.send(Ok(()));
         }
 
-        // Handle serial reads and snapshot ticks, and dispatch pending commands in order.
-        // Batch consecutive keyboard input that shares the same lease.
-        // If batching pulls another command from the queue, dispatch it from the pending list.
-        let mut buf = vec![0u8; READ_BUF];
-        let mut snapshot_tick = tokio::time::interval(SNAPSHOT_TICK);
-        snapshot_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut last_snapshot = None::<Instant>;
-        let mut pending = std::collections::VecDeque::new();
-        'event: loop {
-            let cmd = match pending.pop_front() {
-                Some(c) => c,
-                None => {
-                    tokio::select! {
-                        read = stream.read(&mut buf) => match read {
-                            Ok(0) => {
-                                ctx.emit_disconnected("device EOF");
-                                break 'event;
-                            }
-                            Ok(n) => {
-                                let span = tracing::info_span!("serial.receive", bytes = n);
-                                // Filter RX bytes through the garble log guard before disk/bus/VT.
-                                let raw = span.in_scope(|| ctx.emit_raw(&buf[..n]));
-                                let now = Instant::now();
-                                if let Some(vt_bytes) = raw.vt_bytes {
-                                    if last_snapshot
-                                        .is_none_or(|last| now.duration_since(last) >= SNAPSHOT_TICK)
-                                    {
-                                        if let Some(snap) = vt
-                                            .feed_and_snapshot(vt_bytes, snapshot_max_rows)
-                                            .instrument(span)
-                                            .await
-                                        {
-                                            ctx.emit_screen(snap);
-                                            screen_dirty = false;
-                                            last_snapshot = Some(now);
-                                            snapshot_tick.reset();
-                                        } else {
-                                            screen_dirty = true;
-                                        }
-                                    } else {
-                                        vt.feed(vt_bytes).instrument(span).await;
-                                        screen_dirty = true;
-                                    }
-                                } else if raw.force_snapshot {
-                                    if let Some(snap) = vt
-                                        .tick_snapshot(now, true, snapshot_max_rows)
-                                        .await
-                                    {
-                                        ctx.emit_screen(snap);
-                                        screen_dirty = false;
-                                        last_snapshot = Some(now);
-                                        snapshot_tick.reset();
-                                    } else {
-                                        screen_dirty = true;
-                                    }
-                                }
-                                continue 'event;
-                            }
-                            Err(err) => {
-                                ctx.emit_disconnected(&format!("read error: {err}"));
-                                break 'event;
-                            }
-                        },
-                        cmd = cmd_rx.recv() => match cmd {
-                            None | Some(SessionCommand::Close) => {
-                                let _ = stream.shutdown().await;
-                                return;
-                            }
-                            Some(c) => c,
-                        },
-                        _ = snapshot_tick.tick() => {
-                            if ctx.garble_needs_quiet_poll() {
-                                let quiet = ctx.poll_garble_quiet();
-                                if let Some(vt_bytes) = quiet.vt_bytes {
-                                    vt.feed(vt_bytes).await;
-                                    screen_dirty = true;
-                                } else if quiet.force_snapshot {
-                                    screen_dirty = true;
-                                }
-                            }
-                            if let Some(snap) = vt
-                                .tick_snapshot(Instant::now(), screen_dirty, snapshot_max_rows)
-                                .await
-                            {
-                                screen_dirty = false;
-                                ctx.emit_screen(snap);
-                                last_snapshot = Some(Instant::now());
-                                snapshot_tick.reset();
-                            }
-                            continue 'event;
-                        }
-                    }
-                }
+        let mut active_stream = stream;
+        loop {
+            let mut state = ConnectedState {
+                ctx: &ctx,
+                cmd_rx: &mut cmd_rx,
+                vt: &vt,
+                vt_reply_rx: &mut vt_reply_rx,
+                vt_reply_budget: &mut vt_reply_budget,
+                clear_context_epoch: &clear_context_epoch,
+                last_clear_epoch: &mut last_clear_epoch,
+                shadow_osc: &mut shadow_osc,
+                shadow_pending_agent: &mut shadow_pending_agent,
+                ending: &mut ending,
+                last_key_note: &mut last_key_note,
+                screen_dirty: &mut screen_dirty,
+                snapshot_max_rows,
+                port: &port,
+                current_baud,
             };
-            // Only an Agent's line is annotated: nobody typed it at the
-            // keyboard, while the heartbeat is duthub's own traffic.
-            let annotate = matches!(&cmd, SessionCommand::Write { annotate: true, .. });
-            match cmd {
-                // A close command pulled during batching follows the ordinary shutdown path.
-                SessionCommand::Close => {
-                    let _ = stream.shutdown().await;
-                    return;
-                }
-                SessionCommand::Write { text, lease, .. }
-                | SessionCommand::WriteHeartbeatBatch { text, lease, .. } => {
-                    let _io = ctx.begin_actor_io().await;
-                    // Confirm the lease generation immediately before writing to the UART.
-                    // Record a rejected write without touching the serial handle.
-                    if !ctx.admit_actor_write(&lease) {
-                        continue 'event;
-                    }
-                    // Apply the session ending to line writes, including MCP and heartbeat commands.
-                    let payload = ending.apply(&text);
-                    match stream.write_all(payload.as_bytes()).await {
-                        Ok(()) => {
-                            if annotate {
-                                // Record the Agent's line in `.log` and the event stream
-                                // without printing a duplicate `[TX]` row onto the VT screen.
-                                let _ = ctx.publish_tx(payload.as_bytes(), &text);
-                            } else {
-                                // Store the transmitted bytes and the TX note in the audit logs.
-                                // Only the device produces terminal echo.
-                                ctx.log_tx(payload.as_bytes(), &text);
-                            }
-                        }
-                        Err(err) => {
-                            ctx.emit_text(&format!("[serial] 写入失败: {err}"), ChunkStyle::Error);
-                        }
-                    }
-                }
-                SessionCommand::WriteBytes {
-                    bytes,
-                    lease,
-                    annotate,
-                } => {
-                    // Batch consecutive input under one lease into a single write transaction.
-                    // Each command already passed admission with the same lease context.
-                    // Recheck that context once for the batch. Keep other leases and command types
-                    // in the pending queue for ordered dispatch.
-                    let (batch, deferred) =
-                        absorb_keystrokes(&mut cmd_rx, bytes, lease.as_ref(), annotate);
-                    if let Some(other) = deferred {
-                        pending.push_back(other);
-                    }
-                    let merged = batch.concat();
-                    let _io = ctx.begin_actor_io().await;
-                    // Recheck the lease immediately before the combined write.
-                    if !ctx.admit_actor_write(&lease) {
-                        continue 'event;
-                    }
-                    // Write keyboard bytes as supplied, without an appended ending or local echo.
-                    let write = stream
-                        .write_all(&merged)
-                        .instrument(tracing::info_span!(
-                            "serial.key_write",
-                            bytes = merged.len()
-                        ))
-                        .await;
-                    match write {
-                        Ok(()) => {
-                            // Log original command boundaries even when the physical write is batched.
-                            for piece in &batch {
-                                ctx.log_keystrokes(piece);
-                            }
-                            // Record Agent control keys in `.log` and the event stream
-                            // without injecting a duplicate `[TX]` row onto the VT screen.
-                            if annotate && !merged.is_empty() {
-                                let now = Instant::now();
-                                if due_key_note(last_key_note.as_ref(), &merged, now) {
-                                    let _ = ctx.publish_tx(&merged, &tx_bytes_display(&merged));
-                                    last_key_note = Some((merged.clone(), now));
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            ctx.emit_text(&format!("[serial] 写入失败: {err}"), ChunkStyle::Error);
-                        }
-                    }
-                }
-                SessionCommand::Resize { cols, rows } => {
-                    if cols > 0 && rows > 0 {
-                        vt.resize(TermGrid::new(cols, rows)).await;
-                        screen_dirty = true;
-                    }
-                }
-                SessionCommand::ResetTerminal => {
-                    let snap = vt.reset_and_snapshot(snapshot_max_rows).await;
-                    // The detection window describes the byte stream, not the
-                    // screen; a manual reset starts a fresh judgement too.
-                    ctx.reset_garble();
-                    screen_dirty = false;
-                    ctx.emit_screen(snap);
-                    last_snapshot = Some(Instant::now());
-                    snapshot_tick.reset();
-                }
-                SessionCommand::ReadTerminalHistory { skip, reply } => {
-                    if !reply.is_closed() {
-                        vt.read_history(skip, reply).await;
-                    }
-                }
-                SessionCommand::Mark(label) => {
-                    // Record a segment marker in the logs and terminal stream without writing to the UART.
-                    ctx.emit_mark(&label);
-                }
-                SessionCommand::SetEnding(new_ending) => {
-                    // Apply line ending changes to line writes. The keyboard supplies its own Enter byte.
-                    ending = new_ending;
-                    ctx.emit_text(
-                        &format!("[serial] 行尾策略 → {}", new_ending.label()),
-                        ChunkStyle::Dim,
-                    );
-                }
-                SessionCommand::RefreshScreen => {
-                    let now = Instant::now();
-                    if let Some(snap) = vt.tick_snapshot(now, true, snapshot_max_rows).await {
-                        screen_dirty = false;
-                        ctx.emit_screen(snap);
-                        last_snapshot = Some(now);
-                        snapshot_tick.reset();
-                    } else {
-                        screen_dirty = true;
-                    }
-                }
-                SessionCommand::SetBaud {
-                    baud: new_baud,
+            match run_connected_stream(&mut active_stream, &mut state).await {
+                ConnectedExit::Close => return,
+                ConnectedExit::Disconnected => break,
+                ConnectedExit::Reopen {
+                    stream: reopened,
+                    new_baud,
                     reply,
                 } => {
                     let prev_baud = current_baud;
-                    let _ = stream.shutdown().await;
-                    drop(stream);
-                    ctx.emit_text(&connecting_notice(&port, new_baud), ChunkStyle::Dim);
-                    match tokio_serial::SerialStream::open(&tokio_serial::new(&port, new_baud)) {
-                        Ok(reopened) => {
-                            current_baud = new_baud;
-                            active_baud.store(new_baud, std::sync::atomic::Ordering::Release);
-                            ctx.reset_garble_for_baud(prev_baud, new_baud);
-                            ctx.emit_text(SERIAL_CONNECTED_NOTICE, ChunkStyle::Dim);
-                            stream = reopened;
-                            let now = Instant::now();
-                            if let Some(snap) = vt.tick_snapshot(now, true, snapshot_max_rows).await
-                            {
-                                screen_dirty = false;
-                                ctx.emit_screen(snap);
-                                last_snapshot = Some(now);
-                                snapshot_tick.reset();
-                            }
-                            if let Some(tx) = reply {
-                                let _ = tx.send(Ok(()));
-                            }
-                        }
-                        Err(err) => {
-                            ctx.emit_text(&connect_failed_notice(&port, &err), ChunkStyle::Error);
-                            let open_err = duthub_core::DeviceError::Invalid(format!(
-                                "failed to open {port} @ {new_baud}: {err}"
-                            ));
-                            // Restore the previous working handle when the adapter rejects `new_baud`.
-                            if let Ok(restored) = tokio_serial::SerialStream::open(
-                                &tokio_serial::new(&port, prev_baud),
-                            ) {
-                                ctx.emit_text(
-                                    &format!(
-                                        "[serial] reverted {port} back to {prev_baud} baud after reopen failure"
-                                    ),
-                                    ChunkStyle::Dim,
-                                );
-                                stream = restored;
-                                if let Some(tx) = reply {
-                                    let _ = tx.send(Err(open_err));
-                                }
-                            } else {
-                                if let Some(tx) = reply {
-                                    let _ = tx.send(Err(open_err));
-                                }
-                                continue 'reconnect;
-                            }
-                        }
+                    current_baud = new_baud;
+                    active_baud.store(new_baud, std::sync::atomic::Ordering::Release);
+                    while vt_reply_rx.try_recv().is_ok() {}
+                    shadow_osc.reset();
+                    shadow_pending_agent = false;
+                    last_clear_epoch =
+                        clear_context_epoch.load(std::sync::atomic::Ordering::Acquire);
+                    vt.clear_context().await;
+                    if new_baud != prev_baud {
+                        ctx.reset_garble_for_baud(prev_baud, new_baud);
+                        ctx.emit_text(SERIAL_CONNECTED_NOTICE, ChunkStyle::Dim);
+                    }
+                    active_stream = reopened;
+                    if let Some(snap) = vt
+                        .tick_snapshot(Instant::now(), true, snapshot_max_rows)
+                        .await
+                    {
+                        screen_dirty = false;
+                        ctx.emit_screen(snap);
+                    }
+                    if let Some(tx) = reply {
+                        let _ = tx.send(Ok(()));
                     }
                 }
             }
@@ -577,13 +821,331 @@ pub fn ports_hint() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Duration, Instant, KEY_NOTE_INTERVAL, connect_failed_notice, connecting_notice,
-        due_key_note,
+        ConnectedExit, ConnectedState, Duration, Instant, KEY_NOTE_INTERVAL, OscContextTracker,
+        SessionCommand, SessionCtx, VtReplyBudget, connect_failed_notice, connecting_notice,
+        due_key_note, run_connected_stream, shadow_advance_rx,
     };
+    use crate::bus::EventBus;
+    use crate::osc_context::SemanticProtocol;
+    use crate::session::LineEnding;
+    use crate::term::{VT_REPLY_MAX_PER_WINDOW, VT_REPLY_WINDOW, VtActor};
     use duthub_core::ipc::{
         SERIAL_CONNECT_FAILED_PREFIX, SERIAL_CONNECTED_NOTICE, SERIAL_CONNECTING_PREFIX,
-        SERIAL_OPEN_FAILED_REASON_PREFIX,
+        SERIAL_OPEN_FAILED_REASON_PREFIX, UiEvent,
     };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn ut_vt_reply_budget_caps_flood() {
+        let start = Instant::now();
+        let mut budget = VtReplyBudget::with_start(start);
+        for _ in 0..VT_REPLY_MAX_PER_WINDOW {
+            assert!(budget.allow(start));
+        }
+        assert!(!budget.allow(start));
+        assert!(budget.allow(start + VT_REPLY_WINDOW));
+    }
+
+    #[test]
+    fn ut_shadow_advance_rx_syncs_on_split_terminators_ris_and_expiry_not_csi() {
+        let mut tracker = OscContextTracker::new();
+        let mut pending = false;
+        assert!(!shadow_advance_rx(
+            &mut tracker,
+            &mut pending,
+            b"\x1b[32mplain green\x1b[0m"
+        ));
+        assert!(!shadow_advance_rx(
+            &mut tracker,
+            &mut pending,
+            b"\x1b]3008;start=s1;type=shell"
+        ));
+        // Split BEL terminator (contains no ESC).
+        assert!(shadow_advance_rx(&mut tracker, &mut pending, b"\x07"));
+        assert_eq!(
+            tracker.semantic_shell_protocol(),
+            Some(SemanticProtocol::Osc3008)
+        );
+        // Split UTF-8 C1 ST terminator (0xC2 0x9C, contains no ESC).
+        assert!(!shadow_advance_rx(
+            &mut tracker,
+            &mut pending,
+            b"\x1b]3008;start=c1;type=command"
+        ));
+        assert!(shadow_advance_rx(&mut tracker, &mut pending, b"\xc2\x9c"));
+        assert_eq!(tracker.semantic_shell_protocol(), None);
+        // Split ESC c RIS.
+        assert!(!shadow_advance_rx(&mut tracker, &mut pending, b"\x1b"));
+        assert!(shadow_advance_rx(&mut tracker, &mut pending, b"c"));
+
+        // >16 unprompted newlines expire stale shell prompt and force VT sync.
+        assert!(shadow_advance_rx(
+            &mut tracker,
+            &mut pending,
+            b"\x1b]3008;start=s2;type=shell\x07"
+        ));
+        assert_eq!(
+            tracker.semantic_shell_protocol(),
+            Some(SemanticProtocol::Osc3008)
+        );
+        assert!(!shadow_advance_rx(&mut tracker, &mut pending, &[b'\n'; 16]));
+        assert_eq!(
+            tracker.semantic_shell_protocol(),
+            Some(SemanticProtocol::Osc3008)
+        );
+        assert!(shadow_advance_rx(&mut tracker, &mut pending, b"\n"));
+        assert_eq!(tracker.semantic_shell_protocol(), None);
+    }
+
+    #[tokio::test]
+    async fn ut_run_connected_stream_orders_sync_drains_clear_epoch_suppresses_locked_replies_and_cancels_on_write_err()
+     {
+        use std::pin::Pin;
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        struct ToggleFailWriteStream<S> {
+            inner: S,
+            fail_writes: Arc<AtomicBool>,
+        }
+
+        impl<S: AsyncRead + Unpin> AsyncRead for ToggleFailWriteStream<S> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl<S: AsyncWrite + Unpin> AsyncWrite for ToggleFailWriteStream<S> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if self.fail_writes.load(Ordering::Acquire) {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "simulated tx error",
+                    )));
+                }
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let bus = Arc::new(EventBus::new(64));
+        let mut rx_bus = bus.subscribe();
+        let lease_mgr = Arc::new(duthub_core::lease::ControlLeaseManager::new(None));
+        let ctx = SessionCtx::new("dut-r", "sess-r", Arc::clone(&bus))
+            .with_lease_authority(Some(lease_mgr.clone()));
+        let proto = Arc::new(AtomicU8::new(0));
+        let clear_epoch = Arc::new(AtomicU64::new(0));
+        let (vt, mut vt_reply_rx) =
+            VtActor::spawn_with_replies_and_protocol(200, &proto, &clear_epoch);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let (mut device, session_duplex) = tokio::io::duplex(4096);
+        let fail_writes = Arc::new(AtomicBool::new(false));
+        let mut session_stream = ToggleFailWriteStream {
+            inner: session_duplex,
+            fail_writes: Arc::clone(&fail_writes),
+        };
+
+        let clear_epoch_task = Arc::clone(&clear_epoch);
+        let proto_task = Arc::clone(&proto);
+        let task = tokio::spawn(async move {
+            let mut budget = VtReplyBudget::new();
+            let mut last_clear = clear_epoch_task.load(Ordering::Acquire);
+            let mut shadow_osc = OscContextTracker::new();
+            let mut shadow_pending = false;
+            let mut ending = LineEnding::Lf;
+            let mut last_key_note = None;
+            let mut screen_dirty = false;
+            let mut state = ConnectedState {
+                ctx: &ctx,
+                cmd_rx: &mut cmd_rx,
+                vt: &vt,
+                vt_reply_rx: &mut vt_reply_rx,
+                vt_reply_budget: &mut budget,
+                clear_context_epoch: &clear_epoch_task,
+                last_clear_epoch: &mut last_clear,
+                shadow_osc: &mut shadow_osc,
+                shadow_pending_agent: &mut shadow_pending,
+                ending: &mut ending,
+                last_key_note: &mut last_key_note,
+                screen_dirty: &mut screen_dirty,
+                snapshot_max_rows: 100,
+                port: "DUPLEX",
+                current_baud: 115_200,
+            };
+            let exit = run_connected_stream(&mut session_stream, &mut state).await;
+            assert!(matches!(exit, ConnectedExit::Close));
+            drop(proto_task);
+            (last_clear, shadow_pending)
+        });
+
+        // 1. Split OSC 3008 across two chunks: protocol updates BEFORE SerialChunk arrives.
+        device
+            .write_all(b"\x1b]3008;start=s1;type=shell")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        device.write_all(b"\x07").await.unwrap();
+        loop {
+            let env = tokio::time::timeout(Duration::from_secs(2), rx_bus.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let UiEvent::SerialChunk { text, .. } = env.event
+                && text.contains('\x07')
+            {
+                assert_eq!(
+                    SemanticProtocol::from_u8(proto.load(Ordering::Acquire)),
+                    Some(SemanticProtocol::Osc3008)
+                );
+                break;
+            }
+        }
+
+        // 2. Advancing clear_context_epoch clears protocol directly (no manual proto.store(0)).
+        clear_epoch.fetch_add(1, Ordering::AcqRel);
+        cmd_tx.send(SessionCommand::RefreshScreen).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(proto.load(Ordering::Acquire), 0);
+
+        // 3. VT100 query reply is suppressed while Protected write-lock is active.
+        let _lease = lease_mgr
+            .acquire("dut-r", &duthub_core::lease::LeaseHolder::Gui, None)
+            .expect("acquire lease");
+        lease_mgr
+            .enter_protected("dut-r", "flash")
+            .expect("enter protected");
+        device.write_all(b"\x1b[5n").await.unwrap();
+        let mut reply_buf = [0u8; 16];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), device.read(&mut reply_buf))
+                .await
+                .is_err(),
+            "VT reply must be suppressed under Protected write lock"
+        );
+        lease_mgr.exit_protected("dut-r").expect("exit protected");
+
+        // 4. Once unlocked, VT100 query reply forwarding resumes normally.
+        device.write_all(b"\x1b[5n").await.unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(2), device.read(&mut reply_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply_buf[..n], b"\x1b[0n");
+
+        // 5. ResetTerminal resets semantic protocol back to 0.
+        device
+            .write_all(b"\x1b]3008;start=s2;type=shell\x07")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            SemanticProtocol::from_u8(proto.load(Ordering::Acquire)),
+            Some(SemanticProtocol::Osc3008)
+        );
+        cmd_tx.send(SessionCommand::ResetTerminal).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(proto.load(Ordering::Acquire), 0);
+
+        // 6. Simulated TX write error deterministically cancels pending_agent before close.
+        device
+            .write_all(b"\x1b]3008;start=s3;type=shell\x07")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        fail_writes.store(true, Ordering::Release);
+        cmd_tx
+            .send(SessionCommand::Write {
+                text: "uname -a".into(),
+                lease: None,
+                annotate: true,
+                osc_highlight: true,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cmd_tx.send(SessionCommand::Close).await.unwrap();
+        let (final_clear, final_pending) = task.await.unwrap();
+        assert_eq!(final_clear, 1);
+        assert!(!final_pending);
+    }
+
+    #[tokio::test]
+    async fn ut_sync_clear_if_needed_drains_queued_vt_reply_and_returns_changed() {
+        let bus = Arc::new(EventBus::new(16));
+        let ctx = SessionCtx::new("dut-d", "sess-d", bus);
+        let proto = Arc::new(AtomicU8::new(1));
+        let clear_epoch = Arc::new(AtomicU64::new(0));
+        let (vt, _) = VtActor::spawn_with_replies_and_protocol(100, &proto, &clear_epoch);
+        let (_cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        let (reply_tx, mut reply_rx) = mpsc::channel(4);
+        reply_tx.try_send(b"\x1b[0n".to_vec()).unwrap();
+
+        let mut budget = VtReplyBudget::new();
+        let mut last_clear = 0;
+        let mut shadow_osc = OscContextTracker::new();
+        shadow_osc.feed_with_events(b"\x1b]3008;start=s1;type=shell\x07", false, |_| {});
+        let mut shadow_pending = true;
+        let mut ending = LineEnding::Lf;
+        let mut last_key_note = None;
+        let mut screen_dirty = false;
+        let mut state = ConnectedState {
+            ctx: &ctx,
+            cmd_rx: &mut cmd_rx,
+            vt: &vt,
+            vt_reply_rx: &mut reply_rx,
+            vt_reply_budget: &mut budget,
+            clear_context_epoch: &clear_epoch,
+            last_clear_epoch: &mut last_clear,
+            shadow_osc: &mut shadow_osc,
+            shadow_pending_agent: &mut shadow_pending,
+            ending: &mut ending,
+            last_key_note: &mut last_key_note,
+            screen_dirty: &mut screen_dirty,
+            snapshot_max_rows: 100,
+            port: "DUPLEX",
+            current_baud: 115_200,
+        };
+
+        // Unchanged epoch returns false and preserves the queued reply.
+        assert!(!super::sync_clear_if_needed(&mut state).await);
+        assert!(state.shadow_osc.is_semantic_shell_ready());
+        assert!(*state.shadow_pending_agent);
+
+        // Advancing epoch returns true, resets shadow state, and drains the queued reply.
+        clear_epoch.fetch_add(1, Ordering::AcqRel);
+        assert!(super::sync_clear_if_needed(&mut state).await);
+        assert!(!state.shadow_osc.is_semantic_shell_ready());
+        assert!(!*state.shadow_pending_agent);
+        assert!(
+            state.vt_reply_rx.try_recv().is_err(),
+            "sync_clear_if_needed must drain queued VT replies when epoch advances"
+        );
+    }
 
     /// A key a repeat loop keeps sending is shown once per interval, while a
     /// different key is shown at once.

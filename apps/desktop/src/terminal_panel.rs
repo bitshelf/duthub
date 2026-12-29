@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use duthub_core::ipc::{GarbleLevel, GarbledStats, ScreenSnapshot};
+use duthub_core::ipc::{GarbleLevel, GarbledStats, ScreenSnapshot, TerminalContextSnapshot};
 use gpui_kit::component::Disableable;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
@@ -20,6 +20,7 @@ use gpui_kit::{
 use crate::components::copy_text;
 use crate::find::refresh_find as run_find_refresh;
 use crate::garble_ui::control_percent_text;
+use crate::highlight::active_agent_highlight;
 use crate::i18n;
 use crate::icons::icon;
 use crate::inputs::{FormBinding, In, text_field};
@@ -1597,6 +1598,11 @@ impl Workbench {
             .get(dut_id)
             .and_then(|b| b.snapshot.as_ref())
             .and_then(|s| s.baud_override.clone());
+        let terminal_context = self
+            .terminals
+            .get(dut_id)
+            .and_then(|b| b.snapshot.as_ref())
+            .and_then(|s| s.terminal_context.as_deref().cloned());
         let device_cursor_style = self
             .terminals
             .get(dut_id)
@@ -1787,13 +1793,15 @@ impl Workbench {
                     };
                     match buf.list_item(idx) {
                         Some(TerminalListItem::SnapshotRow { row, cursor_char }) => {
-                            let logical = buf.snapshot_logical_line_for_item(idx);
+                            let logical = buf.snapshot_logical_line_for_item(
+                                idx,
+                                active_agent_highlight(&this.compiled_highlight_rules),
+                                this.term_grid.map(|(cols, _)| cols),
+                            );
                             items.push(render_snapshot_row_item(
                                 idx,
                                 row,
-                                logical
-                                    .as_ref()
-                                    .map(|(text, range)| (text.as_str(), range.clone())),
+                                logical.as_ref(),
                                 cursor_char,
                                 &this.compiled_highlight_rules,
                                 effective_range,
@@ -1866,7 +1874,10 @@ impl Workbench {
         if let Some(bar) = find_bar {
             root = root.child(bar);
         }
-        root.child(
+        let osc_context_bar = terminal_context
+            .as_ref()
+            .and_then(|ctx| render_osc_context_bar(ctx, p).map(IntoElement::into_any_element));
+        let mut root = root.child(
             div()
                 .relative()
                 .flex()
@@ -1881,8 +1892,11 @@ impl Workbench {
                             .mode(ScrollbarMode::Always),
                     ),
                 ),
-        )
-        .into_any_element()
+        );
+        if let Some(bar) = osc_context_bar {
+            root = root.child(bar);
+        }
+        root.into_any_element()
     }
 
     pub(crate) fn render_terminal_ctx_menu(
@@ -2285,4 +2299,194 @@ fn dut_id_from_target(result: &anyhow::Result<serde_json::Value>) -> String {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_owned()
+}
+
+/// Format passive OSC 3008 context into compact breadcrumb labels for the terminal status bar.
+fn format_osc_context_breadcrumb(ctx: &TerminalContextSnapshot) -> Vec<(String, bool)> {
+    let mut parts = Vec::new();
+    if ctx.stack.len() > 1 {
+        let chain: Vec<&str> = ctx
+            .stack
+            .iter()
+            .filter_map(|frame| {
+                frame
+                    .container
+                    .as_deref()
+                    .or(frame.vm.as_deref())
+                    .or(frame.kind.as_deref())
+            })
+            .collect();
+        if !chain.is_empty() {
+            let accent = matches!(
+                ctx.kind.as_deref(),
+                Some("elevate" | "container" | "vm" | "remote")
+            );
+            parts.push((chain.join(" › "), accent));
+        }
+    } else if let Some(kind) = ctx.kind.as_deref() {
+        let accent = matches!(kind, "elevate" | "container" | "vm" | "remote");
+        parts.push((kind.to_owned(), accent));
+    }
+
+    match (ctx.user.as_deref(), ctx.hostname.as_deref()) {
+        (Some(user), Some(host)) => parts.push((format!("{user}@{host}"), false)),
+        (Some(user), None) => parts.push((user.to_owned(), false)),
+        (None, Some(host)) => parts.push((host.to_owned(), false)),
+        (None, None) => {}
+    }
+    if let Some(container) = ctx.container.as_deref()
+        && ctx.stack.len() <= 1
+    {
+        parts.push((
+            format!("{}:{container}", i18n::label("oscContextContainer")),
+            true,
+        ));
+    }
+    if let Some(vm) = ctx.vm.as_deref()
+        && ctx.stack.len() <= 1
+    {
+        parts.push((format!("{}:{vm}", i18n::label("oscContextVm")), true));
+    }
+    if let Some(cwd) = ctx.cwd.as_deref() {
+        parts.push((cwd.to_owned(), false));
+    }
+    if let Some(boot_id) = ctx.boot_id.as_deref() {
+        let short: String = boot_id.chars().take(8).collect();
+        parts.push((format!("{}:{short}", i18n::label("oscContextBoot")), false));
+    }
+    if let Some(exit) = ctx.last_exit.as_deref() {
+        let label = match exit {
+            "success" | "0" => i18n::label("oscContextExitOk"),
+            "failure" => i18n::label("oscContextExitFail"),
+            other => other,
+        };
+        let is_err = !matches!(exit, "success" | "0");
+        parts.push((format!("{}:{label}", i18n::label("oscContextExit")), is_err));
+    }
+    parts
+}
+
+fn render_osc_context_bar(ctx: &TerminalContextSnapshot, p: &Palette) -> Option<impl IntoElement> {
+    let parts = format_osc_context_breadcrumb(ctx);
+    if parts.is_empty() {
+        return None;
+    }
+    let mut bar = div()
+        .id("terminal-osc-context-bar")
+        .test_support()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(3.))
+        .bg(p.rail)
+        .border_t_1()
+        .border_color(p.line)
+        .text_xs()
+        .text_color(p.muted)
+        .child(
+            div()
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(p.text)
+                .child(i18n::label("oscContextLabel")),
+        );
+    for (text, accent) in parts {
+        let color = if accent { p.accent } else { p.muted };
+        bar = bar.child(div().text_color(color).child(SharedString::from(text)));
+    }
+    Some(bar)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_osc_context_breadcrumb;
+    use duthub_core::ipc::{TerminalContextFrame, TerminalContextSnapshot};
+
+    #[test]
+    fn ut_osc_context_breadcrumb_formats_nested_and_partial_contexts() {
+        let partial = TerminalContextSnapshot {
+            kind: Some("shell".into()),
+            user: Some("root".into()),
+            hostname: Some("debian13".into()),
+            cwd: Some("/etc".into()),
+            boot_id: Some("9c12abcd-0000-0000-0000-000000000001".into()),
+            depth: 1,
+            ..TerminalContextSnapshot::default()
+        };
+        let chips = format_osc_context_breadcrumb(&partial);
+        assert!(chips.iter().any(|(t, _)| t == "shell"));
+        assert!(chips.iter().any(|(t, _)| t == "root@debian13"));
+        assert!(chips.iter().any(|(t, _)| t == "/etc"));
+        assert!(chips.iter().any(|(t, _)| t.ends_with(":9c12abcd")));
+
+        // Numeric exit codes: "0" / "success" stay muted, non-zero codes accent as failures.
+        for ok_code in ["0", "success"] {
+            let ok_ctx = TerminalContextSnapshot {
+                last_exit: Some(ok_code.into()),
+                ..TerminalContextSnapshot::default()
+            };
+            let ok_chips = format_osc_context_breadcrumb(&ok_ctx);
+            assert!(
+                ok_chips
+                    .iter()
+                    .any(|(t, accent)| t.contains(':') && !accent),
+                "expected non-accented exit chip for {ok_code}: {ok_chips:?}"
+            );
+        }
+        for fail_code in ["1", "127", "failure"] {
+            let fail_ctx = TerminalContextSnapshot {
+                last_exit: Some(fail_code.into()),
+                ..TerminalContextSnapshot::default()
+            };
+            let fail_chips = format_osc_context_breadcrumb(&fail_ctx);
+            assert!(
+                fail_chips
+                    .iter()
+                    .any(|(t, accent)| t.contains(':') && *accent),
+                "expected accented exit chip for {fail_code}: {fail_chips:?}"
+            );
+        }
+
+        // Empty context yields no breadcrumb items.
+        assert_eq!(
+            format_osc_context_breadcrumb(&TerminalContextSnapshot::default()),
+            [] as [(String, bool); 0]
+        );
+
+        let nested = TerminalContextSnapshot {
+            kind: Some("elevate".into()),
+            user: Some("root".into()),
+            hostname: Some("rk3588".into()),
+            container: Some("edge".into()),
+            last_exit: Some("failure".into()),
+            depth: 2,
+            stack: vec![
+                TerminalContextFrame {
+                    id: "1".into(),
+                    kind: Some("shell".into()),
+                    ..TerminalContextFrame::default()
+                },
+                TerminalContextFrame {
+                    id: "2".into(),
+                    kind: Some("elevate".into()),
+                    container: Some("edge".into()),
+                    ..TerminalContextFrame::default()
+                },
+            ],
+            ..TerminalContextSnapshot::default()
+        };
+        let nested_chips = format_osc_context_breadcrumb(&nested);
+        assert!(
+            nested_chips
+                .iter()
+                .any(|(t, accent)| t == "shell › edge" && *accent)
+        );
+        let exit_prefix = format!("{}:", super::i18n::label("oscContextExit"));
+        assert!(
+            nested_chips
+                .iter()
+                .any(|(t, accent)| t.starts_with(&exit_prefix) && *accent)
+        );
+    }
 }

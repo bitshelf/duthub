@@ -85,6 +85,14 @@ Always execute the full 8-step flash flow (exact copy-paste commands in [`refere
 4. **Completion detection & timeout/stall recovery (NEVER blindly resend)**:
    - Shell commands: split sentinel so echo never matches prematurely: `{"dutId":"<id>","text":"uname -a; echo __OK_''DONE__\r","expect":"__OK_DONE__","timeoutMs":8000}`, or use `settleMs` (e.g. `800`).
    - On `matchedBy == "timeout"` or `stalled == true`: inspect `screenTail` or `serial_read(mode="screen")` first; wait with `serial_read(sinceSeq=...)` if still running, or interrupt cleanly with `serial_exec(keys=["ctrl+c"])`.
+5. **Terminal width sync (`resize`) after normal OS boot**:
+   - Once the DUT reaches a **normal Linux/Android userspace shell** (`root@<host>:~#`, `/ #`, `console:/ $` after boot completes), run `resize` before debugging to lift the serial `80×24` wrap/overwrite limit. Duthub's terminal natively answers VT100 DSR (`\033[6n`) and XTWINOPS (`\033[18t`) queries (no MCP resize tool is needed). On modern systemd `>= 257` boards, `dut_status.serial.terminalContext` (`type == "shell"` + changed `bootId`) provides an extra high-confidence signal; legacy Linux (Debian 11/12), Android, BusyBox/Buildroot, U-Boot, and RTOS consoles simply omit it.
+   - **Strict exclusions**: NEVER run `resize` or `stty` in U-Boot (`=>`, autoboot countdown), BootROM/MaskROM, Recovery/initramfs/rescue shells, `login:`/`Password:` prompts, streaming boot logs, or full-screen TUIs (`vi`/`top`/`less`).
+   - **Tiered fallback when `resize` is missing**:
+     1. `resize` or `busybox resize` (use `eval "$(resize)"` where the shell does not track `TIOCSWINSZ`).
+     2. Pure POSIX `sh` + `stty` VT100 DSR probe (`\033[6n` over the current console FD).
+     3. Zero-dependency `export COLUMNS=160 LINES=48; stty cols 160 rows 48 2>/dev/null || true` (or Python 3 `TIOCSWINSZ` ioctl). Never use bogus widths like `999`.
+   - **After reboot**: Re-run the resize step after any reboot/power-cycle/flash-reboot once a normal OS userspace shell returns. Exact copy-paste commands live in [`references/recipes.md`](references/recipes.md) (Section 5b); an optional client-side Claude Code `PostToolUse` reboot reminder hook lives in [`references/hooks.md`](references/hooks.md).
 
 ## Tool & Resource Quick Reference (All Parameters `camelCase`)
 
@@ -119,9 +127,10 @@ Always execute the full 8-step flash flow (exact copy-paste commands in [`refere
 | `duthub://domain/{domainId}/image/{filename}` | Resource | Shared domain firmware image metadata/content (≤4 MiB; use `GET /domain/{domainId}/image/{filename}` if larger). |
 | `duthub://workspace/{path}` | Resource | UTF-8 text or binary artifact under virtual workspace root `/` (≤4 MiB; use `workspace_read_text` or HTTP download if larger). |
 
-> **Full parameter schemas, HTTP troubleshooting, and copy-paste recipes**:
+> **Full parameter schemas, HTTP troubleshooting, hooks, and copy-paste recipes**:
 > - Parameters, error codes & HTTP troubleshooting: [`references/tools-and-errors.md`](references/tools-and-errors.md)
-> - Verified recipes (upload, 8-step flash, bulk log export, U-Boot intercept, ADB, feedback): [`references/recipes.md`](references/recipes.md)
+> - Verified recipes (upload, 8-step flash, bulk log export, resize, U-Boot intercept, ADB, feedback): [`references/recipes.md`](references/recipes.md)
+> - Optional client-side post-reboot `resize` reminder hook (Claude Code): [`references/hooks.md`](references/hooks.md)
 
 ## Security Red Lines & How to Write `agent_feedback`
 

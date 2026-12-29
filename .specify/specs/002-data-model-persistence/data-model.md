@@ -19,7 +19,7 @@ Defined at `crates/duthub-core/src/model.rs:12-58`:
 | `workspaceDir` | `Option<String>` | Omitted when `None` |
 | `dutStorageGib` | `Option<u32>` | Omitted when `None` |
 | `alerts` | `GlobalAlertSettings` | Omitted when default |
-| `agentAccess` | `AgentAccessSettings` | Omitted when default (`enabled = true`, `lanAccess = true`, `httpPort = 8797`, `leaseTtlSecs = 120`, `experimentalFileUploads = true`) `[crates/duthub-core/src/agent_access.rs:79-115,160-174]` |
+| `agentAccess` | `AgentAccessSettings` | Omitted when default (`enabled = true`, `lanAccess = true`, `httpPort = 8797`, `leaseTtlSecs = 120`, `experimentalFileUploads = true`) `[crates/duthub-core/src/agent_access.rs:134-166,224-244]` |
 | `serial` | `SerialSettings` | Omitted when default (includes optional `agentCommandMarker`, `agentRuleDismissed`) |
 
 ### `serial` (`SerialSettings`)
@@ -52,10 +52,12 @@ Defined at `crates/duthub-core/src/model.rs` (all default values omitted on seri
 | `scrollWithWheelClick` | `bool` | `true` |
 | `ctrlScrollChangesFontSize` | `bool` | `true` |
 | `scrollbackRows` | `Option<u32>` | `None` (effective default `500_000`, range `100..=10_000_000`) |
+| `agentCommandMarker` | `Option<String>` | `None` (effective default `"# [agent]"`); omitted when `None` |
+| `agentRuleDismissed` | `bool` | `false`; omitted when `false` |
 
 ### `tools.capture` (`CaptureSettings`)
 
-Defined at `crates/duthub-core/src/model.rs:566-590`:
+Defined at `crates/duthub-core/src/model.rs:1275-1299`:
 
 | JSON Key | Rust Type | Default / Rule |
 | --- | --- | --- |
@@ -68,7 +70,7 @@ Defined at `crates/duthub-core/src/model.rs:566-590`:
 
 ### `tools.download` (`ToolDownloadSettings`)
 
-Defined at `crates/duthub-core/src/model.rs:601-607`:
+Defined at `crates/duthub-core/src/model.rs:1310-1316`:
 
 - `proxy`: `DownloadProxySettings` (`off` | `env` | `custom` with `url`), omitted when default.
 - `urls`: `BTreeMap<String, String>` archive URL overrides, omitted when empty.
@@ -77,15 +79,15 @@ Defined at `crates/duthub-core/src/model.rs:601-607`:
 
 `DutsFile` and `SerialConfig` enforce `#[serde(deny_unknown_fields)]`; removed legacy keys such as `garbledByDut` fail deserialization with an explicit error (and `store::load_duts` backs up the incompatible file).
 
-Defined at `crates/duthub-core/src/model.rs:926-953`:
+Defined at `crates/duthub-core/src/model.rs:1640-1670`:
 
 | JSON Key | Rust Type | Notes |
 | --- | --- | --- |
 | `id` | `String` | Stable DUT identifier (never regenerated on rename) |
 | `name` | `String` | Display name |
-| `serial` | `SerialConfig` | `host`, `port`, `baud` (default `115200`), `format` (`8N1`), `disableLogPersistence` (default `false`, omitted when `false`), `highlightAgentCommands` (default `true`, omitted when `true`), `garbleGuard` (default `true`, omitted when `true`), optional `referenceLog`, `splitLogs`, `referenceSimilarity` |
+| `serial` | `SerialConfig` | `host`, `port`, `baud` (default `115200`), `format` (`8N1`), `disableLogPersistence` (default `false`, omitted when `false`), `highlightAgentCommands` (default `true`, omitted when `true`; enables native OSC 3008 / OSC 133 semantic span highlighting with fallback `# [agent]` marker tagging for single-line and safe non-heredoc multi-line POSIX shell commands), `garbleGuard` (default `true`, omitted when `true`), optional `referenceLog`, `splitLogs`, `referenceSimilarity` |
 | `adb` | `AdbConfig` | `mode`, `host`, `serial`, `tool` (`adb`/`hdc`) |
-| `relay` | `RelayConfig` | Tagged by `mode`: `disabled` \| `usb_serial` \| `usb_board` \| `snmp_pdu` `[crates/duthub-core/src/model.rs:1111-1135]` |
+| `relay` | `RelayConfig` | Tagged by `mode`: `disabled` \| `usb_serial` \| `usb_board` \| `snmp_pdu` `[crates/duthub-core/src/model.rs:1884-1908]` |
 | `mcp` | `McpConfig` | Tagged by `transport`: `streamable_http` \| `stdio` |
 | `a2a` | `DutA2aConfig` | Omitted when default |
 | `flash` | `FlashConfig` | Flash preset/tool configuration |
@@ -96,7 +98,7 @@ Defined at `crates/duthub-core/src/model.rs:926-953`:
 
 ### `OpenOcdConfig` (corrected from source)
 
-Defined at `crates/duthub-core/src/model.rs:958-982` (all default/empty fields skipped on serialize):
+Defined at `crates/duthub-core/src/model.rs:1675-1699` (all default/empty fields skipped on serialize):
 
 | JSON Key | Rust Type | Notes |
 | --- | --- | --- |
@@ -111,7 +113,7 @@ Defined at `crates/duthub-core/src/model.rs:958-982` (all default/empty fields s
 
 ### `HidConfig` (corrected from source)
 
-Defined at `crates/duthub-core/src/model.rs:994-1007` (all default/empty fields skipped on serialize):
+Defined at `crates/duthub-core/src/model.rs:1711-1724` (all default/empty fields skipped on serialize):
 
 | JSON Key | Rust Type | Notes |
 | --- | --- | --- |
@@ -124,8 +126,8 @@ Defined at `crates/duthub-core/src/model.rs:994-1007` (all default/empty fields 
 
 ### `RelayDriverKind` & `RelayChannels`
 
-- `RelayDriverKind` `[crates/duthub-core/src/model.rs:789-822]`: currently `Ch340` (`"CH340"`). `from_id` maps `""`, `"CH340"` (case-insensitive), and legacy `"usb-serial-relay"` to `Ch340`; unknown IDs return `None`.
-- `RelayChannels` `[crates/duthub-core/src/model.rs:1157-1165+]`: `power`, `reset`, optional `powerKey`, optional `download`, plus custom keys (`CustomRelayKey`: `id`, `name`, `description`, `channel`).
+- `RelayDriverKind` `[crates/duthub-core/src/model.rs:1503-1536]`: currently `Ch340` (`"CH340"`). `from_id` maps `""`, `"CH340"` (case-insensitive), and legacy `"usb-serial-relay"` to `Ch340`; unknown IDs return `None`.
+- `RelayChannels` `[crates/duthub-core/src/model.rs:1930-1940+]`: `power`, `reset`, optional `powerKey`, optional `download`, plus custom keys (`CustomRelayKey`: `id`, `name`, `description`, `channel`).
 
 ## `DutNode` Projection (`crates/duthub-core/src/node.rs`)
 

@@ -83,6 +83,11 @@ pub struct SessionHandle {
     pub opened_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Live active baud rate of the session (kept in sync on confirmed `SetBaud`).
     pub active_baud: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// Encoded active semantic shell protocol (`0` = none, `1` = OSC 3008, `2` = OSC 133).
+    pub(crate) semantic_shell_protocol: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// Monotonic epoch incremented on `clear_terminal_context` so queued VT commands
+    /// cannot resurrect stale semantic context when the session command channel is full.
+    pub(crate) clear_context_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// A manual reconnect wakes the backoff so the actor can retry immediately.
     /// The notifier retains one permit without a waiting actor.
     /// A request during an active connection can therefore wake the next backoff once.
@@ -236,6 +241,8 @@ pub fn spawn_session(
     let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(32);
     let reconnect_notify = Arc::new(Notify::new());
     let active_baud = Arc::new(std::sync::atomic::AtomicU32::new(spec.baud));
+    let semantic_shell_protocol = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let clear_context_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let ctx = SessionCtx::new(spec.dut_id, spec.session_id, bus)
         .with_logs(spec.logs.clone())
         .with_reconnect_notify(reconnect_notify.clone())
@@ -261,6 +268,8 @@ pub fn spawn_session(
                     std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
                 });
                 let active_baud_for_actor = Arc::clone(&active_baud);
+                let semantic_proto_for_actor = Arc::clone(&semantic_shell_protocol);
+                let clear_epoch_for_actor = Arc::clone(&clear_context_epoch);
                 tokio::spawn(crate::real::run_real_session(
                     ctx,
                     cmd_rx,
@@ -268,6 +277,8 @@ pub fn spawn_session(
                     baud,
                     flag,
                     active_baud_for_actor,
+                    semantic_proto_for_actor,
+                    clear_epoch_for_actor,
                     scrollback_rows,
                     snapshot_max_rows,
                 ))
@@ -296,6 +307,8 @@ pub fn spawn_session(
             .clone()
             .unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))),
         active_baud,
+        semantic_shell_protocol,
+        clear_context_epoch,
         reconnect_notify,
     };
     Ok((handle, cmd_tx))
@@ -417,6 +430,7 @@ mod tests {
                 text: text.to_string(),
                 lease: None,
                 annotate: false,
+                osc_highlight: false,
             })
         };
         // The new session starts with LF without setting a policy.

@@ -24,7 +24,7 @@ use gpui_kit::{
 
 use crate::capture_ui::{MonitorAction, MonitorEvent, MonitorPlacement, next};
 use crate::components::{BtnVariant, btn, copy_text, icon_btn, panel_head, pill, subtle};
-use crate::highlight::RowMatches;
+use crate::highlight::{RowMatches, active_agent_highlight};
 use crate::i18n;
 use crate::monitor_window::{MonitorNotice, MonitorNoticeKind, decode_render_image};
 use crate::pages::agent_panel::format_sandbox_status;
@@ -35,8 +35,9 @@ use crate::terminal_selection::{
 };
 use crate::terminal_view::{
     COPY_FLASH_DURATION, CopyFlash, CopyFlashVisual, SelectionVisual, arrow_escape_prefix,
-    prepare_paste_bytes, render_snapshot_row_item, resolve_cursor_visual, resolve_selection_colors,
-    serial_backspace_byte, terminal_col_for_x, terminal_row_height,
+    prepare_paste_bytes, render_snapshot_row_item, resolve_cursor_visual,
+    resolve_logical_line_highlight, resolve_selection_colors, serial_backspace_byte,
+    terminal_col_for_x, terminal_row_height,
 };
 use crate::theme::{MONO_FONT, Palette};
 use crate::workbench::Workbench;
@@ -1224,9 +1225,21 @@ impl Workbench {
             }));
 
         if let Some(screen) = &self.side_panel.shell_screen {
+            let agent_highlight = active_agent_highlight(&self.compiled_highlight_rules);
+            let shell_cols = self
+                .side_panel
+                .shell_grid
+                .map(|(cols, _)| usize::from(cols));
             let start = screen.rows.len().saturating_sub(SHELL_MAX_VISIBLE_ROWS);
             for (vis_idx, row) in screen.rows[start..].iter().enumerate() {
                 let abs_row = start + vis_idx;
+                let logical = resolve_logical_line_highlight(
+                    screen.rows.len(),
+                    abs_row,
+                    |i| screen.rows.get(i),
+                    agent_highlight,
+                    shell_cols,
+                );
                 let cursor_char = screen
                     .cursor_row
                     .and_then(|r| usize::try_from(r).ok())
@@ -1264,7 +1277,7 @@ impl Workbench {
                 term = term.child(render_snapshot_row_item(
                     vis_idx,
                     row,
-                    None,
+                    logical.as_ref(),
                     cursor_char,
                     &self.compiled_highlight_rules,
                     effective_range,

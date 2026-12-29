@@ -475,6 +475,55 @@ pub fn read(
     })
 }
 
+/// Read the unfinished line prefix immediately before `offset`, walking backward in
+/// bounded chunks up to `max_lookback` bytes and stopping at the previous `\r` or `\n`.
+///
+/// Used by paginated readers to prime cross-chunk ANSI/OSC stream strippers so an
+/// escape sequence split across a page boundary does not leak its trailing payload.
+pub fn read_line_prefix_before(
+    roots: &ArchiveRoots<'_>,
+    dut_id: &str,
+    segment_id: &str,
+    offset: u64,
+    max_lookback: u64,
+) -> std::io::Result<String> {
+    if offset == 0 || max_lookback == 0 {
+        return Ok(String::new());
+    }
+    let (id, path) = segment_files(roots, dut_id)
+        .into_iter()
+        .find(|(id, _)| id == segment_id)
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "Log segment not found")
+        })?;
+    let mut file = open_segment(roots, dut_id, &id, &path)?;
+    let size = file.metadata()?.len();
+    let end = offset.min(size);
+    let min_pos = end.saturating_sub(max_lookback);
+    let mut pos = end;
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut buf = [0u8; 8 * 1024];
+    while pos > min_pos {
+        let step_u64 = (pos - min_pos).min(buf.len() as u64);
+        let step = usize::try_from(step_u64).unwrap_or(buf.len());
+        let start = pos - step_u64;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buf[..step])?;
+        if let Some(rel) = buf[..step].iter().rposition(|&b| b == b'\n' || b == b'\r') {
+            chunks.push(buf[rel + 1..step].to_vec());
+            break;
+        }
+        chunks.push(buf[..step].to_vec());
+        pos = start;
+    }
+    let total: usize = chunks.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total);
+    for chunk in chunks.into_iter().rev() {
+        out.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::dut_folder;
@@ -621,5 +670,33 @@ mod tests {
         assert_eq!(dut_folder("NUL"), "_NUL");
         assert_eq!(dut_folder(".."), "DUT");
         assert_eq!(dut_folder("board/test"), "board_test");
+    }
+
+    #[test]
+    fn read_line_prefix_before_stops_at_previous_newline() {
+        use super::{ArchiveRoots, read_line_prefix_before};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join(".duthub").join("data");
+        let roots = ArchiveRoots::new(&archive, dir.path());
+        let target = crate::dut_artifacts::open_archive(dir.path(), "dut-1", "Board").unwrap();
+        let filename = "Board-001_20260918_114520.txt";
+        let seg_id = format!(
+            "dut/Board/{}/{filename}",
+            crate::dut_artifacts::SERIAL_LOGS_DIR
+        );
+        let content = b"first line\n\x1b]3008;start=1;cmdline=sec";
+        crate::dut_artifacts::create_new(&target, filename)
+            .unwrap()
+            .write_all(content)
+            .unwrap();
+        assert_eq!(
+            read_line_prefix_before(&roots, "dut-1", &seg_id, 0, 1024).unwrap(),
+            ""
+        );
+        let prefix =
+            read_line_prefix_before(&roots, "dut-1", &seg_id, content.len() as u64, 1024).unwrap();
+        assert_eq!(prefix, "\x1b]3008;start=1;cmdline=sec");
     }
 }

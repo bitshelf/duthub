@@ -238,6 +238,12 @@ pub trait LeaseAuthority: Send + Sync {
 
     /// Release the temporary lease. Expired or already released leases need no cleanup.
     fn release_temporary(&self, dut_id: &str, ctx: &WriteCtx);
+
+    /// Return `true` when the DUT is in a write-locked phase (`Protected`)
+    /// where even passive VT100 terminal query replies must not transmit on the UART.
+    fn is_write_locked(&self, _dut_id: &str) -> bool {
+        false
+    }
 }
 
 /// Lease phase used by the control status tool and GUI.
@@ -1416,6 +1422,9 @@ impl ControlLeaseManager {
 impl LeaseAuthority for ControlLeaseManager {
     fn serial_io(&self) -> &tokio::sync::RwLock<()> {
         &self.device_action
+    }
+    fn is_write_locked(&self, dut_id: &str) -> bool {
+        matches!(self.status(dut_id).phase, LeasePhase::Protected)
     }
     fn admit_write(
         &self,

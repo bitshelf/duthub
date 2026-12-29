@@ -1632,6 +1632,13 @@ impl McpServerCore {
         if let Some(override_info) = self.state.serial_baud_override(dut_id) {
             serial.insert("baudOverride".to_owned(), serde_json::json!(override_info));
         }
+        if let Some(ctx) = self.state.serial_terminal_context(dut_id) {
+            serial.insert("terminalContext".to_owned(), serde_json::json!(ctx));
+        }
+        serial.insert(
+            "agentHighlightMode".to_owned(),
+            serde_json::json!(self.state.agent_highlight_mode(dut_id).as_label()),
+        );
     }
 
     fn attach_serial_read_telemetry(&self, payload: &mut serde_json::Value, dut_id: &str) {
@@ -2337,11 +2344,21 @@ impl McpServerCore {
         } else {
             let result = self.state.serial_read(dut_id, 0, usize::MAX)?;
             let start = result.lines.len().saturating_sub(150);
-            let mut joined = String::new();
-            for line in &result.lines[start..] {
-                joined.push_str(&line.text);
+            let mut stripper = crate::keys::AnsiStreamStripper::new();
+            for line in &result.lines[..start] {
+                if !line.is_tx {
+                    stripper.feed_discard(&line.text);
+                }
             }
-            crate::keys::strip_ansi_escapes(&joined)
+            let mut cleaned = String::new();
+            for line in &result.lines[start..] {
+                if line.is_tx {
+                    cleaned.push_str(&line.text);
+                } else {
+                    cleaned.push_str(&stripper.push(&line.text));
+                }
+            }
+            crate::keys::collapse_cr_overwrites(&cleaned)
         };
         Some(match max_tail_lines {
             Some(max_lines) => tail_text_lines(&raw, max_lines),
@@ -3101,9 +3118,22 @@ impl McpServerCore {
             let mut cursor = args.since_seq;
             let mut session_id;
             let mut collected: Vec<crate::state::LogLineDto> = Vec::new();
-            let mut raw_buf = String::new();
+            let mut raw_no_osc_buf = String::new();
+            let mut clean_buf = String::new();
             let mut matched_by = "timeout";
 
+            let mut wait_stripper = crate::keys::AnsiStreamStripper::new();
+            let mut osc_stripper = crate::keys::AnsiStreamStripper::new_osc_only();
+            if cursor > 0
+                && let Some(full) = self.state.serial_read(&args.dut_id, 0, usize::MAX)
+            {
+                for line in &full.lines {
+                    if line.seq <= cursor && !line.is_tx {
+                        wait_stripper.feed_discard(&line.text);
+                        osc_stripper.feed_discard(&line.text);
+                    }
+                }
+            }
             loop {
                 let page_limit = if cursor == 0 { usize::MAX } else { 400 };
                 let Some(page) = self.state.serial_read(&args.dut_id, cursor, page_limit) else {
@@ -3115,11 +3145,19 @@ impl McpServerCore {
                 };
                 session_id = page.session_id;
                 cursor = page.last_seq;
-                for line in page.lines {
+                for mut line in page.lines {
                     // This side's own `[TX]` annotation stays in `lines` but never
                     // satisfies a wait pattern: the caller may have just sent it.
-                    if !line.is_tx && raw_buf.len() < 128 * 1024 {
-                        raw_buf.push_str(&line.text);
+                    if !line.is_tx {
+                        let no_osc = osc_stripper.push(&line.text);
+                        let clean_piece = wait_stripper.push(&line.text);
+                        if raw_no_osc_buf.len() < 128 * 1024 {
+                            raw_no_osc_buf.push_str(&no_osc);
+                        }
+                        if clean_buf.len() < 128 * 1024 {
+                            clean_buf.push_str(&clean_piece);
+                        }
+                        line.text = clean_piece;
                     }
                     collected.push(line);
                 }
@@ -3127,15 +3165,15 @@ impl McpServerCore {
                     let drop_n = collected.len() - limit;
                     collected.drain(..drop_n);
                 }
-                let cleaned = crate::keys::strip_ansi_escapes(&raw_buf);
+                let cleaned = crate::keys::collapse_cr_overwrites(&clean_buf);
                 if let Some(pat) = wait_for.as_deref()
-                    && (raw_buf.contains(pat) || cleaned.contains(pat))
+                    && (raw_no_osc_buf.contains(pat) || cleaned.contains(pat))
                 {
                     matched_by = "waitFor";
                     break;
                 }
                 if let Some(re) = wait_regex.as_ref()
-                    && matches_serial_regex(re, &raw_buf, &cleaned, "waitRegex")?
+                    && matches_serial_regex(re, &raw_no_osc_buf, &cleaned, "waitRegex")?
                 {
                     matched_by = "waitRegex";
                     break;
@@ -3148,7 +3186,6 @@ impl McpServerCore {
 
             let matched = matched_by != "timeout";
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            clean_log_lines(&mut collected);
             let mut payload = serde_json::json!({
                 "dut_id": args.dut_id,
                 "session_id": session_id,
@@ -3175,9 +3212,9 @@ impl McpServerCore {
             let tail = tail.clamp(1, 400);
             return match self.state.serial_read(&args.dut_id, 0, usize::MAX) {
                 Some(mut result) => {
+                    clean_log_lines(&mut result.lines);
                     let start = result.lines.len().saturating_sub(tail);
                     result.lines.drain(..start);
-                    clean_log_lines(&mut result.lines);
                     let mut payload =
                         serde_json::to_value(&result).unwrap_or(serde_json::Value::Null);
                     payload["sessionEpoch"] =
@@ -3196,7 +3233,17 @@ impl McpServerCore {
         let limit = args.limit.clamp(1, 400);
         match self.state.serial_read(&args.dut_id, args.since_seq, limit) {
             Some(mut result) => {
-                clean_log_lines(&mut result.lines);
+                let mut stripper = crate::keys::AnsiStreamStripper::new();
+                if args.since_seq > 0
+                    && let Some(full) = self.state.serial_read(&args.dut_id, 0, usize::MAX)
+                {
+                    for line in &full.lines {
+                        if line.seq <= args.since_seq && !line.is_tx {
+                            stripper.feed_discard(&line.text);
+                        }
+                    }
+                }
+                clean_log_lines_with(&mut result.lines, &mut stripper);
                 let mut payload = serde_json::to_value(&result).unwrap_or(serde_json::Value::Null);
                 payload["sessionEpoch"] = serde_json::json!(self.state.session_epoch(&args.dut_id));
                 payload["cursorReset"] = serde_json::json!(result.last_seq < args.since_seq);
@@ -3283,7 +3330,26 @@ impl McpServerCore {
         let mut page =
             duthub_core::log_archive::read(&roots, &args.dut_id, &args.segment_id, args.offset)
                 .map_err(|err| state_err(&err.to_string()))?;
-        page.text = crate::keys::strip_ansi_codes(&page.text);
+        let mut stripper = crate::keys::AnsiStreamStripper::new();
+        if args.offset > 0 {
+            // Bounded 1 MiB lookback guards against adversarial reads while covering huge lines.
+            match duthub_core::log_archive::read_line_prefix_before(
+                &roots,
+                &args.dut_id,
+                &args.segment_id,
+                args.offset,
+                1024 * 1024,
+            ) {
+                Ok(prefix) => stripper.feed_discard(&prefix),
+                Err(err) => tracing::debug!(
+                    dut_id = %args.dut_id,
+                    segment_id = %args.segment_id,
+                    %err,
+                    "Failed to read prefix for log_segment_read stripper priming"
+                ),
+            }
+        }
+        page.text = stripper.push(&page.text);
         Ok(Json(serde_json::json!(page)))
     }
 
@@ -4072,13 +4138,23 @@ impl McpServerCore {
         })))
     }
 
-    fn format_agent_command<'a>(&self, dut_id: &str, text: &'a str) -> std::borrow::Cow<'a, str> {
-        match self.state.agent_command_marker(dut_id) {
-            Some(marker) => match duthub_core::model::append_agent_command_marker(text, &marker) {
-                std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(text),
-                std::borrow::Cow::Owned(owned) => std::borrow::Cow::Owned(owned),
-            },
-            None => std::borrow::Cow::Borrowed(text),
+    fn format_agent_command<'a>(
+        &self,
+        dut_id: &str,
+        text: &'a str,
+    ) -> (std::borrow::Cow<'a, str>, bool) {
+        match self.state.agent_highlight_mode(dut_id) {
+            crate::state::AgentHighlightMode::Disabled => (std::borrow::Cow::Borrowed(text), false),
+            crate::state::AgentHighlightMode::SemanticOsc(_) => {
+                (std::borrow::Cow::Borrowed(text), true)
+            }
+            crate::state::AgentHighlightMode::Marker(marker) => {
+                let wire = match duthub_core::model::append_agent_command_marker(text, &marker) {
+                    std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(text),
+                    std::borrow::Cow::Owned(owned) => std::borrow::Cow::Owned(owned),
+                };
+                (wire, false)
+            }
         }
     }
 
@@ -4108,9 +4184,9 @@ impl McpServerCore {
                 Some(serde_json::json!({ "kind": "approval", "code": "MISSING" })),
             ));
         }
-        let wire_text = self.format_agent_command(&args.dut_id, &args.text);
+        let (wire_text, osc_highlight) = self.format_agent_command(&args.dut_id, &args.text);
         self.state
-            .serial_write(&args.dut_id, &wire_text, identity)
+            .serial_write_highlighted(&args.dut_id, &wire_text, identity, osc_highlight)
             .map_err(|e| state_err(&e))?;
         Ok(Json(serde_json::json!({ "ok": true, "status": "queued" })))
     }
@@ -6110,10 +6186,18 @@ impl McpServerCore {
         // Sequential multi-command execution under one acquired lease.
         if let Some(cmds) = batch_commands {
             let compiled_prompt = prompt_re.as_ref().expect("prompt_re compiled for commands");
-            let mut cursor = self
-                .state
-                .serial_read(&args.dut_id, 0, usize::MAX)
-                .map_or(0, |res| res.last_seq);
+            let mut batch_stripper = crate::keys::AnsiStreamStripper::new();
+            let mut cursor = match self.state.serial_read(&args.dut_id, 0, usize::MAX) {
+                Some(res) => {
+                    for line in &res.lines {
+                        if !line.is_tx {
+                            batch_stripper.feed_discard(&line.text);
+                        }
+                    }
+                    res.last_seq
+                }
+                None => 0,
+            };
             let mut results = Vec::with_capacity(cmds.len());
             for cmd in cmds {
                 let cmd_started = Instant::now();
@@ -6124,9 +6208,14 @@ impl McpServerCore {
                         .map_err(|e| state_err(&e))?;
                     std::borrow::Cow::Borrowed(cmd.as_str())
                 } else {
-                    let wire_cmd = self.format_agent_command(&args.dut_id, cmd);
+                    let (wire_cmd, osc_highlight) = self.format_agent_command(&args.dut_id, cmd);
                     self.state
-                        .serial_write(&args.dut_id, &wire_cmd, identity.clone())
+                        .serial_write_highlighted(
+                            &args.dut_id,
+                            &wire_cmd,
+                            identity.clone(),
+                            osc_highlight,
+                        )
                         .map_err(|e| state_err(&e))?;
                     wire_cmd
                 };
@@ -6135,6 +6224,7 @@ impl McpServerCore {
                         &args.dut_id,
                         &identity,
                         &mut cursor,
+                        &mut batch_stripper,
                         &echoed_cmd,
                         compiled_prompt,
                         auto_page,
@@ -6179,12 +6269,23 @@ impl McpServerCore {
             return Ok(Json(batch_resp));
         }
 
-        // Bookmark the current sequence BEFORE waking, resetting, or writing so
-        // no fast boot bytes or prompt replies are lost before the first poll.
-        let mut cursor = self
-            .state
-            .serial_read(&args.dut_id, 0, usize::MAX)
-            .map_or(0, |res| res.last_seq);
+        // Bookmark the current sequence AND prime stateful ANSI/OSC strippers BEFORE
+        // waking, resetting, or writing so mid-OSC 3008 sequences opened before `cursor`
+        // never leak into wait/expect matching or returned output.
+        let mut ansi_stripper = crate::keys::AnsiStreamStripper::new();
+        let mut osc_stripper = crate::keys::AnsiStreamStripper::new_osc_only();
+        let mut cursor = match self.state.serial_read(&args.dut_id, 0, usize::MAX) {
+            Some(res) => {
+                for line in &res.lines {
+                    if !line.is_tx {
+                        ansi_stripper.feed_discard(&line.text);
+                        osc_stripper.feed_discard(&line.text);
+                    }
+                }
+                res.last_seq
+            }
+            None => 0,
+        };
 
         // Optional idle-console wake CR before waiting for a prompt/banner.
         let mut payload_dispatched = false;
@@ -6199,9 +6300,10 @@ impl McpServerCore {
         // wrote. They confirm a send but are not device output: matching on
         // them would let the agent's own `rockusb 0 mmc 0` satisfy
         // `expect: "rockusb"`, and counting them would hide a silent device.
-        // `captured` keeps everything for the returned `output`; `device_text`
-        // and the returned byte count hold device output only.
-        let mut device_text = String::new();
+        // `captured` keeps ANSI-stripped output; `device_no_osc` and `device_clean`
+        // hold stripped device-only bytes for wait/expect matching without re-scanning.
+        let mut device_no_osc = String::new();
+        let mut device_clean = String::new();
         let append = |buffer: &mut String, text: &str| {
             if buffer.len() < MAX_CAPTURED_BYTES {
                 let remaining = MAX_CAPTURED_BYTES - buffer.len();
@@ -6219,19 +6321,26 @@ impl McpServerCore {
         let append_chunks = |state: &Arc<dyn McpState>,
                              dut_id: &str,
                              cursor: &mut u64,
+                             ansi_st: &mut crate::keys::AnsiStreamStripper,
+                             osc_st: &mut crate::keys::AnsiStreamStripper,
                              captured: &mut String,
-                             device_text: &mut String|
+                             dev_no_osc: &mut String,
+                             dev_clean: &mut String|
          -> usize {
             let mut added_bytes = 0usize;
             if let Some(page) = state.serial_read(dut_id, *cursor, 400) {
                 *cursor = page.last_seq;
                 for line in page.lines {
-                    append(captured, &line.text);
                     if line.is_tx {
+                        append(captured, &line.text);
                         continue;
                     }
                     added_bytes += line.text.len();
-                    append(device_text, &line.text);
+                    let no_osc = osc_st.push(&line.text);
+                    let clean = ansi_st.push(&line.text);
+                    append(captured, &clean);
+                    append(dev_no_osc, &no_osc);
+                    append(dev_clean, &clean);
                 }
             }
             added_bytes
@@ -6297,9 +6406,14 @@ impl McpServerCore {
                     .clone()
                     .or_else(|| args.text.clone())
                     .unwrap_or_else(|| "reboot\r".to_owned());
-                let wire_cmd = self.format_agent_command(&args.dut_id, &command);
+                let (wire_cmd, osc_highlight) = self.format_agent_command(&args.dut_id, &command);
                 self.state
-                    .serial_write(&args.dut_id, &wire_cmd, identity.clone())
+                    .serial_write_highlighted(
+                        &args.dut_id,
+                        &wire_cmd,
+                        identity.clone(),
+                        osc_highlight,
+                    )
                     .map_err(|e| state_err(&e))?;
                 dispatched_cmd = Some(wire_cmd.into_owned());
                 soft_reboot_sent = true;
@@ -6341,10 +6455,13 @@ impl McpServerCore {
                     &self.state,
                     &args.dut_id,
                     &mut cursor,
+                    &mut ansi_stripper,
+                    &mut osc_stripper,
                     &mut captured,
-                    &mut device_text,
+                    &mut device_no_osc,
+                    &mut device_clean,
                 );
-                if device_text.contains(wait_for) {
+                if device_no_osc.contains(wait_for) {
                     wait_matched = true;
                     break;
                 }
@@ -6377,13 +6494,18 @@ impl McpServerCore {
                     let interactive_wait = crate::prompt::subprompt_re()
                         .is_match(wait_for)
                         .unwrap_or(false);
-                    let wire_payload = if interactive_wait {
-                        std::borrow::Cow::Borrowed(payload)
+                    let (wire_payload, osc_highlight) = if interactive_wait {
+                        (std::borrow::Cow::Borrowed(payload), false)
                     } else {
                         self.format_agent_command(&args.dut_id, payload)
                     };
                     self.state
-                        .serial_write(&args.dut_id, &wire_payload, identity.clone())
+                        .serial_write_highlighted(
+                            &args.dut_id,
+                            &wire_payload,
+                            identity.clone(),
+                            osc_highlight,
+                        )
                         .map_err(|e| state_err(&e))?;
                     if args.send.is_some() {
                         dispatched_cmd = Some(wire_payload.into_owned());
@@ -6432,9 +6554,15 @@ impl McpServerCore {
                         .map_err(|e| state_err(&e))?;
                     dispatched_cmd = Some(payload.to_owned());
                 } else {
-                    let wire_payload = self.format_agent_command(&args.dut_id, payload);
+                    let (wire_payload, osc_highlight) =
+                        self.format_agent_command(&args.dut_id, payload);
                     self.state
-                        .serial_write(&args.dut_id, &wire_payload, identity.clone())
+                        .serial_write_highlighted(
+                            &args.dut_id,
+                            &wire_payload,
+                            identity.clone(),
+                            osc_highlight,
+                        )
                         .map_err(|e| state_err(&e))?;
                     dispatched_cmd = Some(wire_payload.into_owned());
                 }
@@ -6456,9 +6584,9 @@ impl McpServerCore {
             if !settle.is_zero() {
                 tokio::time::sleep(settle).await;
             }
-            let wire_then = self.format_agent_command(&args.dut_id, then_cmd);
+            let (wire_then, osc_highlight) = self.format_agent_command(&args.dut_id, then_cmd);
             self.state
-                .serial_write(&args.dut_id, &wire_then, identity.clone())
+                .serial_write_highlighted(&args.dut_id, &wire_then, identity.clone(), osc_highlight)
                 .map_err(|e| state_err(&e))?;
             payload_dispatched = true;
         }
@@ -6491,6 +6619,7 @@ impl McpServerCore {
                     &args.dut_id,
                     &identity,
                     &mut cursor,
+                    &mut ansi_stripper,
                     echoed_cmd,
                     compiled_prompt,
                     auto_page,
@@ -6513,23 +6642,26 @@ impl McpServerCore {
                     &self.state,
                     &args.dut_id,
                     &mut cursor,
+                    &mut ansi_stripper,
+                    &mut osc_stripper,
                     &mut captured,
-                    &mut device_text,
+                    &mut device_no_osc,
+                    &mut device_clean,
                 );
                 if added > 0 {
                     bytes_observed = bytes_observed.saturating_add(added);
                     last_rx_at = Some(Instant::now());
                 }
-                let cleaned = crate::keys::strip_ansi_escapes(&device_text);
+                let cleaned = crate::keys::collapse_cr_overwrites(&device_clean);
                 if let Some(expect) = expect_lit
-                    && (device_text.contains(expect) || cleaned.contains(expect))
+                    && (device_no_osc.contains(expect) || cleaned.contains(expect))
                 {
                     expect_matched = true;
                     matched_by = "expect";
                     break;
                 }
                 if let Some(re) = expect_regex.as_ref()
-                    && matches_serial_regex(re, &device_text, &cleaned, "expectRegex")?
+                    && matches_serial_regex(re, &device_no_osc, &cleaned, "expectRegex")?
                 {
                     expect_matched = true;
                     matched_by = "expectRegex";
@@ -6558,8 +6690,11 @@ impl McpServerCore {
                 &self.state,
                 &args.dut_id,
                 &mut cursor,
+                &mut ansi_stripper,
+                &mut osc_stripper,
                 &mut captured,
-                &mut device_text,
+                &mut device_no_osc,
+                &mut device_clean,
             );
         }
 
@@ -6569,8 +6704,7 @@ impl McpServerCore {
             && post_send_at.elapsed() >= stall_threshold;
 
         let duration_ms = u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let clean_output =
-            prompt_cleaned_output.unwrap_or_else(|| crate::keys::strip_ansi_codes(&captured));
+        let clean_output = prompt_cleaned_output.unwrap_or(captured);
         let mut response = serde_json::json!({
             "ok": true,
             "dutId": args.dut_id,
@@ -6893,6 +7027,7 @@ impl McpServerCore {
         dut_id: &str,
         identity: &WriteIdentity,
         cursor: &mut u64,
+        stripper: &mut crate::keys::AnsiStreamStripper,
         command: &str,
         prompt_re: &fancy_regex::Regex,
         auto_page: bool,
@@ -6912,7 +7047,8 @@ impl McpServerCore {
                         continue;
                     }
                     bytes_observed = bytes_observed.saturating_add(line.text.len());
-                    page_buf.push_str(&line.text);
+                    // Strip incrementally so mid-OSC state survives pre-cursor and pager clears.
+                    page_buf.push_str(&stripper.push(&line.text));
                 }
             }
 
@@ -7352,7 +7488,8 @@ fn matches_serial_regex(
     clean: &str,
     field: &str,
 ) -> Result<bool, rmcp::ErrorData> {
-    re.is_match(raw)
+    let raw_no_osc = crate::keys::strip_osc_sequences(raw);
+    re.is_match(&raw_no_osc)
         .and_then(|matched| {
             if matched {
                 Ok(true)
@@ -7392,12 +7529,21 @@ fn compile_bounded_regex(
         })
 }
 
-fn clean_log_lines(lines: &mut [crate::state::LogLineDto]) {
+fn clean_log_lines_with(
+    lines: &mut [crate::state::LogLineDto],
+    stripper: &mut crate::keys::AnsiStreamStripper,
+) {
     for line in lines {
-        if line.text.as_bytes().contains(&0x1b) {
-            line.text = crate::keys::strip_ansi_codes(&line.text);
+        if line.is_tx {
+            continue;
         }
+        line.text = stripper.push(&line.text);
     }
+}
+
+fn clean_log_lines(lines: &mut [crate::state::LogLineDto]) {
+    let mut stripper = crate::keys::AnsiStreamStripper::new();
+    clean_log_lines_with(lines, &mut stripper);
 }
 
 fn tail_text_lines(text: &str, max_lines: usize) -> String {
@@ -7947,12 +8093,184 @@ impl ServerHandler for McpServerCore {
         request: rmcp::model::ReadResourceRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ReadResourceResponse, rmcp::ErrorData> {
+        let principal = self.resolve_principal(&context)?;
+        self.read_resource_for_principal(principal, request.uri)
+            .await
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "required by rmcp ServerHandler trait signature"
+    )]
+    async fn list_prompts(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListPromptsResult, rmcp::ErrorData> {
+        let dut_arg = rmcp::model::PromptArgument::new("dutId")
+            .with_description("Target DUT ID from dut_list (optional; omit to discover first)")
+            .with_required(false);
+        let prompts = vec![
+            rmcp::model::Prompt::new(
+                "enter_flash_mode",
+                Some(
+                    "Guide the Agent to inspect relay bindings and put a DUT into Download/Loader mode in one shot.",
+                ),
+                Some(vec![
+                    dut_arg.clone(),
+                    rmcp::model::PromptArgument::new("mode")
+                        .with_description(
+                            "Target flash mode: download | loader (default: download)",
+                        )
+                        .with_required(false),
+                ]),
+            ),
+            rmcp::model::Prompt::new(
+                "capture_and_diagnose",
+                Some(
+                    "Guide the Agent to collect serial tail, segmented logs, screenshot PNG resource, and optional screen recording.",
+                ),
+                Some(vec![dut_arg.clone()]),
+            ),
+            rmcp::model::Prompt::new(
+                "read_dut_evidence",
+                Some(
+                    "Read-only diagnostic checklist: inspect DUT status, serial logs, files, and report findings.",
+                ),
+                Some(vec![dut_arg]),
+            ),
+        ];
+        Ok(rmcp::model::ListPromptsResult::with_all_items(prompts))
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "required by rmcp ServerHandler trait signature"
+    )]
+    async fn get_prompt(
+        &self,
+        request: rmcp::model::GetPromptRequestParams,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::GetPromptResponse, rmcp::ErrorData> {
+        let dut = request
+            .arguments
+            .as_ref()
+            .and_then(|m| m.get("dutId"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("<dutId>");
+        let mode = request
+            .arguments
+            .as_ref()
+            .and_then(|m| m.get("mode"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("loader");
+        let (description, text) = match request.name.as_str() {
+            "enter_flash_mode" => (
+                "Complete 7-step safe workflow for uploading, flashing, and verifying a DUT image",
+                format!(
+                    "Follow this 7-step sequence (all JSON keys are camelCase):\n\
+1. Preflight: call `dut_list` if `dutId` is unknown, then `dut_status` `{{\"dutId\":\"{dut}\"}}` to inspect `dutState`, `capabilities` (`flash`, `enterDownload`, `adb`, `reset`, `power`), `hardware`, `flashPresets`, and `transfer`.\n\
+2. Stage image: call `dut_files` `{{\"dutId\":\"{dut}\",\"category\":\"image\"}}` or `domain_files`. If absent, upload using `dut_status.transfer` (requires `flash` grant): `curl -T <local.img> <putUrl> -H 'Authorization: Bearer <TOKEN>' -H 'X-Content-SHA256: <sha256>'` (or tus 1.0.0), then re-check `dut_files(category=\"image\")`.\n\
+3. Acquire exclusive lease: call `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"acquire_lease\",\"sessionName\":\"flash-{mode}\",\"waitMs\":15000}}` and save `leaseId`.\n\
+4. Enter download mode (Agent-owned policy based on factual `dut_status.capabilities` and `hardware`; on multi-board benches, snapshot `flash_list` before and after entry to identify the newly appeared `targetId`):\n\
+   - If `capabilities.enterDownload == true`: `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"enter_download\",\"leaseId\":\"<leaseId>\"}}`.\n\
+   - If `capabilities.adb == true` AND `adb_list_devices` lists this DUT's serial as `device`: `adb_exec` `{{\"dutId\":\"{dut}\",\"op\":\"reboot_loader\",\"leaseId\":\"<leaseId>\"}}`.\n\
+   - Otherwise via serial (e.g. `serial_exec` with `reboot: \"reset\"` + bootloader interrupt keys, or shell command on a running board).\n\
+5. Confirm target in download mode: call read-only `flash_list` `{{\"dutId\":\"{dut}\"}}` and verify `inDownload == true` (note `targetId` when multiple flashable devices exist).\n\
+6. Flash image (set MCP HTTP timeout >= 300s): call `flash_update` `{{\"dutId\":\"{dut}\",\"fileId\":\"image/<image.img>\",\"presetId\":\"<optional-from-flashPresets>\",\"targetId\":\"<optional-targetId>\",\"leaseId\":\"<leaseId>\"}}`. If `leaseReleasedAfterProtected == true`, re-acquire a lease for follow-up control actions.\n\
+7. Verify boot & release lease: wait on boot logs via `serial_read` (or trigger `dut_control(action=\"reset\"|\"power_cycle\")` only if the board stays in download mode), confirm version via `adb_exec(op=\"shell\", command=\"uname -a\")`, and always finish with `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"release_lease\",\"leaseId\":\"<leaseId>\"}}`.\n\
+Never attempt to access host paths outside duthub's DUT directory or execute Windows host commands."
+                ),
+            ),
+            "capture_and_diagnose" => (
+                "Collect serial evidence, screenshot PNG resource, and optional recording",
+                format!(
+                    "Follow this exact sequence (camelCase arguments):\n\
+1. `dut_status` `{{\"dutId\":\"{dut}\"}}` to inspect serial, relay, heartbeat, and capabilities.\n\
+2. Read live serial via `duthub://dut/{dut}/serial/tail` (or `serial_read` `{{\"dutId\":\"{dut}\",\"tail\":150}}`).\n\
+3. Mark a log boundary if needed: `serial_exec` `{{\"dutId\":\"{dut}\",\"markLabel\":\"diag-checkpoint\"}}`, then read segments via `log_segments` `{{\"dutId\":\"{dut}\"}}`.\n\
+4. Capture a screenshot: `media_streams` `{{\"dutId\":\"{dut}\",\"op\":{{\"kind\":\"snapshot\"}}}}`, then read the returned `artifact.resourceUri` directly via `resources/read` to inspect the PNG.\n\
+5. For screen recording: `media_streams` `{{\"dutId\":\"{dut}\",\"op\":{{\"kind\":\"recordStart\"}}}}`, perform actions, then pair with `{{\"dutId\":\"{dut}\",\"op\":{{\"kind\":\"recordStop\",\"recordingId\":<id>}}}}`.\n\
+6. Notify the user on desktop if attention is needed: `notify_user` `{{\"dutId\":\"{dut}\",\"title\":\"...\",\"message\":\"...\",\"level\":\"warning\"}}`."
+                ),
+            ),
+            "read_dut_evidence" => (
+                "Read-only DUT evidence collection",
+                format!(
+                    "Collect evidence strictly via duthub MCP (all keys camelCase):\n\
+1. `dut_list` → `dut_status` `{{\"dutId\":\"{dut}\"}}`\n\
+2. Live logs: resource `duthub://dut/{dut}/serial/tail` or `serial_read` `{{\"dutId\":\"{dut}\",\"tail\":150}}`\n\
+3. Archived segments: `log_segments` `{{\"dutId\":\"{dut}\"}}` → read `resourceUri` or `log_segment_read`\n\
+4. Files/screenshots: `dut_files` `{{\"dutId\":\"{dut}\"}}` → read `resourceUri` (<=4 MiB) or `dut_file_read`."
+                ),
+            ),
+            other => {
+                return Err(rmcp::ErrorData::invalid_params(
+                    format!("Unknown prompt: {other}"),
+                    None,
+                ));
+            }
+        };
+        Ok(rmcp::model::GetPromptResponse::Complete(
+            rmcp::model::GetPromptResult::new(vec![rmcp::model::PromptMessage::new_text(
+                rmcp::model::Role::User,
+                text,
+            )])
+            .with_description(description),
+        ))
+    }
+
+    fn get_info(&self) -> InitializeResult {
+        let notify_scope = crate::i18n::notify_user_scope_note(self.state.locale());
+        let mut capabilities = rmcp::model::ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .enable_prompts()
+            .enable_tasks()
+            .enable_skills()
+            .build();
+        let extensions = capabilities.extensions.get_or_insert_with(Default::default);
+        if self.files_enabled() {
+            extensions.insert(
+                workflows::FILES.into(),
+                serde_json::Map::from_iter([("upload".into(), serde_json::json!({}))]),
+            );
+        }
+        InitializeResult::new(capabilities)
+        .with_server_info(Implementation::new("duthub", env!("CARGO_PKG_VERSION")))
+        .with_instructions(format!(
+            "duthub MCP for remote Linux & local Agents (all JSON arguments use camelCase: dutId, sinceSeq, markLabel, waitForPrompt, fileId, remotePath). Do NOT assume local filesystem access to the Windows host — read all logs, screenshots, recordings, and DUT files strictly via MCP Tools or duthub:// Resources.\n\
+SKILL & REFERENCES: If no local duthub skill is installed, call `skill_export` or read MCP resources `skill://duthub/SKILL.md`, `skill://duthub/references/tools-and-errors.md`, `skill://duthub/references/recipes.md`, and `skill://duthub/references/hooks.md` for full workflows and error recovery.\n\
+QUICK RECIPES (one-shot, zero guessing):\n\
+1. Discover & inspect: `domain_list` -> `dut_list` -> `dut_status` {{\"dutId\":\"<id>\"}} (check `dutState`, `capabilities` [effective = grant && hardware configured, including `enterDownload`], `grants`, `hardware`, `flashPresets`, `transfer`, `logsExport`, `relay.channels`, `adbSerial`). Use `domain_files` {{\"domainId\":\"<domainId>\",\"includeAncestors\":true}} to list shared firmware images across a domain and its ancestors.\n\
+2. Live/archived serial, bulk logs & screenshots (Tools OR Resources; ANSI highlight codes stripped automatically):\n\
+   - Live tail: resource `duthub://dut/{{dutId}}/serial/tail` OR `serial_read` {{\"dutId\":\"<id>\",\"tail\":100}} (track `sessionEpoch` to detect restarts).\n\
+   - Bulk logs: `log_export` {{\"dutId\":\"<id>\"}} (inline if <=256 KiB, or single HTTP GET on `downloadUrl`/`gzipDownloadUrl` with SHA-256); per-segment pagination via `log_segments` + `log_segment_read`. Always save Agent-side downloaded logs and transfer logs under `.duthub/logs/<dutId>/` in your workspace (never repo root or `/tmp`).\n\
+   - Screenshot/Recording: `media_streams` {{\"dutId\":\"<id>\",\"op\":{{\"kind\":\"snapshot\"}}}} (read returned PNG via `artifact.resourceUri`) or `recordStart`/`recordStop`.\n\
+   - Streaming file download: fetch staged images, recordings, screenshots, or any `dut_files` entry via HTTP `GET /dut/{{dutId}}/files/{{fileId}}` (Bearer, supports single-range `Range`, returns `X-Content-SHA256`, percent-encode non-ASCII segments).\n\
+   - Workspace virtual `/` files: treat `workDir` strictly as root `/`; call `workspace_list` (`{{\"path\":\"/\"}}`), `workspace_read_text` (`{{\"path\":\"/...\"}}`), or HTTP `GET /workspace/files/<path>` (Bearer). Dot-entries and out-of-root paths are forbidden.\n\
+3. Upload images, control board, ADB debug & flash (user-configured listeners with matching DUT grants):\n\
+   - Image upload (requires `flash` grant): stream `.img`/`.bin`/`.iso` per-DUT via `PUT /dut/{{dutId}}/image/{{filename}}` (or tus 1.0.0 `/dut/{{dutId}}/transfer`), or shared across a domain tree via `PUT /domain/{{domainId}}/image/{{filename}}` (or tus 1.0.0 `/domain/{{domainId}}/transfer`; downloadable by self and descendants via `GET /domain/{{domainId}}/image/{{filename}}`). Verify via `dut_files` {{\"dutId\":\"<id>\",\"category\":\"image\"}} (includes inherited shared images when `includeShared:true`) or `domain_files`. Uploading a different filename is allowed concurrently while flashing; uploading the same `activeFlashFile` returns `409 FILE_IN_USE` (per-DUT) or `409 IMAGE_IN_USE` (domain shared).\n\
+   - Hardware control: `dut_control` {{\"dutId\":\"<id>\",\"action\":\"reset\"|\"power_cycle\"|\"enter_download\"|\"custom_key\"}} (check `dut_status.capabilities` and `relay.keys` first; missing channels fail immediately with `RELAY_CHANNEL_NOT_CONFIGURED` listing `configuredChannels`).\n\
+   - Multi-Agent arbitration: concurrent calls auto-queue in FIFO order (`waitMs`, default 5000ms). For multi-step atomic flows (enter download mode -> flash -> verify), acquire a session lease via `dut_control` {{\"dutId\":\"<id>\",\"action\":\"acquire_lease\",\"sessionName\":\"...\",\"waitMs\":15000}}, pass `leaseId` to each step, and finish with `release_lease`. If access cannot be acquired (manual takeover, GUI holding control, another Agent busy, protected flash, or missing grant), duthub automatically raises a desktop human-intervention alert explaining why and returns `humanNotified`/`reason`/`holder` in error data (set `notifyOnBlocked: false` to probe silently).\n\
+   - Only `reset` wired: `serial_exec` {{\"dutId\":\"<id>\",\"reboot\":\"reset\",\"waitFor\":\"Hit any key\",\"send\":\"\\r\",\"thenSend\":\"<board-command>\\r\",\"timeoutMs\":15000}} or Linux `{{\"dutId\":\"<id>\",\"text\":\"reboot loader\\r\"}}`.\n\
+   - ADB debugging: `adb_exec` {{\"dutId\":\"<id>\",\"op\":\"shell\"|\"reboot\"|\"reboot_loader\"|\"logcat\"|\"push\"|\"pull\"}} (`push`/`pull` strictly fenced inside the DUT folder). On `ADB_DEVICE_OFFLINE` (or empty `adb_list_devices` with `hostHasUnboundAdbDevices: true`), do not retry-loop: notify operator via `notify_user` and fall back to `serial_exec`.\n\
+   - Flashing: check `dut_files(category=\"image\")` or `domain_files` (upload first if absent) -> `acquire_lease` -> enter download mode -> confirm via read-only `flash_list` (`inDownload`, `targetId`) -> `flash_update` (`fileId`: `image/<name>`, `domain:<domainId>/image/<name>`, or bare `<name>` resolved nearest-first; optional `presetId` from `dut_status.flashPresets` and explicit `targetId` on multi-board hosts) -> verify boot (or reset via `dut_control` if needed) -> `release_lease`.\n\
+4. Alert desktop user & structured feedback: `notify_user` {{\"message\":\"...\",\"title\":\"...\",\"level\":\"info|warning|error\",\"dutId\":\"<id>\"}}{notify_scope} (check `uiConnected` and stop retrying when `throttled`/`dedup`); `agent_feedback` (check `dut_files(category=\"feedback\")` first to avoid duplicates; one concise 4-part entry per issue, never include secrets or host paths).\n\
+SECURITY: File access is strictly confined inside duthub's work directory; host OS commands and out-of-root paths are forbidden."
+        ))
+    }
+}
+
+impl McpServerCore {
+    async fn read_resource_for_principal(
+        &self,
+        principal: Principal,
+        uri: String,
+    ) -> Result<rmcp::model::ReadResourceResponse, rmcp::ErrorData> {
         // Whole-file binary reads use the configurable `max_binary_resource_bytes`
         // field (default 4 MiB); text resources keep their fixed 256 KiB budget.
         const MAX_TEXT_RESOURCE_BYTES: usize = 256 * 1024;
-
-        let principal = self.resolve_principal(&context)?;
-        let uri = request.uri;
         if uri.starts_with("duthub://evidence/") {
             return self.read_export(&uri, &principal).await;
         }
@@ -8171,8 +8489,18 @@ impl ServerHandler for McpServerCore {
             };
             let start = result.lines.len().saturating_sub(150);
             let mut text = String::new();
+            let mut stripper = crate::keys::AnsiStreamStripper::new();
+            for line in &result.lines[..start] {
+                if !line.is_tx {
+                    stripper.feed_discard(&line.text);
+                }
+            }
             for line in &result.lines[start..] {
-                let clean = crate::keys::strip_ansi_codes(&line.text);
+                let clean = if line.is_tx {
+                    line.text.clone()
+                } else {
+                    stripper.push(&line.text)
+                };
                 if text.len() + clean.len() > MAX_TEXT_RESOURCE_BYTES {
                     break;
                 }
@@ -8194,10 +8522,11 @@ impl ServerHandler for McpServerCore {
             let roots = duthub_core::log_archive::resolve_roots(&dir, artifact_root.as_deref());
             let mut out = String::new();
             let mut offset = 0u64;
+            let mut stripper = crate::keys::AnsiStreamStripper::new();
             loop {
                 let page = duthub_core::log_archive::read(&roots, dut_id, segment_id, offset)
                     .map_err(|err| state_err(&err.to_string()))?;
-                let clean_page = crate::keys::strip_ansi_codes(&page.text);
+                let clean_page = stripper.push(&page.text);
                 if !clean_page.is_empty() {
                     let remaining = MAX_TEXT_RESOURCE_BYTES.saturating_sub(out.len());
                     if clean_page.len() <= remaining {
@@ -8273,169 +8602,6 @@ impl ServerHandler for McpServerCore {
         Err(rmcp::ErrorData::invalid_params(
             "Unknown duthub resource path; use serial/tail, logs/{segmentId}, or files/{fileId}",
             None,
-        ))
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "required by rmcp ServerHandler trait signature"
-    )]
-    async fn list_prompts(
-        &self,
-        _request: Option<rmcp::model::PaginatedRequestParams>,
-        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<rmcp::model::ListPromptsResult, rmcp::ErrorData> {
-        let dut_arg = rmcp::model::PromptArgument::new("dutId")
-            .with_description("Target DUT ID from dut_list (optional; omit to discover first)")
-            .with_required(false);
-        let prompts = vec![
-            rmcp::model::Prompt::new(
-                "enter_flash_mode",
-                Some(
-                    "Guide the Agent to inspect relay bindings and put a DUT into Download/Loader mode in one shot.",
-                ),
-                Some(vec![
-                    dut_arg.clone(),
-                    rmcp::model::PromptArgument::new("mode")
-                        .with_description(
-                            "Target flash mode: download | loader (default: download)",
-                        )
-                        .with_required(false),
-                ]),
-            ),
-            rmcp::model::Prompt::new(
-                "capture_and_diagnose",
-                Some(
-                    "Guide the Agent to collect serial tail, segmented logs, screenshot PNG resource, and optional screen recording.",
-                ),
-                Some(vec![dut_arg.clone()]),
-            ),
-            rmcp::model::Prompt::new(
-                "read_dut_evidence",
-                Some(
-                    "Read-only diagnostic checklist: inspect DUT status, serial logs, files, and report findings.",
-                ),
-                Some(vec![dut_arg]),
-            ),
-        ];
-        Ok(rmcp::model::ListPromptsResult::with_all_items(prompts))
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "required by rmcp ServerHandler trait signature"
-    )]
-    async fn get_prompt(
-        &self,
-        request: rmcp::model::GetPromptRequestParams,
-        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<rmcp::model::GetPromptResponse, rmcp::ErrorData> {
-        let dut = request
-            .arguments
-            .as_ref()
-            .and_then(|m| m.get("dutId"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("<dutId>");
-        let mode = request
-            .arguments
-            .as_ref()
-            .and_then(|m| m.get("mode"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("loader");
-        let (description, text) = match request.name.as_str() {
-            "enter_flash_mode" => (
-                "Complete 7-step safe workflow for uploading, flashing, and verifying a DUT image",
-                format!(
-                    "Follow this 7-step sequence (all JSON keys are camelCase):\n\
-1. Preflight: call `dut_list` if `dutId` is unknown, then `dut_status` `{{\"dutId\":\"{dut}\"}}` to inspect `dutState`, `capabilities` (`flash`, `enterDownload`, `adb`, `reset`, `power`), `hardware`, `flashPresets`, and `transfer`.\n\
-2. Stage image: call `dut_files` `{{\"dutId\":\"{dut}\",\"category\":\"image\"}}` or `domain_files`. If absent, upload using `dut_status.transfer` (requires `flash` grant): `curl -T <local.img> <putUrl> -H 'Authorization: Bearer <TOKEN>' -H 'X-Content-SHA256: <sha256>'` (or tus 1.0.0), then re-check `dut_files(category=\"image\")`.\n\
-3. Acquire exclusive lease: call `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"acquire_lease\",\"sessionName\":\"flash-{mode}\",\"waitMs\":15000}}` and save `leaseId`.\n\
-4. Enter download mode (Agent-owned policy based on factual `dut_status.capabilities` and `hardware`; on multi-board benches, snapshot `flash_list` before and after entry to identify the newly appeared `targetId`):\n\
-   - If `capabilities.enterDownload == true`: `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"enter_download\",\"leaseId\":\"<leaseId>\"}}`.\n\
-   - If `capabilities.adb == true` AND `adb_list_devices` lists this DUT's serial as `device`: `adb_exec` `{{\"dutId\":\"{dut}\",\"op\":\"reboot_loader\",\"leaseId\":\"<leaseId>\"}}`.\n\
-   - Otherwise via serial (e.g. `serial_exec` with `reboot: \"reset\"` + bootloader interrupt keys, or shell command on a running board).\n\
-5. Confirm target in download mode: call read-only `flash_list` `{{\"dutId\":\"{dut}\"}}` and verify `inDownload == true` (note `targetId` when multiple flashable devices exist).\n\
-6. Flash image (set MCP HTTP timeout >= 300s): call `flash_update` `{{\"dutId\":\"{dut}\",\"fileId\":\"image/<image.img>\",\"presetId\":\"<optional-from-flashPresets>\",\"targetId\":\"<optional-targetId>\",\"leaseId\":\"<leaseId>\"}}`. If `leaseReleasedAfterProtected == true`, re-acquire a lease for follow-up control actions.\n\
-7. Verify boot & release lease: wait on boot logs via `serial_read` (or trigger `dut_control(action=\"reset\"|\"power_cycle\")` only if the board stays in download mode), confirm version via `adb_exec(op=\"shell\", command=\"uname -a\")`, and always finish with `dut_control` `{{\"dutId\":\"{dut}\",\"action\":\"release_lease\",\"leaseId\":\"<leaseId>\"}}`.\n\
-Never attempt to access host paths outside duthub's DUT directory or execute Windows host commands."
-                ),
-            ),
-            "capture_and_diagnose" => (
-                "Collect serial evidence, screenshot PNG resource, and optional recording",
-                format!(
-                    "Follow this exact sequence (camelCase arguments):\n\
-1. `dut_status` `{{\"dutId\":\"{dut}\"}}` to inspect serial, relay, heartbeat, and capabilities.\n\
-2. Read live serial via `duthub://dut/{dut}/serial/tail` (or `serial_read` `{{\"dutId\":\"{dut}\",\"tail\":150}}`).\n\
-3. Mark a log boundary if needed: `serial_exec` `{{\"dutId\":\"{dut}\",\"markLabel\":\"diag-checkpoint\"}}`, then read segments via `log_segments` `{{\"dutId\":\"{dut}\"}}`.\n\
-4. Capture a screenshot: `media_streams` `{{\"dutId\":\"{dut}\",\"op\":{{\"kind\":\"snapshot\"}}}}`, then read the returned `artifact.resourceUri` directly via `resources/read` to inspect the PNG.\n\
-5. For screen recording: `media_streams` `{{\"dutId\":\"{dut}\",\"op\":{{\"kind\":\"recordStart\"}}}}`, perform actions, then pair with `{{\"dutId\":\"{dut}\",\"op\":{{\"kind\":\"recordStop\",\"recordingId\":<id>}}}}`.\n\
-6. Notify the user on desktop if attention is needed: `notify_user` `{{\"dutId\":\"{dut}\",\"title\":\"...\",\"message\":\"...\",\"level\":\"warning\"}}`."
-                ),
-            ),
-            "read_dut_evidence" => (
-                "Read-only DUT evidence collection",
-                format!(
-                    "Collect evidence strictly via duthub MCP (all keys camelCase):\n\
-1. `dut_list` → `dut_status` `{{\"dutId\":\"{dut}\"}}`\n\
-2. Live logs: resource `duthub://dut/{dut}/serial/tail` or `serial_read` `{{\"dutId\":\"{dut}\",\"tail\":150}}`\n\
-3. Archived segments: `log_segments` `{{\"dutId\":\"{dut}\"}}` → read `resourceUri` or `log_segment_read`\n\
-4. Files/screenshots: `dut_files` `{{\"dutId\":\"{dut}\"}}` → read `resourceUri` (<=4 MiB) or `dut_file_read`."
-                ),
-            ),
-            other => {
-                return Err(rmcp::ErrorData::invalid_params(
-                    format!("Unknown prompt: {other}"),
-                    None,
-                ));
-            }
-        };
-        Ok(rmcp::model::GetPromptResponse::Complete(
-            rmcp::model::GetPromptResult::new(vec![rmcp::model::PromptMessage::new_text(
-                rmcp::model::Role::User,
-                text,
-            )])
-            .with_description(description),
-        ))
-    }
-
-    fn get_info(&self) -> InitializeResult {
-        let notify_scope = crate::i18n::notify_user_scope_note(self.state.locale());
-        let mut capabilities = rmcp::model::ServerCapabilities::builder()
-            .enable_tools()
-            .enable_resources()
-            .enable_prompts()
-            .enable_tasks()
-            .enable_skills()
-            .build();
-        let extensions = capabilities.extensions.get_or_insert_with(Default::default);
-        if self.files_enabled() {
-            extensions.insert(
-                workflows::FILES.into(),
-                serde_json::Map::from_iter([("upload".into(), serde_json::json!({}))]),
-            );
-        }
-        InitializeResult::new(capabilities)
-        .with_server_info(Implementation::new("duthub", env!("CARGO_PKG_VERSION")))
-        .with_instructions(format!(
-            "duthub MCP for remote Linux & local Agents (all JSON arguments use camelCase: dutId, sinceSeq, markLabel, waitForPrompt, fileId, remotePath). Do NOT assume local filesystem access to the Windows host — read all logs, screenshots, recordings, and DUT files strictly via MCP Tools or duthub:// Resources.\n\
-SKILL & REFERENCES: If no local duthub skill is installed, call `skill_export` or read MCP resources `skill://duthub/SKILL.md`, `skill://duthub/references/tools-and-errors.md`, and `skill://duthub/references/recipes.md` for full workflows and error recovery.\n\
-QUICK RECIPES (one-shot, zero guessing):\n\
-1. Discover & inspect: `domain_list` -> `dut_list` -> `dut_status` {{\"dutId\":\"<id>\"}} (check `dutState`, `capabilities` [effective = grant && hardware configured, including `enterDownload`], `grants`, `hardware`, `flashPresets`, `transfer`, `logsExport`, `relay.channels`, `adbSerial`). Use `domain_files` {{\"domainId\":\"<domainId>\",\"includeAncestors\":true}} to list shared firmware images across a domain and its ancestors.\n\
-2. Live/archived serial, bulk logs & screenshots (Tools OR Resources; ANSI highlight codes stripped automatically):\n\
-   - Live tail: resource `duthub://dut/{{dutId}}/serial/tail` OR `serial_read` {{\"dutId\":\"<id>\",\"tail\":100}} (track `sessionEpoch` to detect restarts).\n\
-   - Bulk logs: `log_export` {{\"dutId\":\"<id>\"}} (inline if <=256 KiB, or single HTTP GET on `downloadUrl`/`gzipDownloadUrl` with SHA-256); per-segment pagination via `log_segments` + `log_segment_read`. Always save Agent-side downloaded logs and transfer logs under `.duthub/logs/<dutId>/` in your workspace (never repo root or `/tmp`).\n\
-   - Screenshot/Recording: `media_streams` {{\"dutId\":\"<id>\",\"op\":{{\"kind\":\"snapshot\"}}}} (read returned PNG via `artifact.resourceUri`) or `recordStart`/`recordStop`.\n\
-   - Streaming file download: fetch staged images, recordings, screenshots, or any `dut_files` entry via HTTP `GET /dut/{{dutId}}/files/{{fileId}}` (Bearer, supports single-range `Range`, returns `X-Content-SHA256`, percent-encode non-ASCII segments).\n\
-   - Workspace virtual `/` files: treat `workDir` strictly as root `/`; call `workspace_list` (`{{\"path\":\"/\"}}`), `workspace_read_text` (`{{\"path\":\"/...\"}}`), or HTTP `GET /workspace/files/<path>` (Bearer). Dot-entries and out-of-root paths are forbidden.\n\
-3. Upload images, control board, ADB debug & flash (user-configured listeners with matching DUT grants):\n\
-   - Image upload (requires `flash` grant): stream `.img`/`.bin`/`.iso` per-DUT via `PUT /dut/{{dutId}}/image/{{filename}}` (or tus 1.0.0 `/dut/{{dutId}}/transfer`), or shared across a domain tree via `PUT /domain/{{domainId}}/image/{{filename}}` (or tus 1.0.0 `/domain/{{domainId}}/transfer`; downloadable by self and descendants via `GET /domain/{{domainId}}/image/{{filename}}`). Verify via `dut_files` {{\"dutId\":\"<id>\",\"category\":\"image\"}} (includes inherited shared images when `includeShared:true`) or `domain_files`. Uploading a different filename is allowed concurrently while flashing; uploading the same `activeFlashFile` returns `409 FILE_IN_USE` (per-DUT) or `409 IMAGE_IN_USE` (domain shared).\n\
-   - Hardware control: `dut_control` {{\"dutId\":\"<id>\",\"action\":\"reset\"|\"power_cycle\"|\"enter_download\"|\"custom_key\"}} (check `dut_status.capabilities` and `relay.keys` first; missing channels fail immediately with `RELAY_CHANNEL_NOT_CONFIGURED` listing `configuredChannels`).\n\
-   - Multi-Agent arbitration: concurrent calls auto-queue in FIFO order (`waitMs`, default 5000ms). For multi-step atomic flows (enter download mode -> flash -> verify), acquire a session lease via `dut_control` {{\"dutId\":\"<id>\",\"action\":\"acquire_lease\",\"sessionName\":\"...\",\"waitMs\":15000}}, pass `leaseId` to each step, and finish with `release_lease`. If access cannot be acquired (manual takeover, GUI holding control, another Agent busy, protected flash, or missing grant), duthub automatically raises a desktop human-intervention alert explaining why and returns `humanNotified`/`reason`/`holder` in error data (set `notifyOnBlocked: false` to probe silently).\n\
-   - Only `reset` wired: `serial_exec` {{\"dutId\":\"<id>\",\"reboot\":\"reset\",\"waitFor\":\"Hit any key\",\"send\":\"\\r\",\"thenSend\":\"<board-command>\\r\",\"timeoutMs\":15000}} or Linux `{{\"dutId\":\"<id>\",\"text\":\"reboot loader\\r\"}}`.\n\
-   - ADB debugging: `adb_exec` {{\"dutId\":\"<id>\",\"op\":\"shell\"|\"reboot\"|\"reboot_loader\"|\"logcat\"|\"push\"|\"pull\"}} (`push`/`pull` strictly fenced inside the DUT folder). On `ADB_DEVICE_OFFLINE` (or empty `adb_list_devices` with `hostHasUnboundAdbDevices: true`), do not retry-loop: notify operator via `notify_user` and fall back to `serial_exec`.\n\
-   - Flashing: check `dut_files(category=\"image\")` or `domain_files` (upload first if absent) -> `acquire_lease` -> enter download mode -> confirm via read-only `flash_list` (`inDownload`, `targetId`) -> `flash_update` (`fileId`: `image/<name>`, `domain:<domainId>/image/<name>`, or bare `<name>` resolved nearest-first; optional `presetId` from `dut_status.flashPresets` and explicit `targetId` on multi-board hosts) -> verify boot (or reset via `dut_control` if needed) -> `release_lease`.\n\
-4. Alert desktop user & structured feedback: `notify_user` {{\"message\":\"...\",\"title\":\"...\",\"level\":\"info|warning|error\",\"dutId\":\"<id>\"}}{notify_scope} (check `uiConnected` and stop retrying when `throttled`/`dedup`); `agent_feedback` (check `dut_files(category=\"feedback\")` first to avoid duplicates; one concise 4-part entry per issue, never include secrets or host paths).\n\
-SECURITY: File access is strictly confined inside duthub's work directory; host OS commands and out-of-root paths are forbidden."
         ))
     }
 }
@@ -8905,6 +9071,10 @@ mod scope_tests {
             "{instructions}"
         );
         assert!(
+            instructions.contains("skill://duthub/references/hooks.md"),
+            "{instructions}"
+        );
+        assert!(
             instructions.contains("GET /dut/{dutId}/files/{fileId}"),
             "{instructions}"
         );
@@ -8960,5 +9130,1036 @@ mod flash_preflight_tests {
             None,
         );
         assert!(!empty.in_download);
+    }
+}
+
+#[cfg(test)]
+mod osc3008_telemetry_and_log_clean_tests {
+    use super::*;
+    use crate::state::{
+        AdbDeviceDto, ApprovalErr, ApprovalIssueResult, DutInfo, DutSummary, LogLineDto,
+        LogReadResult, McpState, ProcessResultDto,
+    };
+    use duthub_core::ipc::{TerminalContextFrame, TerminalContextSnapshot};
+
+    struct ContextStubState {
+        ctx: Option<TerminalContextSnapshot>,
+    }
+
+    impl McpState for ContextStubState {
+        fn list_duts(&self) -> Vec<DutSummary> {
+            Vec::new()
+        }
+
+        fn dut_info(&self, _dut_id: &str) -> Option<DutInfo> {
+            None
+        }
+
+        fn serial_read(
+            &self,
+            _dut_id: &str,
+            _since_seq: u64,
+            _limit: usize,
+        ) -> Option<LogReadResult> {
+            None
+        }
+
+        fn serial_write(
+            &self,
+            _dut_id: &str,
+            _text: &str,
+            _writer: duthub_core::lease::WriteIdentity,
+        ) -> Result<(), String> {
+            Err("unsupported in test".into())
+        }
+
+        fn serial_terminal_context(&self, _dut_id: &str) -> Option<TerminalContextSnapshot> {
+            self.ctx.clone()
+        }
+
+        fn adb_list(&self) -> Vec<AdbDeviceDto> {
+            Vec::new()
+        }
+
+        fn adb_shell(
+            &self,
+            _dut_id: &str,
+            _argv: &[String],
+            _writer: duthub_core::lease::WriteIdentity,
+        ) -> Result<ProcessResultDto, String> {
+            Err("unsupported in test".into())
+        }
+
+        fn control_power(
+            &self,
+            _dut_id: &str,
+            _on: bool,
+            _approval_token: &str,
+            _writer: duthub_core::lease::WriteIdentity,
+        ) -> Result<(), String> {
+            Err("unsupported in test".into())
+        }
+
+        fn control_reset(
+            &self,
+            _dut_id: &str,
+            _approval_token: &str,
+            _writer: duthub_core::lease::WriteIdentity,
+        ) -> Result<(), String> {
+            Err("unsupported in test".into())
+        }
+
+        fn control_power_key(
+            &self,
+            _dut_id: &str,
+            _long_press: bool,
+            _approval_token: &str,
+            _writer: duthub_core::lease::WriteIdentity,
+        ) -> Result<(), String> {
+            Err("unsupported in test".into())
+        }
+
+        fn approval_issue(
+            &self,
+            dut_id: &str,
+            action: &str,
+            _args_json: &str,
+        ) -> ApprovalIssueResult {
+            ApprovalIssueResult {
+                token: String::new(),
+                dut_id: dut_id.to_owned(),
+                action: action.to_owned(),
+                expires_in_secs: 0,
+            }
+        }
+
+        fn approval_validate(
+            &self,
+            _token: &str,
+            _dut_id: &str,
+            _action: &str,
+            _args_json: &str,
+        ) -> Result<(), ApprovalErr> {
+            Err(ApprovalErr {
+                kind: duthub_core::ApprovalError::Unknown,
+            })
+        }
+    }
+
+    fn make_test_server(ctx: Option<TerminalContextSnapshot>) -> McpServerCore {
+        let state = Arc::new(ContextStubState { ctx });
+        let audit = duthub_core::audit::AuditSink::memory();
+        let access = AccessContext::new(
+            duthub_core::agent_access::AgentAccessRuntime::from_settings_and_topology(
+                duthub_core::agent_access::AgentAccessSettings::default(),
+                duthub_core::domain::DomainTopology::default(),
+            ),
+            Arc::new(duthub_core::ControlLeaseManager::new(None)),
+            audit,
+        );
+        McpServerCore::new(state, Some(Arc::new(access)))
+    }
+
+    #[test]
+    fn ut_dut_status_serial_telemetry_includes_or_omits_terminal_context() {
+        let with_ctx = make_test_server(Some(TerminalContextSnapshot {
+            kind: Some("shell".into()),
+            user: Some("root".into()),
+            hostname: Some("debian13".into()),
+            cwd: Some("/root".into()),
+            boot_id: Some("boot-1234".into()),
+            depth: 1,
+            stack: vec![TerminalContextFrame {
+                id: "s1".into(),
+                kind: Some("shell".into()),
+                user: Some("root".into()),
+                hostname: Some("debian13".into()),
+                cwd: Some("/root".into()),
+                boot_id: Some("boot-1234".into()),
+                ..TerminalContextFrame::default()
+            }],
+            ..TerminalContextSnapshot::default()
+        }));
+        let mut payload = serde_json::json!({ "serial": {} });
+        with_ctx.attach_dut_status_serial_telemetry(&mut payload, "dut-a", 115_200);
+        assert_eq!(
+            payload["serial"]["terminalContext"]["hostname"],
+            serde_json::json!("debian13")
+        );
+        assert_eq!(
+            payload["serial"]["terminalContext"]["bootId"],
+            serde_json::json!("boot-1234")
+        );
+        assert_eq!(
+            payload["serial"]["agentHighlightMode"],
+            serde_json::json!("disabled")
+        );
+
+        let without_ctx = make_test_server(None);
+        let mut empty_payload = serde_json::json!({ "serial": {} });
+        without_ctx.attach_dut_status_serial_telemetry(&mut empty_payload, "dut-a", 115_200);
+        assert!(empty_payload["serial"].get("terminalContext").is_none());
+        assert_eq!(
+            empty_payload["serial"]["agentHighlightMode"],
+            serde_json::json!("disabled")
+        );
+    }
+
+    #[test]
+    fn ut_clean_log_lines_strips_split_osc3008_and_spoofed_prefixes() {
+        let mut lines = vec![
+            LogLineDto {
+                seq: 1,
+                text: "pre\x1b]3008;start=1;".into(),
+                is_tx: false,
+            },
+            LogLineDto {
+                seq: 2,
+                text: "[TX] echo hi".into(),
+                is_tx: true,
+            },
+            LogLineDto {
+                seq: 3,
+                text: "[TX] \x1b]3008;cmdline=secret\x07spoof".into(),
+                is_tx: false,
+            },
+            LogLineDto {
+                seq: 4,
+                text: "[mark] \x1b]3008;cmdline=secret\x07".into(),
+                is_tx: false,
+            },
+            LogLineDto {
+                seq: 5,
+                text: "type=shell;cwd=/tmp\x1b\\post".into(),
+                is_tx: false,
+            },
+        ];
+        // Line 3's BEL closes line 1's open OSC so `spoof` is plain text (no leaked `cmdline=`),
+        // line 4's spoofed `[mark] ` prefix is still stripped, and line 5's `ESC \` is stripped.
+        clean_log_lines(&mut lines);
+        assert_eq!(lines[0].text, "pre");
+        assert_eq!(lines[1].text, "[TX] echo hi");
+        assert_eq!(lines[2].text, "spoof");
+        assert_eq!(lines[3].text, "[mark] ");
+        assert_eq!(lines[4].text, "type=shell;cwd=/tmppost");
+
+        let mut spoof_only = vec![
+            LogLineDto {
+                seq: 1,
+                text: "[TX] \x1b]3008;cmdline=secret\x07ok".into(),
+                is_tx: false,
+            },
+            LogLineDto {
+                seq: 2,
+                text: "[mark] \x1b]3008;cmdline=secret\x07m".into(),
+                is_tx: false,
+            },
+        ];
+        clean_log_lines(&mut spoof_only);
+        assert_eq!(spoof_only[0].text, "[TX] ok");
+        assert_eq!(spoof_only[1].text, "[mark] m");
+    }
+
+    #[test]
+    fn ut_format_agent_command_respects_three_tier_highlight_mode() {
+        struct ModeStubState {
+            mode: crate::state::AgentHighlightMode,
+        }
+
+        impl McpState for ModeStubState {
+            fn list_duts(&self) -> Vec<DutSummary> {
+                Vec::new()
+            }
+            fn dut_info(&self, _dut_id: &str) -> Option<DutInfo> {
+                None
+            }
+            fn serial_read(
+                &self,
+                _dut_id: &str,
+                _since_seq: u64,
+                _limit: usize,
+            ) -> Option<LogReadResult> {
+                None
+            }
+            fn serial_write(
+                &self,
+                _dut_id: &str,
+                _text: &str,
+                _writer: duthub_core::lease::WriteIdentity,
+            ) -> Result<(), String> {
+                Err("unsupported".into())
+            }
+            fn agent_highlight_mode(&self, _dut_id: &str) -> crate::state::AgentHighlightMode {
+                self.mode.clone()
+            }
+            fn adb_list(&self) -> Vec<AdbDeviceDto> {
+                Vec::new()
+            }
+            fn adb_shell(
+                &self,
+                _dut_id: &str,
+                _argv: &[String],
+                _writer: duthub_core::lease::WriteIdentity,
+            ) -> Result<ProcessResultDto, String> {
+                Err("unsupported".into())
+            }
+            fn control_power(
+                &self,
+                _dut_id: &str,
+                _on: bool,
+                _approval_token: &str,
+                _writer: duthub_core::lease::WriteIdentity,
+            ) -> Result<(), String> {
+                Err("unsupported".into())
+            }
+            fn control_reset(
+                &self,
+                _dut_id: &str,
+                _approval_token: &str,
+                _writer: duthub_core::lease::WriteIdentity,
+            ) -> Result<(), String> {
+                Err("unsupported".into())
+            }
+            fn control_power_key(
+                &self,
+                _dut_id: &str,
+                _long_press: bool,
+                _approval_token: &str,
+                _writer: duthub_core::lease::WriteIdentity,
+            ) -> Result<(), String> {
+                Err("unsupported".into())
+            }
+            fn approval_issue(
+                &self,
+                dut_id: &str,
+                action: &str,
+                _args_json: &str,
+            ) -> ApprovalIssueResult {
+                ApprovalIssueResult {
+                    token: String::new(),
+                    dut_id: dut_id.to_owned(),
+                    action: action.to_owned(),
+                    expires_in_secs: 0,
+                }
+            }
+            fn approval_validate(
+                &self,
+                token: &str,
+                _dut_id: &str,
+                _action: &str,
+                _args_json: &str,
+            ) -> Result<(), ApprovalErr> {
+                if token == "tok-ok" {
+                    Ok(())
+                } else {
+                    Err(ApprovalErr {
+                        kind: duthub_core::ApprovalError::Unknown,
+                    })
+                }
+            }
+        }
+
+        let make = |mode: crate::state::AgentHighlightMode| {
+            let state = Arc::new(ModeStubState { mode });
+            let access = AccessContext::new(
+                duthub_core::agent_access::AgentAccessRuntime::from_settings_and_topology(
+                    duthub_core::agent_access::AgentAccessSettings::default(),
+                    duthub_core::domain::DomainTopology::default(),
+                ),
+                Arc::new(duthub_core::ControlLeaseManager::new(None)),
+                duthub_core::audit::AuditSink::memory(),
+            );
+            McpServerCore::new(state, Some(Arc::new(access)))
+        };
+
+        let osc = make(crate::state::AgentHighlightMode::SemanticOsc(
+            crate::state::SemanticHighlightProtocol::Osc3008,
+        ));
+        assert_eq!(
+            osc.format_agent_command("dut-a", "uname -a"),
+            (std::borrow::Cow::Borrowed("uname -a"), true)
+        );
+        let mut st = serde_json::json!({ "serial": {} });
+        osc.attach_dut_status_serial_telemetry(&mut st, "dut-a", 115_200);
+        assert_eq!(
+            st["serial"]["agentHighlightMode"],
+            serde_json::json!("osc3008")
+        );
+
+        let osc133 = make(crate::state::AgentHighlightMode::SemanticOsc(
+            crate::state::SemanticHighlightProtocol::Osc133,
+        ));
+        assert_eq!(
+            osc133.format_agent_command("dut-a", "uname -a"),
+            (std::borrow::Cow::Borrowed("uname -a"), true)
+        );
+        let mut st133 = serde_json::json!({ "serial": {} });
+        osc133.attach_dut_status_serial_telemetry(&mut st133, "dut-a", 115_200);
+        assert_eq!(
+            st133["serial"]["agentHighlightMode"],
+            serde_json::json!("osc133")
+        );
+
+        let marker = make(crate::state::AgentHighlightMode::Marker("# [agent]".into()));
+        let (wire, osc_flag) = marker.format_agent_command("dut-a", "uname -a");
+        assert_eq!(wire, "uname -a # [agent]");
+        assert!(!osc_flag);
+        let mut st_marker = serde_json::json!({ "serial": {} });
+        marker.attach_dut_status_serial_telemetry(&mut st_marker, "dut-a", 115_200);
+        assert_eq!(
+            st_marker["serial"]["agentHighlightMode"],
+            serde_json::json!("marker")
+        );
+
+        let off = make(crate::state::AgentHighlightMode::Disabled);
+        assert_eq!(
+            off.format_agent_command("dut-a", "uname -a"),
+            (std::borrow::Cow::Borrowed("uname -a"), false)
+        );
+        let mut st_off = serde_json::json!({ "serial": {} });
+        off.attach_dut_status_serial_telemetry(&mut st_off, "dut-a", 115_200);
+        assert_eq!(
+            st_off["serial"]["agentHighlightMode"],
+            serde_json::json!("disabled")
+        );
+    }
+
+    #[tokio::test]
+    async fn ut_handlers_enforce_highlight_routing_split_osc_stripping_and_wait_oracle_isolation() {
+        use std::path::PathBuf;
+        use std::sync::Mutex;
+
+        struct RecordingState {
+            mode: crate::state::AgentHighlightMode,
+            lines: Vec<LogLineDto>,
+            writes: Arc<Mutex<Vec<(String, bool)>>>,
+            archive_dir: PathBuf,
+            artifact_root: PathBuf,
+        }
+
+        impl McpState for RecordingState {
+            fn list_duts(&self) -> Vec<DutSummary> {
+                vec![DutSummary {
+                    dut_id: "dut-a".into(),
+                    name: "BoardA".into(),
+                    source: "device".into(),
+                    port: "COM1".into(),
+                    baud: 115_200,
+                    domain_id: "root".into(),
+                    domain_path: "/".into(),
+                }]
+            }
+            fn dut_info(&self, dut_id: &str) -> Option<DutInfo> {
+                (dut_id == "dut-a").then(|| DutInfo {
+                    dut_id: "dut-a".into(),
+                    name: "BoardA".into(),
+                    source: "device".into(),
+                    domain_id: "root".into(),
+                    domain_path: "/".into(),
+                    serial: crate::state::SerialBindInfo::default(),
+                    adb_serial: None,
+                    relay: None,
+                    captures: Vec::new(),
+                    mcp_label: None,
+                    session_lines: Some(self.lines.len() as u64),
+                })
+            }
+            fn serial_read(
+                &self,
+                dut_id: &str,
+                since_seq: u64,
+                limit: usize,
+            ) -> Option<LogReadResult> {
+                if dut_id != "dut-a" {
+                    return None;
+                }
+                let lines: Vec<LogLineDto> = self
+                    .lines
+                    .iter()
+                    .filter(|l| l.seq > since_seq)
+                    .take(limit)
+                    .cloned()
+                    .collect();
+                let last_seq = self.lines.last().map_or(since_seq, |l| l.seq);
+                Some(LogReadResult {
+                    dut_id: "dut-a".into(),
+                    session_id: Some("sess-a".into()),
+                    last_seq,
+                    lines,
+                })
+            }
+            fn serial_write(
+                &self,
+                _dut_id: &str,
+                text: &str,
+                _writer: duthub_core::lease::WriteIdentity,
+            ) -> Result<(), String> {
+                duthub_core::util::lock_unpoisoned(&self.writes).push((text.to_owned(), false));
+                Ok(())
+            }
+            fn serial_write_raw(
+                &self,
+                _dut_id: &str,
+                bytes: &[u8],
+                _writer: duthub_core::lease::WriteIdentity,
+            ) -> Result<(), String> {
+                duthub_core::util::lock_unpoisoned(&self.writes)
+                    .push((String::from_utf8_lossy(bytes).into_owned(), false));
+                Ok(())
+            }
+            fn serial_write_highlighted(
+                &self,
+                _dut_id: &str,
+                text: &str,
+                _writer: duthub_core::lease::WriteIdentity,
+                osc_highlight: bool,
+            ) -> Result<(), String> {
+                duthub_core::util::lock_unpoisoned(&self.writes)
+                    .push((text.to_owned(), osc_highlight));
+                Ok(())
+            }
+            fn agent_highlight_mode(&self, _dut_id: &str) -> crate::state::AgentHighlightMode {
+                self.mode.clone()
+            }
+            fn log_archive_dir(&self) -> Option<PathBuf> {
+                Some(self.archive_dir.clone())
+            }
+            fn dut_artifact_root(&self) -> Option<PathBuf> {
+                Some(self.artifact_root.clone())
+            }
+            fn adb_list(&self) -> Vec<AdbDeviceDto> {
+                Vec::new()
+            }
+            fn adb_shell(
+                &self,
+                _dut_id: &str,
+                _argv: &[String],
+                _writer: duthub_core::lease::WriteIdentity,
+            ) -> Result<ProcessResultDto, String> {
+                Err("unsupported".into())
+            }
+            fn control_power(
+                &self,
+                _dut_id: &str,
+                _on: bool,
+                _approval_token: &str,
+                _writer: duthub_core::lease::WriteIdentity,
+            ) -> Result<(), String> {
+                Err("unsupported".into())
+            }
+            fn control_reset(
+                &self,
+                _dut_id: &str,
+                _approval_token: &str,
+                _writer: duthub_core::lease::WriteIdentity,
+            ) -> Result<(), String> {
+                Err("unsupported".into())
+            }
+            fn control_power_key(
+                &self,
+                _dut_id: &str,
+                _long_press: bool,
+                _approval_token: &str,
+                _writer: duthub_core::lease::WriteIdentity,
+            ) -> Result<(), String> {
+                Err("unsupported".into())
+            }
+            fn approval_issue(
+                &self,
+                dut_id: &str,
+                action: &str,
+                _args_json: &str,
+            ) -> ApprovalIssueResult {
+                ApprovalIssueResult {
+                    token: String::new(),
+                    dut_id: dut_id.into(),
+                    action: action.into(),
+                    expires_in_secs: 0,
+                }
+            }
+            fn approval_validate(
+                &self,
+                token: &str,
+                _dut_id: &str,
+                _action: &str,
+                _args_json: &str,
+            ) -> Result<(), ApprovalErr> {
+                if token == "tok-ok" {
+                    Ok(())
+                } else {
+                    Err(ApprovalErr {
+                        kind: duthub_core::ApprovalError::Unknown,
+                    })
+                }
+            }
+        }
+
+        struct LiveSplitState {
+            mode: crate::state::AgentHighlightMode,
+            reads: std::sync::atomic::AtomicUsize,
+            writes: Arc<Mutex<Vec<(String, bool)>>>,
+        }
+        impl McpState for LiveSplitState {
+            fn list_duts(&self) -> Vec<DutSummary> {
+                Vec::new()
+            }
+            fn dut_info(&self, dut_id: &str) -> Option<DutInfo> {
+                (dut_id == "dut-live").then(|| DutInfo {
+                    dut_id: "dut-live".into(),
+                    name: "Live".into(),
+                    source: "device".into(),
+                    domain_id: "root".into(),
+                    domain_path: "/".into(),
+                    serial: crate::state::SerialBindInfo::default(),
+                    adb_serial: None,
+                    relay: None,
+                    captures: Vec::new(),
+                    mcp_label: None,
+                    session_lines: Some(1),
+                })
+            }
+            fn serial_read(
+                &self,
+                _dut_id: &str,
+                since_seq: u64,
+                _limit: usize,
+            ) -> Option<LogReadResult> {
+                let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let mut lines = Vec::new();
+                if since_seq == 0 {
+                    lines.push(LogLineDto {
+                        seq: 1,
+                        text: "pre\x1b]3008;start=1;cmdline=hid".into(),
+                        is_tx: false,
+                    });
+                } else if n >= 1 && since_seq == 1 {
+                    lines.push(LogLineDto {
+                        seq: 2,
+                        text: "den_secret\x07Password: ".into(),
+                        is_tx: false,
+                    });
+                }
+                let last_seq = lines.last().map_or(since_seq, |l| l.seq);
+                Some(LogReadResult {
+                    dut_id: "dut-live".into(),
+                    session_id: Some("sess-live".into()),
+                    last_seq,
+                    lines,
+                })
+            }
+            fn serial_write(
+                &self,
+                _dut_id: &str,
+                text: &str,
+                _writer: duthub_core::lease::WriteIdentity,
+            ) -> Result<(), String> {
+                duthub_core::util::lock_unpoisoned(&self.writes).push((text.to_owned(), false));
+                Ok(())
+            }
+            fn serial_write_highlighted(
+                &self,
+                _dut_id: &str,
+                text: &str,
+                _writer: duthub_core::lease::WriteIdentity,
+                osc_highlight: bool,
+            ) -> Result<(), String> {
+                duthub_core::util::lock_unpoisoned(&self.writes)
+                    .push((text.to_owned(), osc_highlight));
+                Ok(())
+            }
+            fn agent_highlight_mode(&self, _dut_id: &str) -> crate::state::AgentHighlightMode {
+                self.mode.clone()
+            }
+            fn adb_list(&self) -> Vec<AdbDeviceDto> {
+                Vec::new()
+            }
+            fn adb_shell(
+                &self,
+                _dut_id: &str,
+                _argv: &[String],
+                _writer: duthub_core::lease::WriteIdentity,
+            ) -> Result<ProcessResultDto, String> {
+                Err("unsupported".into())
+            }
+            fn control_power(
+                &self,
+                _dut_id: &str,
+                _on: bool,
+                _approval_token: &str,
+                _writer: duthub_core::lease::WriteIdentity,
+            ) -> Result<(), String> {
+                Err("unsupported".into())
+            }
+            fn control_reset(
+                &self,
+                _dut_id: &str,
+                _approval_token: &str,
+                _writer: duthub_core::lease::WriteIdentity,
+            ) -> Result<(), String> {
+                Err("unsupported".into())
+            }
+            fn control_power_key(
+                &self,
+                _dut_id: &str,
+                _long_press: bool,
+                _approval_token: &str,
+                _writer: duthub_core::lease::WriteIdentity,
+            ) -> Result<(), String> {
+                Err("unsupported".into())
+            }
+            fn approval_issue(
+                &self,
+                dut_id: &str,
+                action: &str,
+                _args_json: &str,
+            ) -> ApprovalIssueResult {
+                ApprovalIssueResult {
+                    token: String::new(),
+                    dut_id: dut_id.into(),
+                    action: action.into(),
+                    expires_in_secs: 0,
+                }
+            }
+            fn approval_validate(
+                &self,
+                _token: &str,
+                _dut_id: &str,
+                _action: &str,
+                _args_json: &str,
+            ) -> Result<(), ApprovalErr> {
+                Err(ApprovalErr {
+                    kind: duthub_core::ApprovalError::Unknown,
+                })
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let archive_dir = tmp.path().join(".duthub").join("data");
+        std::fs::create_dir_all(&archive_dir).unwrap();
+        let target =
+            duthub_core::dut_artifacts::open_archive(tmp.path(), "dut-a", "BoardA").unwrap();
+        // Build a >64 KiB log segment whose OSC 3008 sequence straddles byte 65_536.
+        let fname = "BoardA-001_20260918_114520.txt";
+        let seg_id = format!(
+            "dut/BoardA/{}/{fname}",
+            duthub_core::dut_artifacts::SERIAL_LOGS_DIR
+        );
+        let pad_len = 65_536 - "intro\n\x1b]3008;start=1;cmdline=sec".len();
+        let mut seg_body = Vec::with_capacity(66_000);
+        seg_body.extend_from_slice(&vec![b'a'; pad_len]);
+        seg_body[5] = b'\n';
+        seg_body.extend_from_slice(b"\x1b]3008;start=1;cmdline=secret_split\x07after\n");
+        let mut f = duthub_core::dut_artifacts::create_new(&target, fname).unwrap();
+        std::io::Write::write_all(&mut f, &seg_body).unwrap();
+        drop(f);
+
+        // Build >150 lines where line 10 starts an OSC 3008 sequence closed on line 11.
+        let mut lines = Vec::new();
+        for seq in 1..=160u64 {
+            let text = match seq {
+                5 => "head\x1b]3008;start=s0;cmdline=secret_tok\x07end\n".into(),
+                _ => format!("row-{seq}\n"),
+            };
+            lines.push(LogLineDto {
+                seq,
+                text,
+                is_tx: false,
+            });
+        }
+        // Make sure split spans the 150-line cutoff (index 10 = seq 11 out of 160).
+        lines[9].text = "open\x1b]3008;start=cut;cmdline=sec".into();
+        lines[10].text = "ret_cut\x1b\\visible\n".into();
+        lines.push(LogLineDto {
+            seq: 161,
+            text: "[TX] \x1b]3008;cmdline=spoof\x07clean\n".into(),
+            is_tx: false,
+        });
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(RecordingState {
+            mode: crate::state::AgentHighlightMode::SemanticOsc(
+                crate::state::SemanticHighlightProtocol::Osc3008,
+            ),
+            lines: lines.clone(),
+            writes: Arc::clone(&writes),
+            archive_dir: archive_dir.clone(),
+            artifact_root: tmp.path().to_path_buf(),
+        });
+        let server = McpServerCore::new(state, None);
+
+        // 1. Handler-level serial_write routes through serial_write_highlighted with osc_highlight = true.
+        server
+            .serial_write(
+                Parameters(SerialWriteArgs {
+                    dut_id: "dut-a".into(),
+                    text: "uname -a".into(),
+                    approval_token: Some("tok-ok".into()),
+                    lease_id: None,
+                }),
+                CurrentPrincipal(Principal::LocalAdmin),
+            )
+            .expect("serial_write ok");
+        assert_eq!(
+            duthub_core::util::lock_unpoisoned(&writes).as_slice(),
+            &[("uname -a".to_owned(), true)]
+        );
+
+        // 2. serial_read(since_seq=10) primes stripper so line 11 never leaks OSC tail.
+        let since_res = server
+            .serial_read(
+                Parameters(SerialReadArgs {
+                    dut_id: "dut-a".into(),
+                    since_seq: 10,
+                    limit: 5,
+                    tail: None,
+                    mode: None,
+                    wait_for: None,
+                    wait_regex: None,
+                    timeout_ms: None,
+                }),
+                CurrentPrincipal(Principal::LocalAdmin),
+            )
+            .await
+            .unwrap();
+        assert_eq!(since_res.0["lines"][0]["text"], "visible\n");
+
+        // 3. serial_read(waitFor="secret_tok") and cross-since_seq waitFor="ret_cut" must NOT match.
+        let wait_res = server
+            .serial_read(
+                Parameters(SerialReadArgs {
+                    dut_id: "dut-a".into(),
+                    since_seq: 0,
+                    limit: 20,
+                    tail: None,
+                    mode: None,
+                    wait_for: Some("secret_tok".into()),
+                    wait_regex: None,
+                    timeout_ms: Some(100),
+                }),
+                CurrentPrincipal(Principal::LocalAdmin),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wait_res.0["matched"], serde_json::json!(false));
+
+        let wait_split_res = server
+            .serial_read(
+                Parameters(SerialReadArgs {
+                    dut_id: "dut-a".into(),
+                    since_seq: 10,
+                    limit: 20,
+                    tail: None,
+                    mode: None,
+                    wait_for: Some("ret_cut".into()),
+                    wait_regex: None,
+                    timeout_ms: Some(100),
+                }),
+                CurrentPrincipal(Principal::LocalAdmin),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wait_split_res.0["matched"], serde_json::json!(false));
+
+        // 4. serial/tail resource primes stripper across the 150-line cutoff and strips spoofed `[TX]`.
+        let tail_res = server
+            .read_resource_for_principal(
+                Principal::LocalAdmin,
+                "duthub://dut/dut-a/serial/tail".into(),
+            )
+            .await
+            .unwrap();
+        let rmcp::model::ReadResourceResponse::Complete(tail_complete) = tail_res else {
+            panic!("expected Complete resource response for serial/tail");
+        };
+        let tail_json = serde_json::to_value(tail_complete).unwrap().to_string();
+        assert!(!tail_json.contains("ret_cut"), "{tail_json}");
+        assert!(!tail_json.contains("spoof"), "{tail_json}");
+        assert!(tail_json.contains("[TX] clean"), "{tail_json}");
+
+        // 5. log_segment_read(offset > 0 mid-OSC) and logs/{segmentId} across 64 KiB page boundary.
+        let mid_offset = 65_536u64;
+        let page = server
+            .log_segment_read(
+                Parameters(LogSegmentReadArgs {
+                    dut_id: "dut-a".into(),
+                    segment_id: seg_id.clone(),
+                    offset: mid_offset,
+                }),
+                CurrentPrincipal(Principal::LocalAdmin),
+            )
+            .unwrap();
+        assert_eq!(page.0["text"], "after\n");
+
+        let log_res = server
+            .read_resource_for_principal(
+                Principal::LocalAdmin,
+                format!("duthub://dut/dut-a/logs/{seg_id}"),
+            )
+            .await
+            .unwrap();
+        let rmcp::model::ReadResourceResponse::Complete(log_complete) = log_res else {
+            panic!("expected Complete resource response for logs/");
+        };
+        let log_json = serde_json::to_value(log_complete).unwrap().to_string();
+        assert!(!log_json.contains("secret_split"), "{log_json}");
+        assert!(log_json.contains("after"), "{log_json}");
+
+        // 6. serial_exec handler routing under Marker mode, raw=true, and expect/expectRegex oracle isolation.
+        let marker_writes = Arc::new(Mutex::new(Vec::new()));
+        let marker_state = Arc::new(RecordingState {
+            mode: crate::state::AgentHighlightMode::Marker("# [agent]".into()),
+            lines,
+            writes: Arc::clone(&marker_writes),
+            archive_dir,
+            artifact_root: tmp.path().to_path_buf(),
+        });
+        let marker_server = McpServerCore::new(marker_state, None);
+        let exec_res = marker_server
+            .serial_exec(
+                Parameters(SerialExecArgs {
+                    dut_id: "dut-a".into(),
+                    text: Some("id".into()),
+                    commands: None,
+                    raw: false,
+                    wake: false,
+                    wait_for_prompt: false,
+                    prompt_regex: None,
+                    auto_page: None,
+                    keys: None,
+                    reboot: None,
+                    reboot_command: None,
+                    off_ms: None,
+                    hold_ms: None,
+                    keys_repeat_ms: None,
+                    wait_for: None,
+                    send: None,
+                    then_send: None,
+                    expect: Some("secret_tok".into()),
+                    expect_regex: Some("secret_.*".into()),
+                    settle_ms: None,
+                    stall_timeout_ms: None,
+                    mark_label: None,
+                    timeout_ms: Some(200),
+                    request_id: None,
+                    lease_id: None,
+                    session_name: None,
+                    wait_ms: None,
+                    notify_on_blocked: None,
+                    command_tag: None,
+                }),
+                CurrentPrincipal(Principal::LocalAdmin),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exec_res.0["matchedBy"], serde_json::json!("timeout"));
+        assert_eq!(
+            duthub_core::util::lock_unpoisoned(&marker_writes).as_slice(),
+            &[("id # [agent]".to_owned(), false)]
+        );
+        duthub_core::util::lock_unpoisoned(&marker_writes).clear();
+        let _ = marker_server
+            .serial_exec(
+                Parameters(SerialExecArgs {
+                    dut_id: "dut-a".into(),
+                    text: Some("rawcmd\r".into()),
+                    commands: None,
+                    raw: true,
+                    wake: false,
+                    wait_for_prompt: false,
+                    prompt_regex: None,
+                    auto_page: None,
+                    keys: None,
+                    reboot: None,
+                    reboot_command: None,
+                    off_ms: None,
+                    hold_ms: None,
+                    keys_repeat_ms: None,
+                    wait_for: None,
+                    send: None,
+                    then_send: None,
+                    expect: None,
+                    expect_regex: None,
+                    settle_ms: None,
+                    stall_timeout_ms: None,
+                    mark_label: None,
+                    timeout_ms: Some(200),
+                    request_id: None,
+                    lease_id: None,
+                    session_name: None,
+                    wait_ms: None,
+                    notify_on_blocked: None,
+                    command_tag: None,
+                }),
+                CurrentPrincipal(Principal::LocalAdmin),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            duthub_core::util::lock_unpoisoned(&marker_writes).as_slice(),
+            &[("rawcmd\r".to_owned(), false)]
+        );
+
+        // 7. Interactive sub-prompt waitFor sends clean reply with osc_highlight = false,
+        // and pre-cursor split OSC 3008 never leaks into waitFor/expect/output.
+        let live_writes = Arc::new(Mutex::new(Vec::new()));
+        let live_server = McpServerCore::new(
+            Arc::new(LiveSplitState {
+                mode: crate::state::AgentHighlightMode::SemanticOsc(
+                    crate::state::SemanticHighlightProtocol::Osc3008,
+                ),
+                reads: std::sync::atomic::AtomicUsize::new(0),
+                writes: Arc::clone(&live_writes),
+            }),
+            None,
+        );
+        let live_res = live_server
+            .serial_exec(
+                Parameters(SerialExecArgs {
+                    dut_id: "dut-live".into(),
+                    text: None,
+                    commands: None,
+                    raw: false,
+                    wake: false,
+                    wait_for_prompt: false,
+                    prompt_regex: None,
+                    auto_page: None,
+                    keys: None,
+                    reboot: None,
+                    reboot_command: None,
+                    off_ms: None,
+                    hold_ms: None,
+                    keys_repeat_ms: None,
+                    wait_for: Some("Password:".into()),
+                    send: Some("s3cr3t\r".into()),
+                    then_send: None,
+                    expect: Some("den_secret".into()),
+                    expect_regex: None,
+                    settle_ms: None,
+                    stall_timeout_ms: None,
+                    mark_label: None,
+                    timeout_ms: Some(300),
+                    request_id: None,
+                    lease_id: None,
+                    session_name: None,
+                    wait_ms: None,
+                    notify_on_blocked: None,
+                    command_tag: None,
+                }),
+                CurrentPrincipal(Principal::LocalAdmin),
+            )
+            .await
+            .unwrap();
+        assert_eq!(live_res.0["waitMatched"], serde_json::json!(true));
+        assert_eq!(live_res.0["expectMatched"], serde_json::json!(false));
+        assert!(
+            !live_res.0["output"]
+                .as_str()
+                .unwrap_or("")
+                .contains("den_secret"),
+            "pre-cursor split OSC tail leaked into serial_exec output: {}",
+            live_res.0
+        );
+        assert_eq!(
+            duthub_core::util::lock_unpoisoned(&live_writes).as_slice(),
+            &[("s3cr3t\r".to_owned(), false)]
+        );
     }
 }

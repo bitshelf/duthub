@@ -29,6 +29,10 @@ const SKILL_REFERENCES: &[(&str, &str)] = &[
         "recipes.md",
         include_str!("../../../skills/duthub/references/recipes.md"),
     ),
+    (
+        "hooks.md",
+        include_str!("../../../skills/duthub/references/hooks.md"),
+    ),
 ];
 
 /// Generate the full skill text without writing files.
@@ -227,6 +231,11 @@ mod tests {
         assert!(md.contains("`log_segment_read`"));
         assert!(md.contains("`agent_feedback`"));
         assert!(md.contains("`PLAN_MODE_ONLY`"));
+        assert!(md.contains("resize"));
+        assert!(md.contains("U-Boot"));
+        assert!(md.contains("Recovery"));
+        assert!(md.contains("references/hooks.md"));
+        assert!(md.contains("terminalContext"));
         assert!(md.contains("duthub://dut/{dutId}/serial/screen"));
         assert!(md.contains("duthub://domain/{domainId}/image/{filename}"));
         assert!(
@@ -265,6 +274,13 @@ mod tests {
                 .parent()
                 .unwrap()
                 .join("references/recipes.md")
+                .is_file()
+        );
+        assert!(
+            first
+                .parent()
+                .unwrap()
+                .join("references/hooks.md")
                 .is_file()
         );
         let files = [first, second, unbound].map(|path| std::fs::read_to_string(path).unwrap());
@@ -314,6 +330,12 @@ mod tests {
             work.join("skill")
                 .join(SKILL_NAME)
                 .join("references/recipes.md")
+                .is_file()
+        );
+        assert!(
+            work.join("skill")
+                .join(SKILL_NAME)
+                .join("references/hooks.md")
                 .is_file()
         );
         // Re-export replaces the previous skill cleanly.

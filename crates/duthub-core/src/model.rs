@@ -464,12 +464,116 @@ fn escape_regex_literal(input: &str) -> String {
     out
 }
 
-/// Append a shell-comment marker to safe single-line Agent serial commands.
+/// Reverse [`escape_regex_literal`] escapes for a built-in Agent command marker.
+fn unescape_regex_literal(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(next) = chars.next()
+        {
+            out.push(next);
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Scan a single line (outside a heredoc) tracking POSIX quote state across lines.
+/// Stops at an unquoted word-start `#` shell comment so comments do not affect quotes
+/// or backslash continuations. Returns `(ends_with_unescaped_backslash, saw_heredoc)`.
+fn scan_posix_line_state(line: &str, in_single: &mut bool, in_double: &mut bool) -> (bool, bool) {
+    let mut iter = line.chars().peekable();
+    let mut escaped = false;
+    let mut prev: Option<char> = None;
+    let mut saw_heredoc = false;
+    while let Some(ch) = iter.next() {
+        if escaped {
+            escaped = false;
+            prev = Some(ch);
+            continue;
+        }
+        if *in_single {
+            if ch == '\'' {
+                *in_single = false;
+            }
+            prev = Some(ch);
+            continue;
+        }
+        if *in_double {
+            match ch {
+                '\\' => escaped = true,
+                '"' => *in_double = false,
+                _ => {}
+            }
+            prev = Some(ch);
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '\'' => *in_single = true,
+            '"' => *in_double = true,
+            '<' if prev != Some('<') && iter.peek() == Some(&'<') => {
+                let mut lookahead = iter.clone();
+                let _ = lookahead.next();
+                if lookahead.peek() != Some(&'<') {
+                    saw_heredoc = true;
+                }
+            }
+            '#' if prev.is_none_or(|p| {
+                p.is_ascii_whitespace() || matches!(p, ';' | '&' | '|' | '(' | ')')
+            }) =>
+            {
+                break;
+            }
+            _ => {}
+        }
+        prev = Some(ch);
+    }
+    (escaped && !*in_single, saw_heredoc)
+}
+
+fn split_physical_lines(text: &str) -> Vec<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            let end = if bytes.get(i + 1) == Some(&b'\n') {
+                i + 2
+            } else {
+                i + 1
+            };
+            lines.push((&text[start..i], &text[i..end]));
+            start = end;
+            i = end;
+        } else if bytes[i] == b'\n' {
+            lines.push((&text[start..i], &text[i..=i]));
+            start = i + 1;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if start < bytes.len() {
+        lines.push((&text[start..], ""));
+    }
+    lines
+}
+
+/// Append a shell-comment marker to safe single-line and non-heredoc multi-line Agent commands.
 ///
-/// Leaves empty/whitespace inputs, multi-line scripts or heredocs, inputs containing control
-/// characters, line continuations (odd trailing backslashes), unclosed POSIX quotes, invalid
-/// markers, and already-tagged commands untouched. The marker is inserted before a single
-/// trailing line ending (`\r\n`, `\r`, or `\n`).
+/// Leaves empty/whitespace inputs, heredocs (`<<`, excluding here-strings `<<<`), inputs with
+/// unsupported control characters, dangling trailing line continuations (`\`), unclosed POSIX
+/// quotes, invalid markers, and already-tagged lines untouched. On multi-line inputs, only
+/// complete statement lines and closing continuation lines receive the marker so quoted strings
+/// and backslash continuations remain syntactically intact.
+///
+/// Marker mode targets POSIX shells (appending a `#` comment); non-POSIX consoles such as
+/// U-Boot or RTOS shells receiving multi-line commands should disable highlighting per DUT via
+/// `serial_exec(commandTag=false)` or `SerialConfig.highlight_agent_commands = false`.
 #[must_use]
 pub fn append_agent_command_marker<'a>(text: &'a str, marker: &str) -> std::borrow::Cow<'a, str> {
     let marker = marker.trim();
@@ -490,69 +594,77 @@ pub fn append_agent_command_marker<'a>(text: &'a str, marker: &str) -> std::borr
     }
     if body
         .bytes()
-        .any(|b| b == b'\r' || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7f)
+        .any(|b| (b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n')) || b == 0x7f)
     {
         return std::borrow::Cow::Borrowed(text);
     }
-    let trimmed_end = body.trim_end();
-    if trimmed_end.ends_with(marker) {
-        return std::borrow::Cow::Borrowed(text);
+    if !body.contains(['\r', '\n']) {
+        let trimmed_end = body.trim_end();
+        if trimmed_end.ends_with(marker) {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        let trailing_backslashes = trimmed_end
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\\')
+            .count();
+        if trailing_backslashes % 2 == 1 {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        let mut in_single = false;
+        let mut in_double = false;
+        let (escaped, saw_heredoc) = scan_posix_line_state(body, &mut in_single, &mut in_double);
+        if in_single || in_double || escaped || saw_heredoc {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        let clean_body = body.trim_end_matches([' ', '\t']);
+        return std::borrow::Cow::Owned(format!("{clean_body} {marker}{ending}"));
     }
-    let trailing_backslashes = trimmed_end
-        .bytes()
-        .rev()
-        .take_while(|&b| b == b'\\')
-        .count();
-    if trailing_backslashes % 2 == 1 {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    // Scan POSIX quote state; stop at an unquoted word-start `#` comment so apostrophes inside
-    // an existing shell comment do not falsely block tagging.
+
+    // Multi-line command path: reject heredocs, unclosed quotes, and dangling continuations.
+    let lines = split_physical_lines(text);
     let mut in_single = false;
     let mut in_double = false;
-    let mut escaped = false;
-    let mut prev: Option<char> = None;
-    for ch in body.chars() {
-        if escaped {
-            escaped = false;
-            prev = Some(ch);
-            continue;
+    let mut dangling_continuation = false;
+    let mut taggable = Vec::with_capacity(lines.len());
+    let mut taggable_count = 0usize;
+    for &(line_body, _) in &lines {
+        let (ends_with_bs, saw_heredoc) =
+            scan_posix_line_state(line_body, &mut in_single, &mut in_double);
+        if saw_heredoc {
+            return std::borrow::Cow::Borrowed(text);
         }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            prev = Some(ch);
-            continue;
+        let can_tag = !line_body.trim().is_empty()
+            && !line_body.trim_end().ends_with(marker)
+            && !in_single
+            && !in_double
+            && !ends_with_bs;
+        if can_tag {
+            taggable_count = taggable_count.saturating_add(1);
         }
-        if in_double {
-            match ch {
-                '\\' => escaped = true,
-                '"' => in_double = false,
-                _ => {}
-            }
-            prev = Some(ch);
-            continue;
-        }
-        match ch {
-            '\\' => escaped = true,
-            '\'' => in_single = true,
-            '"' => in_double = true,
-            '#' if prev.is_none_or(|p| {
-                p.is_ascii_whitespace() || matches!(p, ';' | '&' | '|' | '(' | ')')
-            }) =>
-            {
-                break;
-            }
-            _ => {}
-        }
-        prev = Some(ch);
+        taggable.push(can_tag);
+        dangling_continuation = ends_with_bs;
     }
-    if in_single || in_double || escaped {
+    if in_single || in_double || dangling_continuation || taggable_count == 0 {
         return std::borrow::Cow::Borrowed(text);
     }
-    let clean_body = body.trim_end_matches([' ', '\t']);
-    std::borrow::Cow::Owned(format!("{clean_body} {marker}{ending}"))
+    let extra = taggable_count
+        .checked_mul(marker.len().saturating_add(1))
+        .unwrap_or(0);
+    let cap = text.len().checked_add(extra).unwrap_or(text.len());
+    let mut out = String::with_capacity(cap);
+    for ((line_body, line_ending), should_tag) in lines.into_iter().zip(taggable) {
+        if should_tag {
+            out.push_str(line_body.trim_end_matches([' ', '\t']));
+            out.push(' ');
+            out.push_str(marker);
+            out.push_str(line_ending);
+        } else {
+            out.push_str(line_body);
+            out.push_str(line_ending);
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// Default cursor blink half-period in milliseconds.
@@ -751,6 +863,20 @@ impl PromptRule {
             .strip_prefix(Self::V1_AGENT_COMMAND_HIGHLIGHT_OPEN)?
             .strip_suffix(Self::V1_AGENT_COMMAND_HIGHLIGHT_CLOSE)?;
         (!rest.is_empty()).then_some(rest)
+    }
+
+    /// Extract the unescaped literal marker from a built-in Agent command highlight pattern
+    /// (current v2 or superseded v1).
+    #[must_use]
+    pub fn extract_builtin_agent_marker(regex: &str) -> Option<String> {
+        let escaped = regex
+            .strip_prefix(Self::AGENT_COMMAND_PROMPT_PREFIX)
+            .and_then(|rest| rest.strip_prefix(Self::AGENT_COMMAND_HIGHLIGHT_OPEN))
+            .and_then(|rest| rest.strip_suffix(Self::AGENT_COMMAND_HIGHLIGHT_CLOSE))
+            .filter(|rest| !rest.is_empty())
+            .or_else(|| Self::extract_v1_agent_escaped_marker(regex))?;
+        let marker = unescape_regex_literal(escaped);
+        is_valid_agent_command_marker(&marker).then_some(marker)
     }
 
     /// Upgrade a superseded v1 built-in Agent command pattern to v2 while preserving its marker.
@@ -1636,9 +1762,11 @@ pub struct SerialConfig {
     /// Minimum pairwise similarity required when learning a boot reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_similarity: Option<u8>,
-    /// Append the configured shell-comment marker (default `# [agent]`) to MCP Agent
-    /// serial commands so terminal regex highlight rules distinguish Agent input from
-    /// human typing. Defaults to `true` (omitted on serialize when `true`).
+    /// Highlight MCP Agent commands on the terminal: uses native OSC 3008 / OSC 133 semantic
+    /// spans when available, falling back to appending the configured shell-comment marker
+    /// (default `# [agent]`) on legacy POSIX shells. Non-POSIX consoles (such as U-Boot/RTOS)
+    /// receiving multi-line commands should disable this per DUT (`serial_exec(commandTag=false)`
+    /// or `false` here). Defaults to `true` (omitted on serialize when `true`).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub highlight_agent_commands: bool,
     /// Protect disk serial logs, VT terminal, and boot learning from garbled RX
@@ -2301,6 +2429,95 @@ mod tests {
     }
 
     #[test]
+    fn ut_append_agent_command_marker_multiline_matrix() {
+        let cases = [
+            // Backslash continuation: only closing line receives marker.
+            (
+                "echo foo \\\n  bar \\\n  baz\r",
+                "# [agent]",
+                "echo foo \\\n  bar \\\n  baz # [agent]\r",
+            ),
+            // Multi-line double quote: only closing line receives marker.
+            (
+                "echo \"hello\nworld\"\r",
+                "# [agent]",
+                "echo \"hello\nworld\" # [agent]\r",
+            ),
+            // Multi-line single quote: only closing line receives marker.
+            ("echo 'a\nb'\n", "# [agent]", "echo 'a\nb' # [agent]\n"),
+            // Multi-line loop block: each complete statement line receives marker.
+            (
+                "for i in 1 2; do\n  echo $i\ndone\r",
+                "# [agent]",
+                "for i in 1 2; do # [agent]\n  echo $i # [agent]\ndone # [agent]\r",
+            ),
+            // Multiple statements preserve original mixed line endings.
+            (
+                "uname -a\r\nid\n",
+                "# [agent]",
+                "uname -a # [agent]\r\nid # [agent]\n",
+            ),
+            // Idempotency when already tagged.
+            (
+                "uname -a # [agent]\nid # [agent]\r",
+                "# [agent]",
+                "uname -a # [agent]\nid # [agent]\r",
+            ),
+            // Here-string (`<<<`) is safe to tag.
+            (
+                "cat <<< hi\necho done\n",
+                "# [agent]",
+                "cat <<< hi # [agent]\necho done # [agent]\n",
+            ),
+            // Heredocs remain untouched.
+            (
+                "cat <<'EOF'\nhi\nEOF\n",
+                "# [agent]",
+                "cat <<'EOF'\nhi\nEOF\n",
+            ),
+            (
+                "cat <<-END\n\tx\nEND\n",
+                "# [agent]",
+                "cat <<-END\n\tx\nEND\n",
+            ),
+            // Unclosed quotes, dangling continuation, and control characters stay untouched.
+            ("echo \"open\nline2", "# [agent]", "echo \"open\nline2"),
+            (
+                "echo a \\\necho b \\\n",
+                "# [agent]",
+                "echo a \\\necho b \\\n",
+            ),
+            ("echo a\n\x03echo b\n", "# [agent]", "echo a\n\x03echo b\n"),
+        ];
+        for (input, marker, want) in cases {
+            let got = append_agent_command_marker(input, marker);
+            assert_eq!(got.as_ref(), want, "input={input:?}, marker={marker:?}");
+        }
+    }
+
+    #[test]
+    fn ut_extract_builtin_agent_marker_roundtrip() {
+        assert_eq!(
+            PromptRule::extract_builtin_agent_marker(PromptRule::AGENT_COMMAND_PATTERN).as_deref(),
+            Some("# [agent]")
+        );
+        let custom = PromptRule::agent_command_pattern_for("# [bot]#");
+        assert_eq!(
+            PromptRule::extract_builtin_agent_marker(&custom).as_deref(),
+            Some("# [bot]#")
+        );
+        let meta = PromptRule::agent_command_pattern_for("# (a+b)");
+        assert_eq!(
+            PromptRule::extract_builtin_agent_marker(&meta).as_deref(),
+            Some("# (a+b)")
+        );
+        assert_eq!(
+            PromptRule::extract_builtin_agent_marker(PromptRule::USER_HOST_PATTERN),
+            None
+        );
+    }
+
+    #[test]
     fn serial_settings_defaults_omission_and_camel_case_roundtrip() {
         let legacy: SerialSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy, SerialSettings::default());
@@ -2683,6 +2900,18 @@ mod tests {
         assert_eq!(
             cap.effective_description(DEFAULT_HDMI_CAPTURE_DESC),
             "Main 4K HDMI capture card"
+        );
+    }
+
+    #[test]
+    fn append_agent_command_marker_skips_single_line_heredoc_and_tags_herestring() {
+        assert_eq!(
+            append_agent_command_marker("cat <<'EOF'\r", "# [agent]").as_ref(),
+            "cat <<'EOF'\r"
+        );
+        assert_eq!(
+            append_agent_command_marker("cat <<<'ok'\r", "# [agent]").as_ref(),
+            "cat <<<'ok' # [agent]\r"
         );
     }
 }

@@ -113,6 +113,73 @@ Pass `sinceSeq` from your previous `serial_read` / `serial_exec` `lastSeq`:
 }
 ```
 
+## 5b. Sync Serial Terminal Width (`resize`) After Normal OS Boot
+
+Serial UARTs lack out-of-band `SIGWINCH`, so Linux defaults to `80×24` until synced. Duthub's terminal natively responds to VT100 DSR (`\033[6n`) and XTWINOPS (`\033[18t`) queries.
+
+**Pre-check (do NOT skip):**
+- Run **only** at an idle, **normal Linux/Android userspace shell** prompt (`root@<host>:~#`, `/ #`, `console:/ $`).
+- On modern systemd `>= 257` targets, `dut_status.serial.terminalContext` (`type == "shell"` and a changed `bootId`) confirms a fresh normal OS boot. On Debian 11/12, Android, BusyBox/Buildroot, U-Boot, and RTOS, `terminalContext` is absent — verify via prompt/output instead.
+- **Never** run in U-Boot (`=>`, autoboot), BootROM/MaskROM, Recovery/initramfs/rescue shells, `login:`/`Password:` prompts, streaming kernel logs, or full-screen TUIs (`vi`/`top`/`less`).
+- Re-run after every reboot, power-cycle, `adb_exec(op="reboot")`, or `flash_update` once the normal OS shell is back.
+
+**Option A — Standard `resize` or `busybox resize`:**
+
+```json
+// Tool: serial_exec
+{
+  "dutId": "<id>",
+  "text": "if command -v resize >/dev/null 2>&1; then eval \"$(resize)\"; elif command -v busybox >/dev/null 2>&1 && busybox resize >/dev/null 2>&1; then eval \"$(busybox resize)\"; else echo NO_RESIZE; fi\r",
+  "waitForPrompt": true,
+  "timeoutMs": 5000
+}
+```
+
+**Option B — Pure POSIX `sh` + `stty` VT100 DSR probe (when `resize` is missing):**
+
+Operates on the active console stdin/stdout so it works even on `/dev/console` where `/dev/tty` may be unavailable:
+
+```sh
+resize_tty() {
+  old=$(stty -g) || return 1
+  stty raw -echo min 0 time 5 || return 1
+  printf '\0337\033[r\033[999;999H\033[6n'
+  pos=$(dd bs=1 count=16 2>/dev/null)
+  stty "$old"
+  printf '\0338'
+  pos=${pos#*[}
+  rows=${pos%;*}
+  cols=${pos#*;}
+  cols=${cols%R*}
+  if [ -n "$rows" ] && [ -n "$cols" ]; then
+    stty rows "$rows" cols "$cols"
+    export LINES="$rows" COLUMNS="$cols"
+    echo "Resized to ${rows}x${cols}"
+  fi
+}
+resize_tty
+```
+
+On **Bash**, `IFS='[;R' read -r -d R _ rows cols` avoids the 0.5 s timeout wait.
+
+**Option C — Zero-dependency fallback (no `resize` and no `stty`):**
+
+```sh
+ export COLUMNS=160 LINES=48; stty cols 160 rows 48 2>/dev/null || true
+```
+
+*(Never use bogus oversized values like `COLUMNS=999`, which break line wrapping and backspace editing. If `python3` is installed without `stty`, set kernel `TIOCSWINSZ` directly:)*
+
+```sh
+python3 -c 'import fcntl,termios,struct; fcntl.ioctl(0,termios.TIOCSWINSZ,struct.pack("HHHH",48,160,0,0))'
+```
+
+**Option D — Recover garbled / no-echo shell without `reset`:**
+
+```sh
+stty sane; printf '\033c'
+```
+
 ## 6. Relay Reset + U-Boot Intercept to Enter Rockchip Loader
 
 When only a `reset` relay is wired (check `dut_status.capabilities` and `dut_status.hardware`), press the key

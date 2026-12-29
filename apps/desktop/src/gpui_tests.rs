@@ -219,6 +219,7 @@ fn closing_and_reopening_dut_tab_resets_terminal_buffer_and_scroll(cx: &mut Test
                         fg: None,
                         bg: None,
                         wrapped: false,
+                        agent_span: None,
                     })
                     .collect(),
                 cursor_row: Some(39),
@@ -228,6 +229,7 @@ fn closing_and_reopening_dut_tab_resets_terminal_buffer_and_scroll(cx: &mut Test
                 bracketed_paste: false,
                 garbled: GarbledStats::default(),
                 baud_override: None,
+                terminal_context: None,
             },
         );
         wb.terminals.insert("dut-a".to_owned(), buf);
@@ -271,6 +273,7 @@ fn closing_and_reopening_dut_tab_resets_terminal_buffer_and_scroll(cx: &mut Test
                     fg: None,
                     bg: None,
                     wrapped: false,
+                    agent_span: None,
                 }],
                 ..ScreenSnapshot::default()
             },
@@ -299,6 +302,7 @@ fn closing_and_reopening_dut_tab_resets_terminal_buffer_and_scroll(cx: &mut Test
                     fg: None,
                     bg: None,
                     wrapped: false,
+                    agent_span: None,
                 }],
                 ..ScreenSnapshot::default()
             },
@@ -312,6 +316,134 @@ fn closing_and_reopening_dut_tab_resets_terminal_buffer_and_scroll(cx: &mut Test
         window.render_frame(cx);
     })
     .expect("render reset terminal viewport");
+}
+
+#[gpui_kit::test]
+fn opening_session_on_active_tab_clears_cached_term_grid(cx: &mut TestAppContext) {
+    let harness = open_test_workbench(cx);
+
+    harness.workbench.update(cx, |wb, cx| {
+        wb.duts = vec![
+            sample_dut("dut-a", "Board Alpha"),
+            sample_dut("dut-b", "Board Beta"),
+        ];
+        wb.open_dut_tab("dut-a", false);
+        wb.term_grid = Some((173, 42));
+        wb.smooth_scroll_main.target_y = -48.0;
+        wb.smooth_scroll_main.active = true;
+        // Reopening a background tab must preserve the active tab's cached grid and scroll state.
+        wb.apply_opened_session("dut-b", 10);
+        assert_eq!(wb.term_grid, Some((173, 42)));
+        assert_eq!(wb.smooth_scroll_main.target_y, -48.0);
+        assert!(wb.smooth_scroll_main.active);
+        // Reopening the active tab must clear term_grid and reset scroll so the next render resizes the new VT.
+        wb.apply_opened_session("dut-a", 20);
+        assert_eq!(wb.term_grid, None);
+        assert_eq!(wb.smooth_scroll_main.target_y, 0.0);
+        assert!(!wb.smooth_scroll_main.active);
+        assert_eq!(wb.terminals.get("dut-a").expect("dut-a buffer").min_seq, 20);
+        cx.notify();
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .expect("render viewport after session reopen");
+}
+
+#[gpui_kit::test]
+fn osc_context_bar_visibility_follows_terminal_context(cx: &mut TestAppContext) {
+    let harness = open_test_workbench(cx);
+
+    harness.workbench.update(cx, |wb, cx| {
+        wb.duts = vec![sample_dut("dut-a", "Board Alpha")];
+        let mut buf = TerminalBuffer::new();
+        buf.seq = 1;
+        buf.snapshot = Some(Arc::new(ScreenSnapshot {
+            rows: vec![ScreenRow {
+                text: "root@rk3588:~# ".to_owned(),
+                fg: None,
+                bg: None,
+                wrapped: false,
+                agent_span: None,
+            }],
+            terminal_context: None,
+            ..ScreenSnapshot::default()
+        }));
+        wb.terminals.insert("dut-a".to_owned(), buf);
+        wb.open_dut_tab("dut-a", false);
+        cx.notify();
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("terminal-osc-context-bar").is_none(),
+            "OSC context bar must stay hidden when terminal_context is None"
+        );
+    })
+    .expect("render without OSC context");
+
+    harness.workbench.update(cx, |wb, cx| {
+        if let Some(buf) = wb.terminals.get_mut("dut-a") {
+            buf.snapshot = Some(Arc::new(ScreenSnapshot {
+                rows: vec![ScreenRow {
+                    text: "root@debian13:~# ".to_owned(),
+                    fg: None,
+                    bg: None,
+                    wrapped: false,
+                    agent_span: None,
+                }],
+                terminal_context: Some(Box::new(
+                    duthub_core::ipc::TerminalContextSnapshot::default(),
+                )),
+                ..ScreenSnapshot::default()
+            }));
+        }
+        cx.notify();
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("terminal-osc-context-bar").is_none(),
+            "OSC context bar must stay hidden when terminal_context has no fields"
+        );
+    })
+    .expect("render with empty OSC context");
+
+    harness.workbench.update(cx, |wb, cx| {
+        if let Some(buf) = wb.terminals.get_mut("dut-a") {
+            buf.snapshot = Some(Arc::new(ScreenSnapshot {
+                rows: vec![ScreenRow {
+                    text: "root@debian13:~# ".to_owned(),
+                    fg: None,
+                    bg: None,
+                    wrapped: false,
+                    agent_span: None,
+                }],
+                terminal_context: Some(Box::new(duthub_core::ipc::TerminalContextSnapshot {
+                    kind: Some("shell".into()),
+                    user: Some("root".into()),
+                    hostname: Some("debian13".into()),
+                    cwd: Some("/etc".into()),
+                    depth: 1,
+                    ..duthub_core::ipc::TerminalContextSnapshot::default()
+                })),
+                ..ScreenSnapshot::default()
+            }));
+        }
+        cx.notify();
+    });
+
+    cx.update_window(harness.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.find("terminal-osc-context-bar").visible(),
+            "OSC context bar must appear when terminal_context has breadcrumb chips"
+        );
+    })
+    .expect("render with populated OSC context");
 }
 
 #[gpui_kit::test]
@@ -329,12 +461,14 @@ fn terminal_find_bar_searches_snapshot_and_restores_focus(cx: &mut TestAppContex
                     fg: None,
                     bg: None,
                     wrapped: false,
+                    agent_span: None,
                 },
                 ScreenRow {
                     text: "ready: login prompt".to_owned(),
                     fg: None,
                     bg: None,
                     wrapped: false,
+                    agent_span: None,
                 },
             ],
             cursor_row: Some(1),
@@ -344,6 +478,7 @@ fn terminal_find_bar_searches_snapshot_and_restores_focus(cx: &mut TestAppContex
             bracketed_paste: false,
             garbled: GarbledStats::default(),
             baud_override: None,
+            terminal_context: None,
         }));
         wb.terminals.insert("dut-a".to_owned(), buf);
         wb.open_dut_tab("dut-a", false);
@@ -974,6 +1109,7 @@ fn serial_settings_panels_render_and_wire_cursor_hide_and_copy_flash(cx: &mut Te
                     fg: None,
                     bg: None,
                     wrapped: false,
+                    agent_span: None,
                 }],
                 ..ScreenSnapshot::default()
             },
@@ -1017,6 +1153,7 @@ fn baud_override_banner_renders_revert_button(cx: &mut TestAppContext) {
                     fg: None,
                     bg: None,
                     wrapped: false,
+                    agent_span: None,
                 }],
                 baud_override: Some(duthub_core::ipc::BaudOverrideInfo {
                     baud: 1_500_000,
@@ -1529,6 +1666,7 @@ fn numbered_rows(range: std::ops::Range<usize>) -> Vec<ScreenRow> {
             fg: None,
             bg: None,
             wrapped: false,
+            agent_span: None,
         })
         .collect()
 }

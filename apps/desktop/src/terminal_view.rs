@@ -22,8 +22,9 @@ use gpui_kit::{
 use smallvec::SmallVec;
 
 use crate::highlight::{
-    CompiledRule, RowMatches, SearchStyle, logical_row_segments_with_selection,
-    row_segments_with_selection, search_row, terminal_search,
+    CompiledRule, LogicalLineHighlight, RowMatches, SearchStyle, active_agent_highlight,
+    agent_span_row_segments_with_selection, continuation_row_segments_with_selection,
+    logical_row_segments_with_selection, row_segments_with_selection, search_row, terminal_search,
 };
 use crate::terminal_selection::{TerminalSelection, TextPoint};
 use crate::theme::{self, Palette, ThemeMode};
@@ -33,6 +34,7 @@ pub const COPY_FLASH_DURATION: Duration = Duration::from_millis(260);
 const MAX_CHUNKS: usize = 2_000;
 const HISTORY_OVERLAP: usize = 128;
 const MAX_WRAPPED_LOGICAL_ROWS: usize = 64;
+const MAX_MULTILINE_COMMAND_ROWS: usize = 16;
 
 /// Resolved selection foreground/background colors applied in terminal rendering and preview.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -595,65 +597,27 @@ impl TerminalBuffer {
         }
     }
 
-    /// Reconstruct the unwrapped logical line containing the snapshot row at `item_idx`.
+    /// Reconstruct highlight context for the snapshot row at `item_idx` across
+    /// soft-wrapped rows, shell/readline hard-wrapped Agent commands, and PS2 continuations.
     ///
-    /// Returns `None` on the fast path when neither the row nor its predecessor wraps,
-    /// avoiding allocations for standalone physical rows.
+    /// Returns `None` on the fast path when no wrapping or multi-line Agent command applies.
     #[must_use]
     pub fn snapshot_logical_line_for_item(
         &self,
         item_idx: usize,
-    ) -> Option<(String, std::ops::Range<usize>)> {
+        agent_highlight: Option<(&str, &str)>,
+        viewport_cols: Option<usize>,
+    ) -> Option<LogicalLineHighlight> {
         let tail_chunks = self.disconnect_prefix_len();
         let row_idx = item_idx.checked_sub(tail_chunks)?;
         let total = self.displayed_rows_len();
-        let row = self.displayed_row(row_idx)?;
-        let prev_wrapped = row_idx
-            .checked_sub(1)
-            .and_then(|i| self.displayed_row(i))
-            .is_some_and(|r| r.wrapped);
-        if !row.wrapped && !prev_wrapped {
-            return None;
-        }
-
-        let mut start = row_idx;
-        while start > 0 && row_idx - start < MAX_WRAPPED_LOGICAL_ROWS - 1 {
-            let Some(prev) = self.displayed_row(start - 1) else {
-                break;
-            };
-            if !prev.wrapped {
-                break;
-            }
-            start -= 1;
-        }
-
-        let mut end = row_idx;
-        while end + 1 < total && end - start + 1 < MAX_WRAPPED_LOGICAL_ROWS {
-            let Some(cur) = self.displayed_row(end) else {
-                break;
-            };
-            if !cur.wrapped {
-                break;
-            }
-            end += 1;
-        }
-
-        let mut logical = String::new();
-        let mut row_start_char = 0usize;
-        let mut row_end_char = 0usize;
-        for i in start..=end {
-            let Some(r) = self.displayed_row(i) else {
-                break;
-            };
-            if i == row_idx {
-                row_start_char = logical.chars().count();
-            }
-            logical.push_str(&r.text);
-            if i == row_idx {
-                row_end_char = logical.chars().count();
-            }
-        }
-        Some((logical, row_start_char..row_end_char))
+        resolve_logical_line_highlight(
+            total,
+            row_idx,
+            |i| self.displayed_row(i),
+            agent_highlight,
+            viewport_cols,
+        )
     }
 
     /// Plain text copy of all currently visible terminal rows or chunks.
@@ -1212,6 +1176,551 @@ fn render_selected_segment(
     }
 }
 
+struct SoftLogicalLine {
+    start: usize,
+    end: usize,
+    text: String,
+    row_ranges: Vec<(usize, std::ops::Range<usize>)>,
+}
+
+fn soft_logical_line_at<'a>(
+    total: usize,
+    row_idx: usize,
+    get_row: &impl Fn(usize) -> Option<&'a ScreenRow>,
+) -> Option<SoftLogicalLine> {
+    if row_idx >= total {
+        return None;
+    }
+    let _row = get_row(row_idx)?;
+    let mut start = row_idx;
+    while start > 0 && row_idx - start < MAX_WRAPPED_LOGICAL_ROWS - 1 {
+        let Some(prev) = get_row(start - 1) else {
+            break;
+        };
+        if !prev.wrapped {
+            break;
+        }
+        start -= 1;
+    }
+    let mut end = row_idx;
+    while end + 1 < total && end - start + 1 < MAX_WRAPPED_LOGICAL_ROWS {
+        let Some(cur) = get_row(end) else {
+            break;
+        };
+        if !cur.wrapped {
+            break;
+        }
+        end += 1;
+    }
+    let mut text = String::new();
+    let mut row_ranges = Vec::with_capacity(end - start + 1);
+    for i in start..=end {
+        let Some(r) = get_row(i) else {
+            break;
+        };
+        let s = text.chars().count();
+        text.push_str(&r.text);
+        let e = text.chars().count();
+        row_ranges.push((i, s..e));
+    }
+    Some(SoftLogicalLine {
+        start,
+        end,
+        text,
+        row_ranges,
+    })
+}
+
+impl SoftLogicalLine {
+    fn range_for(&self, row_idx: usize) -> Option<std::ops::Range<usize>> {
+        self.row_ranges
+            .iter()
+            .find(|(idx, _)| *idx == row_idx)
+            .map(|(_, range)| range.clone())
+    }
+
+    fn joined_highlight(&self, row_idx: usize) -> Option<LogicalLineHighlight> {
+        if self.start == self.end {
+            return None;
+        }
+        Some(LogicalLineHighlight::Joined {
+            logical_text: self.text.clone(),
+            row_char_range: self.range_for(row_idx)?,
+        })
+    }
+}
+
+fn primary_prompt_prefix_end(text: &str) -> Option<usize> {
+    static PROMPT_PREFIX_RE: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(
+        || {
+            fancy_regex::Regex::new(concat!(
+                r"^(?:",
+                r"(?:\([^)\s]+\)[ \t]+)?\[?[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+(?::[~/][^\s\]$#]*\]?[ \t]*|:[^\s\]$#]+\]?|[ \t]+[^\s\]$#]+\][ \t]*|\]?)[$#][ \t]+",
+                r"|(?:[0-9]+\|)?[A-Za-z0-9_.-]+:(?:~[^\s$#]*|/(?:[^/\s$#][^\s$#]*)?)[ \t]*[$#][ \t]+",
+                r"|(?:~[^\s$#]*|/(?:[^\s$#]*)?)[ \t]*[$#][ \t]+",
+                r"|[A-Za-z0-9_.-]+[$#][ \t]+",
+                r"|[$#][ \t]+",
+                r"|=>[ \t]+",
+                r")"
+            ))
+            .expect("static prompt prefix regex is valid")
+        },
+    );
+    let m = PROMPT_PREFIX_RE.find(text).ok()??;
+    (m.start() == 0 && m.end() > 0).then_some(m.end())
+}
+
+fn ps2_prefix_chars(text: &str) -> Option<usize> {
+    const PREFIXES: &[&str] = &[
+        "cmdsubst> ",
+        "dquote> ",
+        "bquote> ",
+        "quote> ",
+        "while> ",
+        "pipe> ",
+        "for> ",
+        "if> ",
+        "> ",
+    ];
+    PREFIXES
+        .iter()
+        .find(|prefix| text.starts_with(**prefix))
+        .map(|prefix| prefix.chars().count())
+}
+
+fn scan_shell_continuation(text: &str, in_single: &mut bool, in_double: &mut bool) -> bool {
+    let mut escaped = false;
+    let mut prev: Option<char> = None;
+    for ch in text.chars() {
+        if escaped {
+            escaped = false;
+            prev = Some(ch);
+            continue;
+        }
+        if *in_single {
+            if ch == '\'' {
+                *in_single = false;
+            }
+            prev = Some(ch);
+            continue;
+        }
+        if *in_double {
+            match ch {
+                '\\' => escaped = true,
+                '"' => *in_double = false,
+                _ => {}
+            }
+            prev = Some(ch);
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '\'' => *in_single = true,
+            '"' => *in_double = true,
+            '#' if prev.is_none_or(|p| {
+                p.is_ascii_whitespace() || matches!(p, ';' | '&' | '|' | '(' | ')')
+            }) =>
+            {
+                break;
+            }
+            _ => {}
+        }
+        prev = Some(ch);
+    }
+    escaped && !*in_single
+}
+
+fn marker_split_across_seam(prev: &str, cur: &str, marker: &str) -> bool {
+    if marker.len() < 2 {
+        return false;
+    }
+    for (split, _) in marker.char_indices().skip(1) {
+        if prev.ends_with(&marker[..split]) && cur.starts_with(&marker[split..]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn marker_completed_across_seam(prev: &str, cur: &str, marker: &str) -> bool {
+    cur.contains(marker) || marker_split_across_seam(prev, cur, marker)
+}
+
+/// Approximate terminal display column width (ASCII = 1, combining marks = 0, CJK/wide = 2).
+fn terminal_display_width(text: &str) -> usize {
+    text.chars()
+        .map(|ch| {
+            let c = u32::from(ch);
+            if matches!(
+                c,
+                0x0300..=0x036F
+                    | 0x1AB0..=0x1AFF
+                    | 0x1DC0..=0x1DFF
+                    | 0x200B..=0x200D
+                    | 0x20D0..=0x20FF
+                    | 0xFE20..=0xFE2F
+                    | 0xFE00..=0xFE0F
+                    | 0xFEFF
+            ) {
+                0
+            } else if matches!(
+                c,
+                0x1100..=0x115F
+                    | 0x2E80..=0x303E
+                    | 0x3040..=0xA4CF
+                    | 0xAC00..=0xD7A3
+                    | 0xF900..=0xFAFF
+                    | 0xFE10..=0xFE19
+                    | 0xFE30..=0xFE6F
+                    | 0xFF00..=0xFF60
+                    | 0xFFE0..=0xFFE6
+                    | 0x1F300..=0x1FAFF
+                    | 0x20000..=0x3FFFD
+            ) {
+                2
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
+fn is_plausible_hard_wrap_width(width: usize, viewport_cols: Option<usize>) -> bool {
+    match viewport_cols {
+        Some(vp) => {
+            (vp >= 20 && (vp.saturating_sub(2)..=vp).contains(&width))
+                || (vp >= 80 && (79..=80).contains(&width))
+        }
+        None => (79..=80).contains(&width),
+    }
+}
+
+fn collect_nonempty_block<'a>(
+    total: usize,
+    cur: SoftLogicalLine,
+    get_row: &impl Fn(usize) -> Option<&'a ScreenRow>,
+) -> (Vec<SoftLogicalLine>, usize) {
+    let mut before = Vec::new();
+    let mut cursor = cur.start;
+    let cur_end = cur.end;
+    while cursor > 0 && before.len() < MAX_MULTILINE_COMMAND_ROWS - 1 {
+        let Some(prev) = soft_logical_line_at(total, cursor - 1, get_row) else {
+            break;
+        };
+        if prev.text.trim().is_empty() {
+            break;
+        }
+        cursor = prev.start;
+        before.push(prev);
+    }
+    before.reverse();
+    let cur_pos = before.len();
+    let mut block = before;
+    block.push(cur);
+    let mut next_idx = cur_end + 1;
+    while next_idx < total && block.len() < MAX_MULTILINE_COMMAND_ROWS {
+        let Some(next) = soft_logical_line_at(total, next_idx, get_row) else {
+            break;
+        };
+        if next.text.trim().is_empty() {
+            break;
+        }
+        next_idx = next.end + 1;
+        block.push(next);
+    }
+    (block, cur_pos)
+}
+
+fn match_ps2_multiline(
+    block: &[SoftLogicalLine],
+    cur_pos: usize,
+    row_idx: usize,
+    marker: &str,
+    color: &str,
+) -> Option<LogicalLineHighlight> {
+    // Branch 1: open backslash/quote continuation started on a primary prompt line
+    // and closed on a later line carrying `marker`.
+    for start in (0..=cur_pos).rev() {
+        let Some(prompt_end) = primary_prompt_prefix_end(&block[start].text) else {
+            continue;
+        };
+        let cmd_start = &block[start].text[prompt_end..];
+        if cmd_start.trim().is_empty() || cmd_start.contains(marker) {
+            break;
+        }
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut needs_more = scan_shell_continuation(cmd_start, &mut in_single, &mut in_double);
+        if !in_single && !in_double && !needs_more {
+            break;
+        }
+        let mut end = start;
+        for (idx, line) in block.iter().enumerate().skip(start + 1) {
+            if is_primary_prompt_line(&line.text, marker) {
+                break;
+            }
+            let Some(prefix_len) = ps2_prefix_chars(&line.text) else {
+                break;
+            };
+            let byte_end = line
+                .text
+                .char_indices()
+                .nth(prefix_len)
+                .map_or(line.text.len(), |(b, _)| b);
+            let body = &line.text[byte_end..];
+            needs_more = scan_shell_continuation(body, &mut in_single, &mut in_double);
+            end = idx;
+            if !in_single && !in_double && !needs_more {
+                break;
+            }
+        }
+        if end > start
+            && cur_pos <= end
+            && !in_single
+            && !in_double
+            && !needs_more
+            && block[end].text.contains(marker)
+        {
+            if cur_pos == start {
+                let row_char_range = block[start].range_for(row_idx)?;
+                return Some(LogicalLineHighlight::Joined {
+                    logical_text: format!("{} {marker}", block[start].text),
+                    row_char_range,
+                });
+            }
+            let prefix_chars = if row_idx == block[cur_pos].start {
+                ps2_prefix_chars(&block[cur_pos].text).unwrap_or(0)
+            } else {
+                0
+            };
+            return Some(LogicalLineHighlight::Continuation {
+                prefix_chars,
+                color: color.to_owned(),
+            });
+        }
+        break;
+    }
+
+    // Branch 2: standalone PS2 line carrying `marker` (e.g., inside multi-line `for`/`if`
+    // blocks where every complete statement line is individually tagged).
+    let cur = &block[cur_pos];
+    if primary_prompt_prefix_end(&cur.text).is_none()
+        && let Some(ps2_len) = ps2_prefix_chars(&cur.text)
+        && cur.text.contains(marker)
+    {
+        let mut preceded_by_tagged_cmd = false;
+        for prev in block[..cur_pos].iter().rev() {
+            let is_primary = primary_prompt_prefix_end(&prev.text).is_some();
+            let is_ps2 = ps2_prefix_chars(&prev.text).is_some();
+            if is_primary {
+                preceded_by_tagged_cmd = prev.text.contains(marker);
+                break;
+            }
+            if is_ps2 {
+                if prev.text.contains(marker) {
+                    preceded_by_tagged_cmd = true;
+                    break;
+                }
+                continue;
+            }
+            // Stop on any plain non-PS2 output line so unrelated stdout never bridges.
+            break;
+        }
+        if preceded_by_tagged_cmd {
+            let prefix_chars = if row_idx == cur.start { ps2_len } else { 0 };
+            return Some(LogicalLineHighlight::Continuation {
+                prefix_chars,
+                color: color.to_owned(),
+            });
+        }
+    }
+    None
+}
+
+fn is_primary_prompt_line(text: &str, marker: &str) -> bool {
+    // A bare `# [agent]` marker starts with `# `, which overlaps the bare root prompt
+    // alternative in `AGENT_COMMAND_PROMPT_PREFIX`. Treat marker lines as continuations.
+    if text.starts_with(marker) {
+        return false;
+    }
+    primary_prompt_prefix_end(text).is_some()
+}
+
+fn match_hard_wrapped_agent_command(
+    block: &[SoftLogicalLine],
+    cur_pos: usize,
+    row_idx: usize,
+    marker: &str,
+    viewport_cols: Option<usize>,
+) -> Option<LogicalLineHighlight> {
+    let is_bare_split_marker_line = |idx: usize| -> bool {
+        idx > 0
+            && idx + 1 < block.len()
+            && marker_split_across_seam(&block[idx].text, &block[idx + 1].text, marker)
+            && (block[idx].text.starts_with("# ") || block[idx].text.starts_with("#\t"))
+            && marker.starts_with(block[idx].text.as_str())
+    };
+    // Walk backward from `cur_pos` to find the nearest primary prompt start without crossing
+    // another prompt or an already-terminated marker line.
+    let mut start = None;
+    for idx in (0..=cur_pos).rev() {
+        let line = &block[idx];
+        if !is_bare_split_marker_line(idx) && is_primary_prompt_line(&line.text, marker) {
+            if idx < cur_pos && line.text.contains(marker) {
+                return None;
+            }
+            if let Some(prompt_end) = primary_prompt_prefix_end(&line.text)
+                && !line.text[prompt_end..].trim().is_empty()
+                && !line.text.contains(marker)
+            {
+                start = Some(idx);
+            }
+            break;
+        }
+    }
+    let start = start?;
+    let mut end = None;
+    for idx in (start + 1)..block.len() {
+        if marker_completed_across_seam(&block[idx - 1].text, &block[idx].text, marker) {
+            end = Some(idx);
+            break;
+        }
+        if !is_bare_split_marker_line(idx) && is_primary_prompt_line(&block[idx].text, marker) {
+            break;
+        }
+    }
+    let end = end?;
+    if cur_pos > end {
+        return None;
+    }
+
+    // Strict anti-false-positive wrap-width guards using terminal display column width.
+    let first_width = terminal_display_width(&block[start].text);
+    if !is_plausible_hard_wrap_width(first_width, viewport_cols) {
+        return None;
+    }
+    for prev in &block[start + 1..end] {
+        let width = terminal_display_width(&prev.text);
+        if !is_plausible_hard_wrap_width(width, viewport_cols) || width.abs_diff(first_width) > 2 {
+            return None;
+        }
+    }
+
+    let mut logical_text = String::new();
+    let mut target_range = None;
+    for (offset, line) in block[start..=end].iter().enumerate() {
+        let idx = start + offset;
+        if offset > 0 {
+            let prev_text = &block[idx - 1].text;
+            if line.text.trim_start().starts_with(marker) && !prev_text.ends_with([' ', '\t']) {
+                logical_text.push(' ');
+            }
+        }
+        let base_chars = logical_text.chars().count();
+        logical_text.push_str(&line.text);
+        if idx == cur_pos
+            && let Some(local) = line.range_for(row_idx)
+        {
+            target_range = Some((base_chars + local.start)..(base_chars + local.end));
+        }
+    }
+    Some(LogicalLineHighlight::Joined {
+        logical_text,
+        row_char_range: target_range?,
+    })
+}
+
+/// Resolve cross-row highlight context for a physical snapshot row across soft-wraps,
+/// PS2 multi-line continuations, and shell/readline hard-wraps.
+#[must_use]
+pub fn resolve_logical_line_highlight<'a>(
+    total_rows: usize,
+    row_idx: usize,
+    get_row: impl Fn(usize) -> Option<&'a ScreenRow>,
+    agent_highlight: Option<(&str, &str)>,
+    viewport_cols: Option<usize>,
+) -> Option<LogicalLineHighlight> {
+    if let Some((start_char, end_char)) = get_row(row_idx).and_then(|row| row.agent_span)
+        && let Some((_, color)) = agent_highlight
+    {
+        return Some(LogicalLineHighlight::AgentSpan {
+            start_char: usize::try_from(start_char).unwrap_or(usize::MAX),
+            end_char: usize::try_from(end_char).unwrap_or(usize::MAX),
+            color: color.to_owned(),
+        });
+    }
+    let row = get_row(row_idx)?;
+    let prev_wrapped = row_idx > 0 && get_row(row_idx - 1).is_some_and(|prev| prev.wrapped);
+    if !row.wrapped && !prev_wrapped {
+        let (marker, _) = agent_highlight?;
+        if row.text.trim().is_empty() {
+            return None;
+        }
+        // Zero-allocation fast path when no row in the bounded non-empty window contains
+        // `marker` or completes it across an adjacent row seam.
+        let mut win_start = row_idx;
+        let mut steps = 0usize;
+        while win_start > 0 && steps < MAX_MULTILINE_COMMAND_ROWS - 1 {
+            let Some(prev) = get_row(win_start - 1) else {
+                break;
+            };
+            if prev.text.trim().is_empty() {
+                break;
+            }
+            win_start -= 1;
+            steps += 1;
+        }
+        let mut win_end = row_idx;
+        steps = 0;
+        while win_end + 1 < total_rows && steps < MAX_MULTILINE_COMMAND_ROWS - 1 {
+            let Some(next) = get_row(win_end + 1) else {
+                break;
+            };
+            if next.text.trim().is_empty() {
+                break;
+            }
+            win_end += 1;
+            steps += 1;
+        }
+        let mut saw_marker_or_wrapped = false;
+        let mut prev_text: Option<&str> = None;
+        for idx in win_start..=win_end {
+            let Some(r) = get_row(idx) else {
+                break;
+            };
+            if r.wrapped
+                || r.text.contains(marker)
+                || prev_text.is_some_and(|p| marker_split_across_seam(p, &r.text, marker))
+            {
+                saw_marker_or_wrapped = true;
+                break;
+            }
+            prev_text = Some(&r.text);
+        }
+        if !saw_marker_or_wrapped {
+            return None;
+        }
+    }
+    let cur_soft = soft_logical_line_at(total_rows, row_idx, &get_row)?;
+    let Some((marker, color)) = agent_highlight else {
+        return cur_soft.joined_highlight(row_idx);
+    };
+    if cur_soft.text.trim().is_empty() {
+        return cur_soft.joined_highlight(row_idx);
+    }
+    let (block, cur_pos) = collect_nonempty_block(total_rows, cur_soft, &get_row);
+    if let Some(hl) = match_ps2_multiline(&block, cur_pos, row_idx, marker, color) {
+        return Some(hl);
+    }
+    if block.len() >= 2
+        && let Some(hl) =
+            match_hard_wrapped_agent_command(&block, cur_pos, row_idx, marker, viewport_cols)
+    {
+        return Some(hl);
+    }
+    block[cur_pos].joined_highlight(row_idx)
+}
+
 /// Build one virtualized snapshot row item with prompt rules, cursor cell, search hits, and selection.
 #[must_use]
 #[expect(
@@ -1221,7 +1730,7 @@ fn render_selected_segment(
 pub fn render_snapshot_row_item(
     row_idx: usize,
     row: &ScreenRow,
-    logical_line: Option<(&str, std::ops::Range<usize>)>,
+    logical_line: Option<&LogicalLineHighlight>,
     cursor_char: Option<u32>,
     rules: &[CompiledRule],
     selection: Option<(usize, usize)>,
@@ -1244,18 +1753,45 @@ pub fn render_snapshot_row_item(
     if let Some(bg) = row.bg {
         el = el.bg(theme::rgba_hex(bg));
     }
-    let segments = if let Some((logical_text, row_char_range)) = logical_line {
-        logical_row_segments_with_selection(
-            logical_text,
+    let segments = match logical_line {
+        Some(LogicalLineHighlight::AgentSpan {
+            start_char,
+            end_char,
+            color,
+        }) => agent_span_row_segments_with_selection(
             &row.text,
-            row_char_range,
+            *start_char,
+            *end_char,
+            color,
             rules,
             cursor_char,
             selection,
             search,
-        )
-    } else {
-        row_segments_with_selection(&row.text, rules, cursor_char, selection, search)
+        ),
+        Some(LogicalLineHighlight::Joined {
+            logical_text,
+            row_char_range,
+        }) => logical_row_segments_with_selection(
+            logical_text,
+            &row.text,
+            row_char_range.clone(),
+            rules,
+            cursor_char,
+            selection,
+            search,
+        ),
+        Some(LogicalLineHighlight::Continuation {
+            prefix_chars,
+            color,
+        }) => continuation_row_segments_with_selection(
+            &row.text,
+            *prefix_chars,
+            color,
+            cursor_char,
+            selection,
+            search,
+        ),
+        None => row_segments_with_selection(&row.text, rules, cursor_char, selection, search),
     };
     if segments.is_empty() {
         return el.child(" ").into_any_element();
@@ -1481,6 +2017,7 @@ pub fn render_snapshot_rows(
         flash: None,
     };
 
+    let agent_highlight = active_agent_highlight(rules);
     snapshot
         .rows
         .iter()
@@ -1499,10 +2036,17 @@ pub fn render_snapshot_rows(
                 hits: &hits,
                 current: None,
             };
+            let logical = resolve_logical_line_highlight(
+                snapshot.rows.len(),
+                row_idx,
+                |i| snapshot.rows.get(i),
+                agent_highlight,
+                None,
+            );
             render_snapshot_row_item(
                 row_idx,
                 row,
-                None,
+                logical.as_ref(),
                 cursor_char,
                 rules,
                 None,
@@ -1583,6 +2127,7 @@ mod tests {
                 fg: None,
                 bg: None,
                 wrapped: false,
+                agent_span: None,
             })
             .collect()
     }
@@ -1956,5 +2501,459 @@ mod tests {
         );
         let total_bytes: usize = runs.iter().map(|(_, s)| s.len()).sum();
         assert_eq!(total_bytes, sample.len());
+    }
+
+    fn make_wrapped_rows(lines: &[(&str, bool)]) -> Vec<ScreenRow> {
+        lines
+            .iter()
+            .map(|&(text, wrapped)| ScreenRow {
+                text: text.to_owned(),
+                fg: None,
+                bg: None,
+                wrapped,
+                agent_span: None,
+            })
+            .collect()
+    }
+
+    fn highlight_row_cells(
+        rows: &[ScreenRow],
+        idx: usize,
+        rules: &[CompiledRule],
+        vp_cols: Option<usize>,
+    ) -> Vec<(String, Option<String>)> {
+        let logical = resolve_logical_line_highlight(
+            rows.len(),
+            idx,
+            |i| rows.get(i),
+            active_agent_highlight(rules),
+            vp_cols,
+        );
+        let segs = match &logical {
+            Some(LogicalLineHighlight::AgentSpan {
+                start_char,
+                end_char,
+                color,
+            }) => agent_span_row_segments_with_selection(
+                &rows[idx].text,
+                *start_char,
+                *end_char,
+                color,
+                rules,
+                None,
+                None,
+                RowMatches::default(),
+            ),
+            Some(LogicalLineHighlight::Joined {
+                logical_text,
+                row_char_range,
+            }) => logical_row_segments_with_selection(
+                logical_text,
+                &rows[idx].text,
+                row_char_range.clone(),
+                rules,
+                None,
+                None,
+                RowMatches::default(),
+            ),
+            Some(LogicalLineHighlight::Continuation {
+                prefix_chars,
+                color,
+            }) => continuation_row_segments_with_selection(
+                &rows[idx].text,
+                *prefix_chars,
+                color,
+                None,
+                None,
+                RowMatches::default(),
+            ),
+            None => row_segments_with_selection(
+                &rows[idx].text,
+                rules,
+                None,
+                None,
+                RowMatches::default(),
+            ),
+        };
+        segs.into_iter().map(|s| (s.text, s.color)).collect()
+    }
+
+    #[test]
+    fn ut_hard_wrapped_agent_command_highlights_all_rows() {
+        let rules =
+            crate::highlight::compile_prompt_rules(&duthub_core::model::default_highlight_rules());
+        // Hard-wrapped 80-column readline layout matching the reported screenshot.
+        let r0 = "root@myd-ym62x-emmc:~# echo 0 > /sys/class/rtc/rtc1/wakealarm; echo +25 > /sys/c";
+        let r1 =
+            "lass/rtc/rtc1/wakealarm; echo alarm=$(cat /sys/class/rtc/rtc1/wakealarm) # [agent]";
+        let r2 = "alarm=218 now=193 cons=N";
+        let rows = make_wrapped_rows(&[(r0, false), (r1, false), (r2, false)]);
+
+        let c0 = highlight_row_cells(&rows, 0, &rules, Some(173));
+        assert!(
+            c0.iter()
+                .any(|(t, c)| t == "root@myd-ym62x-emmc" && c.as_deref() == Some("#7ec699")),
+            "row 0 must keep green user@host: {c0:?}"
+        );
+        assert!(
+            c0.iter()
+                .any(|(t, c)| t == ":~" && c.as_deref() == Some("#56a8f5")),
+            "row 0 must keep blue path: {c0:?}"
+        );
+        assert!(
+            c0.iter()
+                .any(|(t, c)| t.starts_with("echo 0 >") && c.as_deref() == Some("#edbe7a")),
+            "row 0 command must be amber: {c0:?}"
+        );
+
+        let c1 = highlight_row_cells(&rows, 1, &rules, Some(173));
+        assert_eq!(c1, vec![(r1.to_owned(), Some("#edbe7a".to_owned()))]);
+
+        let c2 = highlight_row_cells(&rows, 2, &rules, Some(173));
+        assert!(
+            c2.iter().all(|(_, c)| c.is_none()),
+            "output row must stay uncolored: {c2:?}"
+        );
+
+        // Exact 173-column hard-wrap width where row 0 fills the full viewport width.
+        let prompt = "root@myd-ym62x-emmc:~# ";
+        let cmd_prefix = "echo 0 > /sys/class/rtc/rtc1/wakealarm; ";
+        let pad_len = 173 - prompt.chars().count() - cmd_prefix.chars().count();
+        let w0 = format!("{prompt}{cmd_prefix}{}", "a".repeat(pad_len));
+        assert_eq!(w0.chars().count(), 173);
+        let w1 = "bbbbb --done # [agent]";
+        let w2 = "done-output";
+        let wrows = make_wrapped_rows(&[(w0.as_str(), false), (w1, false), (w2, false)]);
+        let wc0 = highlight_row_cells(&wrows, 0, &rules, Some(173));
+        assert!(
+            wc0.iter()
+                .any(|(t, c)| t == "root@myd-ym62x-emmc" && c.as_deref() == Some("#7ec699")),
+            "173-col row 0 must keep green user@host: {wc0:?}"
+        );
+        assert!(
+            wc0.iter()
+                .any(|(t, c)| t.starts_with(cmd_prefix) && c.as_deref() == Some("#edbe7a")),
+            "173-col row 0 command must be amber: {wc0:?}"
+        );
+        let wc1 = highlight_row_cells(&wrows, 1, &rules, Some(173));
+        assert_eq!(wc1, vec![(w1.to_owned(), Some("#edbe7a".to_owned()))]);
+        let wc2 = highlight_row_cells(&wrows, 2, &rules, Some(173));
+        assert!(
+            wc2.iter().all(|(_, c)| c.is_none()),
+            "173-col output row must stay uncolored: {wc2:?}"
+        );
+    }
+
+    #[test]
+    fn ut_hard_wrapped_split_marker_and_trimmed_boundary_space() {
+        let rules =
+            crate::highlight::compile_prompt_rules(&duthub_core::model::default_highlight_rules());
+        let r0 = format!("root@rk3588:~# {} # [ag", "a".repeat(59));
+        let r1 = "ent]";
+        let rows = make_wrapped_rows(&[(r0.as_str(), false), (r1, false)]);
+        let c0 = highlight_row_cells(&rows, 0, &rules, Some(80));
+        assert!(c0.iter().any(|(_, c)| c.as_deref() == Some("#edbe7a")));
+        let c1 = highlight_row_cells(&rows, 1, &rules, Some(80));
+        assert_eq!(c1, vec![("ent]".to_owned(), Some("#edbe7a".to_owned()))]);
+
+        // Space trimmed before `# [agent]` at wrap boundary.
+        let t0 = format!("root@rk3588:~# {}", "x".repeat(65));
+        let t1 = "# [agent]";
+        let trimmed_rows = make_wrapped_rows(&[(t0.as_str(), false), (t1, false)]);
+        let tc0 = highlight_row_cells(&trimmed_rows, 0, &rules, Some(80));
+        assert!(tc0.iter().any(|(_, c)| c.as_deref() == Some("#edbe7a")));
+        let tc1 = highlight_row_cells(&trimmed_rows, 1, &rules, Some(80));
+        assert_eq!(
+            tc1,
+            vec![("# [agent]".to_owned(), Some("#edbe7a".to_owned()))]
+        );
+    }
+
+    #[test]
+    fn ut_ps2_multiline_backslash_quote_and_loop_agent_commands() {
+        let rules =
+            crate::highlight::compile_prompt_rules(&duthub_core::model::default_highlight_rules());
+        // Backslash continuation.
+        let rows = make_wrapped_rows(&[
+            ("root@rk3588:~# echo foo \\", false),
+            (">   bar \\", false),
+            (">   baz # [agent]", false),
+            ("foo bar baz", false),
+        ]);
+        let c0 = highlight_row_cells(&rows, 0, &rules, Some(120));
+        assert!(
+            c0.iter()
+                .any(|(t, c)| t == "echo foo \\" && c.as_deref() == Some("#edbe7a")),
+            "start line command must be amber: {c0:?}"
+        );
+        let c1 = highlight_row_cells(&rows, 1, &rules, Some(120));
+        assert_eq!(
+            c1,
+            vec![
+                ("> ".to_owned(), None),
+                ("  bar \\".to_owned(), Some("#edbe7a".to_owned()))
+            ]
+        );
+        let c2 = highlight_row_cells(&rows, 2, &rules, Some(120));
+        assert_eq!(
+            c2,
+            vec![
+                ("> ".to_owned(), None),
+                ("  baz # [agent]".to_owned(), Some("#edbe7a".to_owned()))
+            ]
+        );
+        let c3 = highlight_row_cells(&rows, 3, &rules, Some(120));
+        assert!(c3.iter().all(|(_, c)| c.is_none()));
+
+        // Tagged multi-line loop block where every line carries `# [agent]`.
+        let loop_rows = make_wrapped_rows(&[
+            ("root@rk3588:~# for i in 1 2; do # [agent]", false),
+            (">   echo $i # [agent]", false),
+            ("> done # [agent]", false),
+        ]);
+        let lc1 = highlight_row_cells(&loop_rows, 1, &rules, Some(120));
+        assert_eq!(
+            lc1,
+            vec![
+                ("> ".to_owned(), None),
+                ("  echo $i # [agent]".to_owned(), Some("#edbe7a".to_owned()))
+            ]
+        );
+        let lc2 = highlight_row_cells(&loop_rows, 2, &rules, Some(120));
+        assert_eq!(
+            lc2,
+            vec![
+                ("> ".to_owned(), None),
+                ("done # [agent]".to_owned(), Some("#edbe7a".to_owned()))
+            ]
+        );
+    }
+
+    #[test]
+    fn ut_standalone_agent_line_never_highlights_preceding_short_output() {
+        let rules =
+            crate::highlight::compile_prompt_rules(&duthub_core::model::default_highlight_rules());
+        let rows = make_wrapped_rows(&[
+            ("root@rk3588:~# cat /etc/hosts", false),
+            ("127.0.0.1 localhost", false),
+            ("echo hi # [agent]", false),
+        ]);
+        let c0 = highlight_row_cells(&rows, 0, &rules, Some(120));
+        assert!(
+            c0.iter().all(|(_, c)| c.as_deref() != Some("#edbe7a")),
+            "short preceding command must not turn amber: {c0:?}"
+        );
+        let c1 = highlight_row_cells(&rows, 1, &rules, Some(120));
+        assert!(
+            c1.iter().all(|(_, c)| c.is_none()),
+            "short output line must stay uncolored: {c1:?}"
+        );
+        let c2 = highlight_row_cells(&rows, 2, &rules, Some(120));
+        assert_eq!(
+            c2,
+            vec![("echo hi # [agent]".to_owned(), Some("#edbe7a".to_owned()))]
+        );
+    }
+
+    #[test]
+    fn ut_osc_agent_span_preserves_prompt_colors_and_overrides_marker_fallback() {
+        let rules =
+            crate::highlight::compile_prompt_rules(&duthub_core::model::default_highlight_rules());
+        let rows = vec![
+            ScreenRow {
+                text: "root@debian13:~# uname -a".to_owned(),
+                fg: None,
+                bg: None,
+                wrapped: false,
+                agent_span: Some((17, 25)),
+            },
+            ScreenRow {
+                text: "> echo heredoc".to_owned(),
+                fg: None,
+                bg: None,
+                wrapped: false,
+                agent_span: Some((2, 14)),
+            },
+            ScreenRow {
+                text: "root@debian12:~# id # [agent]".to_owned(),
+                fg: None,
+                bg: None,
+                wrapped: false,
+                agent_span: None,
+            },
+        ];
+
+        // Row 0: prompt keeps green/blue colors and command body turns amber with no `# [agent]`.
+        let c0 = highlight_row_cells(&rows, 0, &rules, Some(120));
+        assert_eq!(
+            c0,
+            vec![
+                ("root@debian13".to_owned(), Some("#7ec699".to_owned())),
+                (":~".to_owned(), Some("#56a8f5".to_owned())),
+                ("# ".to_owned(), None),
+                ("uname -a".to_owned(), Some("#edbe7a".to_owned())),
+            ]
+        );
+
+        // Row 1: PS2 continuation keeps `> ` uncolored and body amber.
+        let c1 = highlight_row_cells(&rows, 1, &rules, Some(120));
+        assert_eq!(
+            c1,
+            vec![
+                ("> ".to_owned(), None),
+                ("echo heredoc".to_owned(), Some("#edbe7a".to_owned())),
+            ]
+        );
+
+        // Row 2: without agent_span, falls back to `# [agent]`.
+        let c2 = highlight_row_cells(&rows, 2, &rules, Some(120));
+        assert!(
+            c2.iter()
+                .any(|(t, c)| t == "id # [agent]" && c.as_deref() == Some("#edbe7a"))
+        );
+
+        // Disabling the built-in Agent rule also disables native OSC agent_span coloring.
+        let no_agent_rules: Vec<CompiledRule> = rules
+            .into_iter()
+            .filter(|r| r.agent_marker.is_none())
+            .collect();
+        let disabled = highlight_row_cells(&rows, 0, &no_agent_rules, Some(120));
+        assert!(
+            disabled
+                .iter()
+                .all(|(_, c)| c.as_deref() != Some("#edbe7a"))
+        );
+    }
+
+    #[test]
+    fn ut_negative_wrap_width_ps2_guards_and_three_line_split_marker() {
+        let rules =
+            crate::highlight::compile_prompt_rules(&duthub_core::model::default_highlight_rules());
+
+        // 173-col viewport: 78-char human command followed by a marker line MUST NOT join.
+        let human_78 = format!("root@rk3588:~# {}", "h".repeat(63));
+        assert_eq!(terminal_display_width(&human_78), 78);
+        let neg_rows =
+            make_wrapped_rows(&[(human_78.as_str(), false), ("echo agent # [agent]", false)]);
+        let hc = highlight_row_cells(&neg_rows, 0, &rules, Some(173));
+        assert!(
+            hc.iter().all(|(_, c)| c.as_deref() != Some("#edbe7a")),
+            "78-col human command on 173-col viewport must not join: {hc:?}"
+        );
+
+        // PS2 Branch 1 must stop on non-PS2 plain output lines.
+        let ps2_b1_neg = make_wrapped_rows(&[
+            ("root@rk3588:~# echo \"unclosed", false),
+            ("plain stdout # [agent]", false),
+        ]);
+        let b1c = highlight_row_cells(&ps2_b1_neg, 0, &rules, Some(120));
+        assert!(
+            b1c.iter().all(|(_, c)| c.as_deref() != Some("#edbe7a")),
+            "non-PS2 line must not close Branch 1: {b1c:?}"
+        );
+
+        // PS2 Branch 2 must stop at an untagged primary prompt line.
+        let ps2_b2_neg = make_wrapped_rows(&[
+            ("root@rk3588:~# echo tagged # [agent]", false),
+            ("root@rk3588:~# for i in 1; do", false),
+            ("> echo $i # [agent]", false),
+        ]);
+        let b2_hl = resolve_logical_line_highlight(
+            ps2_b2_neg.len(),
+            2,
+            |i| ps2_b2_neg.get(i),
+            Some(("# [agent]", "#edbe7a")),
+            Some(120),
+        );
+        assert!(
+            b2_hl.is_none(),
+            "untagged primary prompt must stop Branch 2 scan: {b2_hl:?}"
+        );
+
+        // 3-line hard-wrapped command splitting `# [agent]` across `# [ag` + `ent]`.
+        let l0 = format!("root@rk3588:~# {}", "x".repeat(65));
+        let l1 = format!("{} # [ag", "y".repeat(73));
+        let l2 = "ent]";
+        let split3 = make_wrapped_rows(&[(l0.as_str(), false), (l1.as_str(), false), (l2, false)]);
+        for idx in 0..3 {
+            let cells = highlight_row_cells(&split3, idx, &rules, Some(80));
+            assert!(
+                cells.iter().any(|(_, c)| c.as_deref() == Some("#edbe7a")),
+                "row {idx} of 3-line split marker must highlight: {cells:?}"
+            );
+        }
+
+        // Genuine bare root `# ` prompt at idx > 0 wrapping across `# [ag` + `ent]`
+        // must remain recognized as a primary prompt start without highlighting row 0.
+        let bare_prompt_row = format!("# echo {} # [ag", "a".repeat(67));
+        assert_eq!(terminal_display_width(&bare_prompt_row), 80);
+        let bare_split = make_wrapped_rows(&[
+            ("prev output", false),
+            (bare_prompt_row.as_str(), false),
+            ("ent]", false),
+        ]);
+        let b0 = highlight_row_cells(&bare_split, 0, &rules, Some(80));
+        assert!(
+            b0.iter().all(|(_, c)| c.is_none()),
+            "row 0 must stay uncolored: {b0:?}"
+        );
+        for idx in 1..3 {
+            let cells = highlight_row_cells(&bare_split, idx, &rules, Some(80));
+            assert!(
+                cells.iter().any(|(_, c)| c.as_deref() == Some("#edbe7a")),
+                "row {idx} of bare `# ` split-marker prompt must highlight: {cells:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ut_agent_span_and_continuation_compose_with_cursor_selection_and_utf8_search() {
+        let rules =
+            crate::highlight::compile_prompt_rules(&duthub_core::model::default_highlight_rules());
+        let text = "root@d13:~# echo 中文";
+        let hit_start = text.find("中文").unwrap();
+        let hit = crate::highlight::SearchHit {
+            row: 0,
+            bytes: hit_start..(hit_start + "中文".len()),
+        };
+        let search = RowMatches {
+            hits: std::slice::from_ref(&hit),
+            current: Some(0),
+        };
+        let segs = agent_span_row_segments_with_selection(
+            text,
+            12,
+            text.chars().count(),
+            "#edbe7a",
+            &rules,
+            Some(12),
+            Some((12, 16)),
+            search,
+        );
+        assert!(segs.iter().any(|s| s.is_cursor));
+        assert!(segs.iter().any(|s| s.selected));
+        assert!(
+            segs.iter()
+                .any(|s| s.text == "中文" && s.search_match.is_some())
+        );
+        assert!(
+            segs.iter()
+                .any(|s| s.text == "root@d13" && s.color.as_deref() == Some("#7ec699"))
+        );
+        assert!(
+            segs.iter()
+                .any(|s| !s.is_cursor && !s.selected && s.color.as_deref() == Some("#edbe7a"))
+        );
+
+        let cont = continuation_row_segments_with_selection(
+            "> echo 中文",
+            2,
+            "#edbe7a",
+            Some(2),
+            Some((2, 6)),
+            RowMatches::default(),
+        );
+        assert!(cont.iter().any(|s| s.is_cursor));
+        assert!(cont.iter().any(|s| s.selected));
     }
 }

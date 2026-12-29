@@ -139,6 +139,20 @@ static ANSI_CSI: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("static ANSI regex literal is valid")
 });
 
+static ANSI_OSC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\x1b\][^\x07\x1b\u{9c}\r\n]*(?:\x07|\x1b\\|\u{9c})?")
+        .expect("static ANSI OSC regex literal is valid")
+});
+
+fn strip_boot_ansi(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input.as_bytes().contains(&0x1b) {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let without_osc = ANSI_OSC.replace_all(input, "");
+    let without_csi = ANSI_CSI.replace_all(&without_osc, "");
+    std::borrow::Cow::Owned(without_csi.into_owned())
+}
+
 static ROCKCHIP_DDR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(DDR [[:xdigit:]]{8,})\b[^\r\n]*\bfwver:")
         .expect("static Rockchip DDR banner regex is valid")
@@ -559,7 +573,7 @@ fn normalize(sample: &str) -> String {
         .expect("static DDR training regex is valid")
     });
     let prefix = &sample[..sample.floor_char_boundary(sample.len().min(COMPARE_BYTES))];
-    let prefix = ANSI_CSI.replace_all(prefix, "").replace('\0', "");
+    let prefix = strip_boot_ansi(prefix).replace('\0', "");
     let prefix = if prefix.lines().next().is_some_and(|line| {
         ROCKCHIP_DDR
             .is_match(line)
@@ -609,6 +623,19 @@ fn similarity(left: &str, right: &str) -> f64 {
     0.6 * strsim::jaro_winkler(left, right) + 0.4 * jaccard
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+enum BootAnsiState {
+    #[default]
+    Ground,
+    Esc,
+    Csi,
+    Osc {
+        bytes: usize,
+        prev_esc: bool,
+        prev_c2: bool,
+    },
+}
+
 /// A boot prefix extracted from a DUT's known-good serial capture.
 pub(crate) struct BootReference {
     anchor: Vec<u8>,
@@ -616,8 +643,7 @@ pub(crate) struct BootReference {
     lps: Vec<usize>,
     matched: usize,
     line_start: bool,
-    esc_seen: bool,
-    in_csi: bool,
+    ansi: BootAnsiState,
 }
 
 fn build_lps(pattern: &[u8]) -> Vec<usize> {
@@ -668,7 +694,7 @@ impl BootReference {
         let mut first: Option<String> = None;
         let mut stage: Option<String> = None;
         for line in text.split(['\r', '\n']) {
-            let stripped = ANSI_CSI.replace_all(line, "");
+            let stripped = strip_boot_ansi(line);
             let line = stripped
                 .trim_matches(|ch: char| ch.is_whitespace() || ch.is_control() || ch == '\u{feff}');
             if !line.chars().any(char::is_alphanumeric) {
@@ -694,14 +720,14 @@ impl BootReference {
             lps,
             matched: 0,
             line_start: true,
-            esc_seen: false,
-            in_csi: false,
+            ansi: BootAnsiState::Ground,
         })
     }
 
     /// Return the bytes ready for disk and the offsets at which new cycles begin.
     /// The only delayed bytes are a possible suffix of the boot prefix.
     pub(crate) fn partition(&mut self, incoming: Vec<u8>) -> (Vec<u8>, Vec<usize>) {
+        const MAX_BOOT_OSC_BYTES: usize = 8 * 1024;
         let prefix = self.matched;
         let mut data = if prefix == 0 {
             incoming
@@ -714,21 +740,59 @@ impl BootReference {
         let mut boundaries = Vec::new();
         for (index, &byte) in data.iter().enumerate().skip(prefix) {
             if self.matched == 0 {
-                if self.in_csi {
-                    if (0x40..=0x7e).contains(&byte) {
-                        self.in_csi = false;
-                    }
-                    continue;
-                }
-                if self.esc_seen {
-                    self.esc_seen = false;
-                    if byte == b'[' {
-                        self.in_csi = true;
+                match self.ansi {
+                    BootAnsiState::Osc {
+                        bytes,
+                        prev_esc,
+                        prev_c2,
+                    } => {
+                        let next_bytes = bytes.saturating_add(1);
+                        if byte == 0x07
+                            || (prev_esc && byte == b'\\')
+                            || (prev_c2 && byte == 0x9c)
+                            || matches!(byte, b'\r' | b'\n' | 0x18 | 0x1a)
+                            || next_bytes > MAX_BOOT_OSC_BYTES
+                        {
+                            self.ansi = BootAnsiState::Ground;
+                            if matches!(byte, b'\r' | b'\n') {
+                                self.line_start = true;
+                            }
+                        } else {
+                            self.ansi = BootAnsiState::Osc {
+                                bytes: next_bytes,
+                                prev_esc: byte == 0x1b,
+                                prev_c2: byte == 0xc2,
+                            };
+                        }
                         continue;
                     }
-                } else if byte == 0x1b {
-                    self.esc_seen = true;
-                    continue;
+                    BootAnsiState::Csi => {
+                        if (0x40..=0x7e).contains(&byte) {
+                            self.ansi = BootAnsiState::Ground;
+                        }
+                        continue;
+                    }
+                    BootAnsiState::Esc => {
+                        self.ansi = BootAnsiState::Ground;
+                        if byte == b'[' {
+                            self.ansi = BootAnsiState::Csi;
+                            continue;
+                        }
+                        if byte == b']' {
+                            self.ansi = BootAnsiState::Osc {
+                                bytes: 0,
+                                prev_esc: false,
+                                prev_c2: false,
+                            };
+                            continue;
+                        }
+                    }
+                    BootAnsiState::Ground => {
+                        if byte == 0x1b {
+                            self.ansi = BootAnsiState::Esc;
+                            continue;
+                        }
+                    }
                 }
             }
 
@@ -767,8 +831,7 @@ impl BootReference {
 
     pub(crate) fn expect_new_line(&mut self) {
         self.line_start = true;
-        self.esc_seen = false;
-        self.in_csi = false;
+        self.ansi = BootAnsiState::Ground;
     }
 }
 
@@ -1100,6 +1163,8 @@ mod tests {
                 join: Some(idle),
                 opened_flag: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 active_baud: Arc::new(std::sync::atomic::AtomicU32::new(115_200)),
+                semantic_shell_protocol: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                clear_context_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 reconnect_notify: Arc::new(Notify::new()),
             },
         );
@@ -1433,5 +1498,51 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "garble_abort must exit capture immediately"
         );
+    }
+
+    #[test]
+    fn ut_osc3008_does_not_affect_boot_reference_normalize_or_partition() {
+        let clean = concat!(
+            "DDR Version 1.0\r\n",
+            "U-Boot SPL 2024.01\r\n",
+            "BL31: v2.10 ready\r\n",
+            "Starting kernel ...\r\n",
+        );
+        let with_osc = concat!(
+            "\x1b]3008;start=s1;type=shell;user=root;hostname=rk3588\x1b\\",
+            "DDR Version 1.0\r\n",
+            "U-Boot SPL 2024.01\x1b]3008;end=s1\x07\r\n",
+            "\x1b]3008;start=s2;type=command;comm=boot\x1b\\",
+            "BL31: v2.10 ready\r\n",
+            "Starting kernel ...\x1b]3008;end=s2;exit=success\x07\r\n",
+        );
+        assert_eq!(normalize(clean), normalize(with_osc));
+
+        let mut clean_ref = BootReference::from_capture(clean.as_bytes()).expect("clean anchor");
+        let mut osc_ref = BootReference::from_capture(with_osc.as_bytes()).expect("osc anchor");
+        assert_eq!(clean_ref.anchor, osc_ref.anchor);
+
+        let (_out_clean, bounds_clean) = clean_ref.partition(clean.as_bytes().to_vec());
+        let (_out_osc, bounds_osc) = osc_ref.partition(with_osc.as_bytes().to_vec());
+        assert_eq!(bounds_clean.len(), bounds_osc.len());
+        assert_ne!(bounds_clean, [] as [usize; 0]);
+    }
+
+    #[test]
+    fn ut_osc_c1_st_preserves_boot_banner_in_strip_and_partition() {
+        let stripped = strip_boot_ansi("\x1b]3008;start=s1;type=shell\u{9c}DDR Version 1.0\r\n");
+        assert_eq!(stripped, "DDR Version 1.0\r\n");
+
+        let clean = "DDR Version 1.0\r\nU-Boot SPL 2024.01\r\n";
+        let with_c1_st =
+            "\x1b]3008;start=s1;type=shell\u{9c}DDR Version 1.0\r\nU-Boot SPL 2024.01\r\n";
+        let mut clean_ref = BootReference::from_capture(clean.as_bytes()).expect("clean anchor");
+        let mut c1_ref = BootReference::from_capture(with_c1_st.as_bytes()).expect("c1 anchor");
+        assert_eq!(clean_ref.anchor, c1_ref.anchor);
+
+        let (_clean_out, clean_bounds) = clean_ref.partition(clean.as_bytes().to_vec());
+        let (_c1_out, c1_bounds) = c1_ref.partition(with_c1_st.as_bytes().to_vec());
+        assert_eq!(clean_bounds.len(), c1_bounds.len());
+        assert_ne!(c1_bounds, [] as [usize; 0]);
     }
 }

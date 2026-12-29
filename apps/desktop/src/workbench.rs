@@ -1734,6 +1734,17 @@ impl Workbench {
         self.refresh_sessions_and_ports();
     }
 
+    pub(crate) fn apply_opened_session(&mut self, dut_id: &str, start_seq: u64) {
+        let buf = self.terminals.entry(dut_id.to_owned()).or_default();
+        buf.reset_for_new_session(start_seq);
+        if self.active_tab_dut.as_deref() == Some(dut_id) {
+            self.term_grid = None;
+            self.reset_terminal_scroll();
+        }
+        self.refresh_sessions_and_ports();
+        self.refresh_screen_for(dut_id);
+    }
+
     pub(crate) fn open_session_for(&mut self, dut_id: &str) {
         let dut = self.duts.iter().find(|d| d.id == dut_id).cloned();
         let demo = dut
@@ -1748,11 +1759,7 @@ impl Workbench {
         );
         match res {
             Ok((_, start_seq)) => {
-                let buf = self.terminals.entry(dut_id.to_owned()).or_default();
-                buf.reset_for_new_session(start_seq);
-                self.reset_terminal_scroll();
-                self.refresh_sessions_and_ports();
-                self.refresh_screen_for(dut_id);
+                self.apply_opened_session(dut_id, start_seq);
             }
             Err(err) => {
                 tracing::warn!(

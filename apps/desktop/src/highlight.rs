@@ -17,6 +17,39 @@ use std::ops::Range;
 pub struct CompiledRule {
     pub regex: fancy_regex::Regex,
     pub color: String,
+    /// Unescaped literal marker when this rule is the built-in Agent command highlight rule.
+    pub agent_marker: Option<String>,
+}
+
+/// Return the `(marker, color)` of the first enabled built-in Agent command highlight rule.
+#[must_use]
+pub fn active_agent_highlight(rules: &[CompiledRule]) -> Option<(&str, &str)> {
+    rules.iter().find_map(|rule| {
+        rule.agent_marker
+            .as_deref()
+            .map(|marker| (marker, rule.color.as_str()))
+    })
+}
+
+/// Context computed across physical snapshot rows to keep wrapped and multi-line commands
+/// highlighted consistently without altering cursor, selection, or search coordinates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LogicalLineHighlight {
+    /// Native OSC 3008 / OSC 133 Agent command span on a single physical row.
+    /// Keeps prompt prefix rules intact on `0..start_char` and highlights `start_char..end_char`.
+    AgentSpan {
+        start_char: usize,
+        end_char: usize,
+        color: String,
+    },
+    /// Soft-wrapped or hard-wrapped command reconstructed into a single logical string.
+    Joined {
+        logical_text: String,
+        row_char_range: Range<usize>,
+    },
+    /// Continuation row of a multi-line Agent command (such as PS2 `>   bar \`).
+    /// Keeps the first `prefix_chars` characters uncolored and highlights the remainder.
+    Continuation { prefix_chars: usize, color: String },
 }
 
 /// Byte ranges within one displayed terminal row.
@@ -52,6 +85,9 @@ pub fn compile_prompt_rules(rules: &[duthub_core::model::PromptRule]) -> Vec<Com
                 .build()
                 .ok()
                 .map(|regex| CompiledRule {
+                    agent_marker: duthub_core::model::PromptRule::extract_builtin_agent_marker(
+                        &rule.regex,
+                    ),
                     regex,
                     color: rule.color.clone(),
                 })
@@ -368,6 +404,76 @@ pub fn logical_row_segments_with_selection(
     )
 }
 
+/// Splits a row carrying a native OSC 3008 / OSC 133 Agent command span: keeps base prompt
+/// rules on text outside `start_char..end_char` and colors the attributed command range.
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "segment helper mirrors sibling row_segments_with_selection functions"
+)]
+pub fn agent_span_row_segments_with_selection(
+    row_text: &str,
+    start_char: usize,
+    end_char: usize,
+    agent_color: &str,
+    rules: &[CompiledRule],
+    cursor_char: Option<u32>,
+    selection: Option<(usize, usize)>,
+    search: RowMatches,
+) -> Vec<Segment> {
+    let mut row_byte_offsets: Vec<usize> = Vec::with_capacity(row_text.len());
+    let mut row_chars: Vec<char> = Vec::with_capacity(row_text.len());
+    for (byte_idx, ch) in row_text.char_indices() {
+        row_byte_offsets.push(byte_idx);
+        row_chars.push(ch);
+    }
+    let len = row_chars.len();
+    let mut colors = collect_highlight_colors(row_text, &row_byte_offsets, len, rules);
+    let s = start_char.min(len);
+    let e = end_char.min(len);
+    if s < e {
+        colors[s..e].fill(Some(agent_color));
+    }
+    build_segments(
+        row_chars,
+        &row_byte_offsets,
+        &colors,
+        cursor_char,
+        selection,
+        search,
+    )
+}
+
+/// Splits a multi-line Agent continuation row (e.g., PS2 `>   bar \`) leaving
+/// the leading `prefix_chars` characters uncolored and highlighting the command body.
+#[must_use]
+pub fn continuation_row_segments_with_selection(
+    row_text: &str,
+    prefix_chars: usize,
+    color: &str,
+    cursor_char: Option<u32>,
+    selection: Option<(usize, usize)>,
+    search: RowMatches,
+) -> Vec<Segment> {
+    let mut row_byte_offsets: Vec<usize> = Vec::with_capacity(row_text.len());
+    let mut row_chars: Vec<char> = Vec::with_capacity(row_text.len());
+    for (byte_idx, ch) in row_text.char_indices() {
+        row_byte_offsets.push(byte_idx);
+        row_chars.push(ch);
+    }
+    let colors: Vec<Option<&str>> = (0..row_chars.len())
+        .map(|idx| (idx >= prefix_chars).then_some(color))
+        .collect();
+    build_segments(
+        row_chars,
+        &row_byte_offsets,
+        &colors,
+        cursor_char,
+        selection,
+        search,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,6 +484,7 @@ mod tests {
             .map(|(pattern, color)| CompiledRule {
                 regex: fancy_regex::Regex::new(pattern).unwrap(),
                 color: (*color).to_string(),
+                agent_marker: duthub_core::model::PromptRule::extract_builtin_agent_marker(pattern),
             })
             .collect()
     }
@@ -710,14 +817,7 @@ mod tests {
     /// light gray.
     #[test]
     fn default_rules_compile_and_color_prompt_parts() {
-        let compiled: Vec<CompiledRule> = duthub_core::model::default_highlight_rules()
-            .into_iter()
-            .map(|rule| CompiledRule {
-                regex: fancy_regex::Regex::new(&rule.regex)
-                    .expect("Built-in default rules must be compileable."),
-                color: rule.color,
-            })
-            .collect();
+        let compiled = compile_prompt_rules(&duthub_core::model::default_highlight_rules());
         let segments = row_segments("root@rk3576:/data# ls -l", &compiled, None);
         assert!(
             segments
@@ -754,13 +854,7 @@ mod tests {
 
     #[test]
     fn bare_android_prompt_colors_host_and_path_but_not_a_plain_line() {
-        let rules: Vec<_> = duthub_core::model::default_highlight_rules()
-            .into_iter()
-            .map(|rule| CompiledRule {
-                regex: fancy_regex::Regex::new(&rule.regex).unwrap(),
-                color: rule.color,
-            })
-            .collect();
+        let rules = compile_prompt_rules(&duthub_core::model::default_highlight_rules());
         let prompt = row_segments("console:/ $ ", &rules, Some(12));
         assert!(
             prompt
@@ -781,13 +875,7 @@ mod tests {
 
     #[test]
     fn default_rules_ignore_non_prompt_at_paths_and_urls() {
-        let rules: Vec<_> = duthub_core::model::default_highlight_rules()
-            .into_iter()
-            .map(|rule| CompiledRule {
-                regex: fancy_regex::Regex::new(&rule.regex).unwrap(),
-                color: rule.color,
-            })
-            .collect();
+        let rules = compile_prompt_rules(&duthub_core::model::default_highlight_rules());
         let non_prompts = [
             "none on /run/credentials/serial-getty@ttyFIQ0.service type tmpfs (ro,nosuid,nodev,noexec,relatime,nosymfollow,size=1024k)",
             "none            1.0M     0  1.0M   0% /run/credentials/serial-getty@ttyFIQ0.service",
@@ -842,13 +930,7 @@ mod tests {
 
     #[test]
     fn default_rules_match_common_prompt_variants_and_ignore_command_args() {
-        let rules: Vec<_> = duthub_core::model::default_highlight_rules()
-            .into_iter()
-            .map(|rule| CompiledRule {
-                regex: fancy_regex::Regex::new(&rule.regex).unwrap(),
-                color: rule.color,
-            })
-            .collect();
+        let rules = compile_prompt_rules(&duthub_core::model::default_highlight_rules());
         let cases = [
             ("root@localhost:~# ", "root@localhost", Some(":~")),
             ("root@localhost:~#", "root@localhost", Some(":~")),
