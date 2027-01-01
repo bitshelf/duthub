@@ -20,7 +20,7 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
 tracing.workspace = true
-zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros", "net"] }

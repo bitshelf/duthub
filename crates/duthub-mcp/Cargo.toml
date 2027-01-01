@@ -25,7 +25,7 @@ hyper = { version = "1.13.1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1.22", features = ["tokio", "http1", "http2", "server-auto", "service"] }
 fancy-regex.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
-rmcp = { version = "=3.15.0", features = [
+rmcp = { version = "=3.17.0", features = [
     "server",
     "transport-io",
     "transport-streamable-http-server",
@@ -50,7 +50,7 @@ yaml_serde = "0.10.7"
 
 [dev-dependencies]
 reqwest = { workspace = true, features = ["http2", "rustls"] }
-rmcp = { version = "=3.15.0", features = ["transport-child-process"] }
+rmcp = { version = "=3.17.0", features = ["transport-child-process"] }
 
 [[bin]]
 name = "duthub-mcp"

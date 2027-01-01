@@ -35,7 +35,7 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 raw-window-handle = "0.6.2"
 serde.workspace = true
 serde_json.workspace = true
-smallvec = "1.16.6"
+smallvec = "1.16.7"
 sys-locale = "0.3.2"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
 tracing.workspace = true
